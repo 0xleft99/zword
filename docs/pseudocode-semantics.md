@@ -241,6 +241,26 @@ The return-types layer (profile bit 36, `PassSet::RETURN_TYPES`) applies last, o
 - **The text says so.** A function whose result the layer drops names it on its `// assumes:` line (which the function then carries even when it rests on nothing else): `the return value is not shown: every call in the image (N sites) overwrites the result registers before reading them`. No separate line is added: where the text already has an `// assumes:` line, the disclosure joins it. The same evidence is in the decompile reply's `decompilation.returns` (`dropped: true`, `source: callers`, the call sites in `via`) and in a sweep row's `return_value`. A reader of the pseudocode, the reply or a sweep therefore sees that the missing result is a decision of this layer, not an unknown. When the emitter falls back to the flat listing (a resource limit or an internal emitter stop), that text has no assumes line: the saved decompilation diagnostics carry the same sentence and `decompilation.returns` and the sweep row's `return_value` carry the evidence.
 - The callee-source digest of the cached text and of the sweep key takes its own suffix (`return-types/v1`), since the layer reads code outside the function. A sweep's callee log records each answer (as JSON, after the callee signatures), so its documents are derived again from the log alone; a log without any keeps its bytes.
 
+### Named Intel Mach-O Swift value witnesses
+
+With the current x86-64 table policy and return types, a uniquely
+defined `_$s` symbol for `destroy`, `storeEnumTagSinglePayload`,
+`destructiveProjectEnumData` or `destructiveInjectEnumTag` declares a
+void result. The bounded symbol spelling must contain a fully decoded
+Swift type and agree with the displayed name. Aliases, a conflicting
+data or import row, incomplete name tables, missing control-flow edges,
+non-exact lifts, tail calls, pair results and observed vector returns
+prevent this inference. Explicit traps can still make the graph partial.
+
+The text identifies the Swift ABI assumption. On a stored page,
+`library_types.returns` records source `symbol`, the raw name in `via`
+and the ABI role. The HIR removes the observation of RAX at these
+returns. IR and SSA still describe the register write. A table address
+that has no other use can disappear from a structured switch. This rule
+does not prescribe parameter types or count, recover arbitrary Swift
+signatures or infer the same return for a stripped routine. Historical
+plans and pages without this evidence retain their earlier output.
+
 ### Results of one or two bytes (semantic bit 60, `src/decompile/narrow_results.rs`, `src/decompile/condense_demand.rs`)
 
 An x86-64 function that returns a `bool`, a `char` or a `short` sets AL or AX, and the conventions leave the rest of RAX undefined: `mov al, 1; ret` returns 1. Without the bit the text reads the whole register, `return (rax & 0xffffffffffffff00) | 1;`. With it such a function is declared `uint8_t` or `uint16_t` and its returns give that part. The rule covers EAX in 32-bit x86 code as well.
@@ -389,7 +409,202 @@ The function and its callers take the answer from one source, for this section a
 
 ### Code without a known calling convention (semantic bit 60, `PassSet::OUTPUTS_025_LATER`, `src/decompile/no_convention.rs`)
 
-For PlayStation 2 (R5900) and Cell (PPU and SPU) code Zword does not know which registers hold parameters and where a result is. The header is `void f()`, registers appear in the body under their own names, and an instruction that only makes the result is not in the text. A function there that uses any register is `partial`, with the reason `the calling convention of this code is not known: parameters and a result are not shown`. One that only returns, or loops forever, stays `complete`. The same holds for every other instruction set Zword has no convention for. The 68000 family has a rule of its own.
+With an unknown calling convention the default header is `void f()`. Registers appear in the body under their own names. An instruction that only computes a return value may disappear. This is still the rule for Cell PPU and SPU and for older PlayStation 2 results. Using registers makes such a function `partial`. A function that only returns, or loops forever, can stay `complete`. The 68000 family has a rule of its own.
+
+Output revision 1 preserves observed register values in [DOS and 8-bit code](retro-analysis.md) and R5900 ELF. A header lists incoming registers used by the visible expression. A whole AX, A or COP1 F0 definition must reach the return on every incoming path. On R5900 the low 64 bits of V0 can hold a scalar and packed operations can produce a full 128-bit value. If both V0 and F0 have results the text also names the possible COP1 result. `confidence.register_convention_unknown` indicates that these observations provide no source-level calling convention. The function stays partial with low confidence. Do not propagate the printed register list to other callers as an ABI.
+
+At an R5900 call, `r5900_scalar` means a normal returning call under the
+common integer rules of [MIPS EABI](https://sourceware.org/legacy-ml/binutils/2003-06/msg00436.html)
+and [N32](https://www.infania.net/misc1/sgi_techpubs/techpubs/007-2816-003.pdf#page=17).
+It is an assumption about this call. The caller's own signature remains
+unknown. The lift keeps both physical instructions. The decompiler checks
+the JAL or JALR word, the link in R31, the delay word and both effect lists.
+The indirect destination comes from before the slot. Integer arguments
+R4 to R11 and memory come from after it. A write to the link in the slot,
+an unsupported slot or a transfer to the continuation prevents this model.
+
+For a direct scalar leaf of up to 96 words, a register read before its
+first write, including a read in the return slot, can show an additional
+forwarded argument. A write to the low doubleword retains the upper
+half without reading the old scalar. The post-call V0 is a possible
+64-bit result. Only the low halves of R16 through R23, R29 and R30
+are carried across the call. A later packed read exposes the unknown
+upper half. There is no stack argument, hard-float or aggregate assignment
+under this model. Interrupts, unusual link conventions and vector code
+can invalidate the assumption.
+
+The R5900 branch helpers test bit 23 of FCR31 before the delay slot.
+For a likely branch, the lifted test skips the slot when the source
+condition fails. This leaves both edges visible in the ordinary CFG.
+The EE's integer branches compare the low 64 bits of each GPR.
+See [the COP1 branch encodings](https://docs.alexrp.com/mips/ee_insns.pdf#page=345).
+
+The standard EE `SYNC.L` and `SYNC.P` encodings print as separate barriers.
+The printer keeps loads and stores on the original side of each one.
+`SYNC.P` waits for pipeline operations subject to the exceptions listed
+in the [EE instruction manual, page 121](https://docs.alexrp.com/mips/ee_insns.pdf#page=121).
+It does not guarantee the buffer flush of `SYNC.L`. Either instruction
+in a branch delay slot remains unresolved.
+
+VU0 macro instructions follow the
+[VU User's Manual, sections 3, 4 and 6](https://www.manuallib.com/download/VU-USER-MANUAL.PDF#page=234).
+`LQC2`, `SQC2`, `QMFC2` and `QMTC2` transfer all 128 bits. `VI00` reads
+as zero and `VF00` as (0, 0, 0, 1.0). Vector moves, rotation, absolute
+value, integer transfers and integer ALU operations preserve lane widths.
+Arithmetic intrinsics name both operands in instruction order, including
+repeated operands, component broadcasts and I or Q. An unselected
+destination lane retains its old value. The accumulator, sticky status
+and per-lane MAC flags have separate dependencies. A disabled VF00 write
+can still produce flags. `CFC2` exposes the supported control words.
+
+These expressions describe a normal path with aligned quadword accesses,
+available coprocessors and no concurrent microprogram. Floating-point
+arithmetic, conversion and flag results are symbolic. The analysis does
+not simulate the VU pipeline, the interlock or a microprogram. Unknown
+control registers and unsupported encodings keep an opaque effect.
+
+An EE return that joins scalar writes to V0 shows a 64-bit result.
+When the only reader takes that low doubleword, the join can use
+the written values directly. A packed input to the join keeps both
+halves. A full-width reader elsewhere keeps the original definitions.
+
+The EE integer MMI helpers use the original mnemonic and operand order.
+For example, `__r5900_paddsb(x, y)` saturates each signed byte separately.
+`__r5900_pextlw(x, y)` interleaves the low words starting with the first
+word of `y`. These helpers keep 128-bit values through copies, arithmetic,
+comparisons, permutations, shifts and the 5-bit color conversions. The
+exception is `__r5900_plzcw(x)`, which counts matching sign bits after
+the sign bit in each of the two low words and writes 64 bits.
+
+`__r5900_qfsrv(x, y, sa)` takes the low 128 bits of the concatenation
+of `x` and `y` shifted right by `sa` bits. The defined path recognizes
+MTSAB and MTSAH. The shift must be byte aligned and less than 128.
+The analysis does not prove instruction scheduling or the provenance
+of an SA restore, so the result remains partial. See the EE reference
+on [integer lanes](https://docs.alexrp.com/mips/ee_insns.pdf#page=162)
+and [doubleword copies](https://docs.alexrp.com/mips/ee_insns.pdf#page=190).
+
+Parallel integer multiplies, divides and accumulator moves share the
+four 64-bit registers `r5900_lo`, `r5900_hi`, `r5900_lo1`, `r5900_hi1`
+with the scalar instructions. The intrinsic suffix names the outputs
+that have readers. A write to GPR zero discards only that result.
+The word operations require valid sign-extended inputs, including for
+unsigned multiplication. Division by zero and overflowing signed division
+leave the affected result undetermined. For PHMADH and PHMSBH, the
+general-register output remains available even though the accumulator
+has undefined upper words.
+
+On [PDIVBW, page 192](https://docs.alexrp.com/mips/ee_insns.pdf#page=192)
+the manual describes zero extension while the operation replicates bit
+15 of the remainder. The evaluator leaves an affected 64-bit HI value
+unknown if either half has a negative remainder. The quotient remains
+available. See also [the HI/LO move forms](https://docs.alexrp.com/mips/ee_insns.pdf#page=226)
+and [the parallel multiply family](https://docs.alexrp.com/mips/ee_insns.pdf#page=246).
+
+The `__r5900_lwl`, `__r5900_lwr`, `__r5900_ldl` and `__r5900_ldr`
+intrinsics merge the selected bytes into the old register. Their store
+counterparts write only that byte range. A shared base and value appears
+once. The effective address wraps to 32 bits. An LWR that does not
+replace bit 31 leaves the previous high word intact. Memory exceptions
+remain unresolved. See [EE word loads](https://docs.alexrp.com/mips/ee_insns.pdf#page=80)
+and [doubleword stores](https://docs.alexrp.com/mips/ee_insns.pdf#page=99).
+
+### ARM32 doubleword stores in revision 1
+
+The two word writes made by a single `STRD` can share a pseudocode line.
+The printer checks the source instruction, the ordered memory states,
+adjacent addresses and the original incoming register pair. The low
+word is at the lower address. A writeback, two separate stores, a
+multiple-register store or an observable device access keeps the two
+lines. The recorded trace still contains two 32-bit writes. The
+presentation makes no guarantee of atomicity or of a source-level
+64-bit argument.
+
+### Aggregate and format evidence in revision 1
+
+An escaping stack object can print as an array of four or more adjacent
+equal-width elements. The supported element widths are 8, 16, 32, 64
+and 128 bits. Missing elements, overlapping fields and narrower reads
+of a wider field prevent this rendering. A recognized guard or trailing
+register save bounds the object. Up to 15 unused bytes at that boundary
+may be padding if the constant immediately after the pointer at every
+observed call equals the element count. An explicit object size takes
+precedence. On x64 the alignment calculation accounts for the eight-byte
+return address at function entry. See the [System V stack frame](https://www.ucw.cz/~hubicka/papers/abi/node10.html)
+and [Microsoft x64 stack alignment](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170).
+
+On System V x86-64 ELF a known libc printf-family declaration can
+establish a short format string's start inside mixed read-only data.
+The argument must point to a terminated ASCII string with a recognized
+conversion in the first 256 bytes. This supplemental read shares the
+constant lookup budget. The same bytes determine arity and the order of
+integer and vector arguments. A numeric address used elsewhere does not
+inherit the argument's evidence.
+
+### C++ classes and virtual methods in revision 1
+
+ELF ARM32, AArch64 and x86-64 and Mach-O arm64 and x86-64 use the
+Itanium name census for calls and declarations. A decoded identifier
+can be looked up by `find-function`. Overloads that would otherwise have
+the same spelling receive stable suffixes. The original symbol remains
+available in the function record.
+
+At a direct System V AMD64 or AAPCS64 call, a value left in a trailing
+register can look like an extra argument. For nested Itanium names the
+printer can discard such a value if the original symbol and the complete
+callee agree on a contiguous prefix of integer registers. The name allows
+both a static and an instance interpretation where applicable. The count
+is inferred. The check excludes variadics, unknown slot widths, tail calls
+and incomplete stack evidence. It considers up to 64 targets per caller
+and 256 bytes per name. Saved analyses record the allowed counts so that
+IR, SSA, HIR and text pages can be regenerated without reading new symbols.
+
+The [Itanium C++ ABI](https://itanium-cxx-abi.github.io/cxx-abi/abi.html#vtable)
+places a typeinfo pointer before the virtual table address point. Direct
+runtime symbols and bindings take precedence. When they yield no typeinfo
+objects, the reader can follow the runtime class names to their typeinfo
+objects, check a zero offset-to-top and an executable first slot, and look
+for pointers to those address points. This also works with a statically
+linked runtime in a stripped image. A string by itself proves no class.
+
+On a linked ARM32 ELF the
+[Arm C++ ABI](https://github.com/ARM-software/abi-aa/blob/main/cppabi32/cppabi32.rst)
+uses four-byte pointers. The reader checks REL, RELA, Android APS2,
+RELR and Android RELR extents. Bit zero of a code pointer selects Thumb
+under [AAELF32](https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst).
+The reader keeps odd data addresses intact. A duplicate relocation or a
+damaged packed table contributes no new entries. On ELF64 and Mach-O
+the additional discovery pass requires loader evidence for both the RTTI
+and the slot. An inferred function start reports `data_pointer`. An ordinary
+class query can also inspect fixed addresses in images without rebasing.
+
+A qualified non-const symbol alone leaves the implicit object uncertain.
+For a verified slot the read-time declaration can include `Gauge* arm_r0`
+or `Gauge* x0` when the remaining parameters fit the observed locations.
+Inspect `classes.signature.parameters[].object_evidence` for the address
+point and zero-based slot. ARM32 placement requires contiguous core
+registers and excludes wide integer pairs. The code keeps the original
+access scale when changing a parameter's type, including on later pages.
+An annotated declaration retains precedence. A virtual call's byte
+offset equals the slot number times the target pointer width.
+
+### PE x64 FH3 catch routines in revision 1
+
+On Windows a C++ catch can run in a separate routine that accesses the
+parent's frame. Its return value can direct the exception runtime to an
+address in the parent. See [Windows exception handling in LLVM](https://llvm.org/docs/ExceptionHandling.html#exception-handling-using-the-windows-runtime)
+and [Microsoft's discussion of FH3 and FH4](https://devblogs.microsoft.com/cppblog/making-cpp-exception-handling-smaller-x64/).
+
+When a mapped FH3 catch has no proven continuation, its address appears
+in the partial reasons and the text. The ordinary function keeps its own
+control flow. A handler with an independent runtime row may also appear
+as a separate `catch_handler_<address>` routine. This analysis considers
+up to eight distinct handlers and shares the owner's instruction and
+block budgets. Each handler must fit in one block, within 96 instructions
+and a 1 KiB runtime interval. A plain return can be followed by up to 15
+padding bytes. The analysis does not equate a handler's return with the
+parent's result or assume which exception will match. Unresolved
+continuations still make the function partial.
 
 ### Registers left changed for the caller (semantic bit 60, `PassSet::OUTPUTS_025_LATER`, `src/decompile/left_registers.rs`)
 
@@ -686,7 +901,9 @@ A VCVT from a fixed-point number of ARM32 reads the low bits of its register tha
 
 ### Profile ids
 
-A semantic profile id (`ProfileId` in `src/decompile/profile.rs`) is a 128-bit number. Its low 32 bits mean what they meant when the id was 32 bits wide: a native row below 0x1000, the table twin offsets 0x1000 to 0x100000, and the lazy layer offsets 0x200000 (Objective-C messages) to 0x80000000 (propagated types). Each later layer takes the next bit from bit 32 up (`NEXT_LAYER_OFFSETS`), is a lazy twin of every row like the layers below it, and leaves every earlier id, and so every earlier profile's text, as it was. Every place an id is kept writes it as decimal digits: the decompilation manifest's `semantic_profile`, the sweep key's `semantic_profile` and the sweep id digested from it, the semantic cache file name, the HIR document's `schema_version`, and the stale-artifact message. A 64-bit and a 32-bit number of one value are the same digits, so stores, sweep keys, cache names and pins written before the id was widened load and replay byte for byte. Widening the id was chosen over freezing 32-bit ids and numbering later profiles by a layer list or version, since it keeps one lookup, one twin rule and one written form for every profile. The callee-types layer is the first at bit 32, the array-types layer is at bit 33, the cast-types layer at bit 34, the names layer at bit 35, the return-types layer at bit 36, the use-types layer at bit 37, the mixed Boolean-arithmetic layer at bit 38, the pair-results layer at bit 39, the valid-C layer at bit 40, the source-structure layer at bit 41, the source-returns layer at bit 42, the unoptimized-switches layer at bit 43, the XOR-and-carry addition layer at bit 44, the loads-read-once layer at bit 45, the explicit-operands layer at bit 46, the called-starts layer at bit 47, the entry-spill-types layer at bit 48, the source-expressions layer at bit 50, the unwind-parts layer at bit 49, which applies over it although its bit is lower, the call-boundaries layer at bit 52, the current-signature-reads layer at bit 51, which applies over it although its bit is lower, the floats-and-saves layer at bit 55, the source-conditions layer at bit 54, which applies over it although its bit is lower, the same-answers layer at bit 56, the ARM32 tail-entry layer at bit 57, the shared ARM32 void-return layer at bit 58 and the 16-bit LEAVE layer at bit 53. In order from there, `current()` applies ARM32 integer predicated writes (61), arm64e.x1 (63), the layers from Darwin `exit` through guarded clamps (64 through 73 in ascending order), ARM32 conditional subtract-to-zero (62), Linux `exit` (59), SIMD conversions (74), stack store coverage (75) and x86-64 call evidence (76). Bit 76 covers stack argument widths and ELF unwind evidence, including indirect calls without a known target and split parts without a call. Earlier plans keep their semantic keys and callee-source digests. Bit 90 makes a frame address plus an index a stack address for the folding of loads past stores (see Condensed forms). Bit 91 keeps a floating-point result that reaches a caller's next call untouched (see Return types). Bit 92 does not take a call that RDX reaches untouched for an overwrite of RDX (see Pair results). Bits 90 to 92 apply to x86-64 graphs only: a sweep key takes them together with the x86-64 declaration bits 80 and 81, with the callee-source digest of that profile, and the tail jump bits 100 to 102 and the unwind-owners bit 110 stand over that key. Bit 60 is reserved. Each graph selects the applicable layers in that order.
+A semantic profile id (`ProfileId` in `src/decompile/profile.rs`) is a 128-bit number. Bits 0 through 6 select the native row. Bits 7 through 11 encode an unsigned output revision. Zero preserves every ID through 0.2.6. Revision 1 adds the rules described in the [regression report](../benchmarks/output-revision-1/README.md). Unrecognized revisions fail profile lookup. The complete ID participates in cache and sweep identity. Reading a stored document by an explicit pin can still return its saved bytes. Reconstructing a derived document requires its original profile.
+
+Higher bits select the table twin offsets 0x1000 to 0x100000, and the lazy layer offsets 0x200000 (Objective-C messages) to 0x80000000 (propagated types). Each later layer takes the next bit from bit 32 up (`NEXT_LAYER_OFFSETS`), is a lazy twin of every row like the layers below it, and leaves every earlier id, and so every earlier profile's text, as it was. Every place an id is kept writes it as decimal digits: the decompilation manifest's `semantic_profile`, the sweep key's `semantic_profile` and the sweep id digested from it, the semantic cache file name, the HIR document's `schema_version`, and the stale-artifact message. A 64-bit and a 32-bit number of one value are the same digits, so stores, sweep keys, cache names and pins written before the id was widened load and replay byte for byte. Widening the id was chosen over freezing 32-bit ids and numbering later profiles by a layer list or version, since it keeps one lookup, one twin rule and one written form for every profile. The callee-types layer is the first at bit 32, the array-types layer is at bit 33, the cast-types layer at bit 34, the names layer at bit 35, the return-types layer at bit 36, the use-types layer at bit 37, the mixed Boolean-arithmetic layer at bit 38, the pair-results layer at bit 39, the valid-C layer at bit 40, the source-structure layer at bit 41, the source-returns layer at bit 42, the unoptimized-switches layer at bit 43, the XOR-and-carry addition layer at bit 44, the loads-read-once layer at bit 45, the explicit-operands layer at bit 46, the called-starts layer at bit 47, the entry-spill-types layer at bit 48, the source-expressions layer at bit 50, the unwind-parts layer at bit 49, which applies over it although its bit is lower, the call-boundaries layer at bit 52, the current-signature-reads layer at bit 51, which applies over it although its bit is lower, the floats-and-saves layer at bit 55, the source-conditions layer at bit 54, which applies over it although its bit is lower, the same-answers layer at bit 56, the ARM32 tail-entry layer at bit 57, the shared ARM32 void-return layer at bit 58 and the 16-bit LEAVE layer at bit 53. In order from there, `current()` applies ARM32 integer predicated writes (61), arm64e.x1 (63), the layers from Darwin `exit` through guarded clamps (64 through 73 in ascending order), ARM32 conditional subtract-to-zero (62), Linux `exit` (59), SIMD conversions (74), stack store coverage (75) and x86-64 call evidence (76). Bit 76 covers stack argument widths and ELF unwind evidence, including indirect calls without a known target and split parts without a call. Earlier plans keep their semantic keys and callee-source digests. Bit 90 makes a frame address plus an index a stack address for the folding of loads past stores (see Condensed forms). Bit 91 keeps a floating-point result that reaches a caller's next call untouched (see Return types). Bit 92 does not take a call that RDX reaches untouched for an overwrite of RDX (see Pair results). Bits 90 to 92 apply to x86-64 graphs only: a sweep key takes them together with the x86-64 declaration bits 80 and 81, with the callee-source digest of that profile, and the tail jump bits 100 to 102 and the unwind-owners bit 110 stand over that key. Bit 60 is reserved. Each graph selects the applicable layers in that order.
 
 Bit 63 was the last bit of the 64-bit id, so the id is now 128 bits wide, the same way it went from 32 to 64 bits: its low 64 bits mean what they meant before, and layers after the arm64e.x1 layer take bits 64 and up (`NEXT_LAYER_OFFSETS`). An id below 2^64 is written exactly as before, as a JSON number, in the manifest, the sweep key and its digest, the HIR page and the MCP replies, and as the same digits in the cache file name and messages; so every store, sweep id, cache name and pin written by a build with 64-bit ids loads and replays byte for byte. An id with a bit above 63 is written as a JSON string of its decimal digits (`"18446744073709551652"`), because a `serde_json::Value`, which every MCP reply passes through, and a JavaScript number cannot hold an integer above 2^64 (JavaScript loses digits above 2^53 already). Reading takes exactly these two forms (`profile::id_serde`): a narrow id written as a string, a wide id written as a number, a sign or a leading zero is refused, so each id has one written form and a digest over it one value. A build that reads ids as 64-bit numbers refuses the string form ("invalid type: string") instead of reading part of the id, and a wide id never names a cache file, sweep or pin such a build computes for itself. A wide id that no layer of the reading build claims names no profile, so its artifact is reported unsupported rather than served under another profile. The Darwin `exit` layer (see "Darwin system calls") is the first at bit 64, so `current()` and the keys of sweeps v150 and v151 are wide ids.
 
@@ -704,8 +921,8 @@ Bit 63 was the last bit of the 64-bit id, so the id is now 128 bits wide, the sa
 From the constant-literal twin of every native profile (id offset 0x200000, `PassSet::CONSTANT_LITERALS`, the semantic key of new sweep plans after v114; `src/decompile/literals.rs`), a 64-bit constant, or a 32-bit one zero-extended to 64 bits, that the code reads as an address prints as what it points at. That includes an AArch64 `adrp`+`add` pair, an x86-64 RIP-relative `lea`, and any other address the lifter and simplifier fold to a constant (relocated, PAC-stripped or chained-fixup pointers they resolved).
 
 - **Read as an address** means every use of the constant, followed through phis, conditional values and zero extensions, is a call argument, a returned or stored value, a load or store address, the base of an addition, or an operand of `==`/`!=`. Any other use (arithmetic, masks, shifts, a branch condition, an indirect call target) keeps the address everywhere.
-- **A string.** When no use is an address, offset or comparison, and the constant points at the start of a NUL-terminated string of a section that is neither writable nor executable (ELF `.rodata` and merged-string sections, Mach-O `__cstring`, PE `.rdata`), it prints as the string's C literal: `v2 = (uint64_t)"Max depth exceeded\n" /* 0x35ccad */;`, or without the cast when it is passed straight to a call, `BIO_printf(x0, "Max depth exceeded\n" /* 0x35ccad */)`. In a section of strings only any byte starts one (a shared tail included) and any bytes may be in it; in `.rodata`/`.rdata`, which hold other constants too, the byte before must end a string or the section must start there, and the string must read as text (at least two characters of UTF-8, no control character other than tab, line feed and carriage return). On PE a UTF-16 string prints as `L"..."`. A string that does not end within 4096 bytes keeps the address. Writable data never prints as a literal: its bytes can change at run time.
-- **Escapes.** The literal is printable ASCII only: `\"`, `\\`, `\?`, `\n`, `\t`, `\r`, `\a`, `\b`, `\f`, `\v`, other control bytes and bytes that are not UTF-8 as `\xNN` (followed by `""` when a hexadecimal digit comes next), non-ASCII characters as `\uXXXX`/`\UXXXXXXXX` (C1 controls as the `\x` escapes of their UTF-8 bytes), and a `/` next to `*` or `/` as `\x2f`, so no comment marker and no bidirectional control appears in the text. At most 200 characters are shown; a longer string is cut and says so: `"..." /* 0x4f2a10, truncated, 1834 bytes */`.
+- **A string.** For the extra bounded slice and wide-argument rules see [revision 3](#x86-64-output-revision-3). When no use is an address, offset or comparison, and the constant points at the start of a NUL-terminated string of a section that is neither writable nor executable (ELF `.rodata` and merged-string sections, Mach-O `__cstring`, PE `.rdata`), it prints as the string's C literal: `v2 = (uint64_t)"Max depth exceeded\n" /* 0x35ccad */;`, or without the cast when it is passed straight to a call, `BIO_printf(x0, "Max depth exceeded\n" /* 0x35ccad */)`. In a section of strings only any byte starts one (a shared tail included) and any bytes may be in it; in `.rodata`/`.rdata`, which hold other constants too, the byte before must end a string or the section must start there, and the string must read as text (at least two characters of UTF-8, no control character other than tab, line feed and carriage return). On PE a UTF-16 string prints as `L"..."`. A string that does not end within 4096 bytes keeps the address. Writable data never prints as a literal: its bytes can change at run time.
+- **Escapes.** Before [x86-64 output revision 3](#x86-64-output-revision-3), a literal uses printable ASCII only. The escape forms include `\"`, `\\`, `\?`, `\n`, `\t`, `\r`, `\a`, `\b`, `\f`, `\v`, other control bytes and bytes that are not UTF-8 as `\xNN` (followed by `""` when a hexadecimal digit comes next), non-ASCII characters as `\uXXXX`/`\UXXXXXXXX` (C1 controls as the `\x` escapes of their UTF-8 bytes), and a `/` next to `*` or `/` as `\x2f`, so no comment marker and no bidirectional control appears in the text. At most 200 characters are shown; a longer string is cut and says so: `"..." /* 0x4f2a10, truncated, 1834 bytes */`.
 - **A data name.** Otherwise, a constant at the start of, or inside, a data object a symbol table (ELF `STT_OBJECT`, Mach-O non-code section symbols) or a PE export at a non-executable address names prints as `&name`, `(uint64_t)&name` where it is used as an integer, and `((uint64_t)&name + 0x10)` for an address inside the object; inside is answered only for a symbol that gives its size. A writable object is named like any other: the name stands for its address, not its contents. A name is printed only when it is a plain ASCII identifier that is not a C keyword or type, a register of the function, or one of zword's own forms (`vN`, `sub_<hex>`, `stack_<hex>`, `L_<hex>`, `unknown_...`); otherwise the address stays.
 - **The address stays checkable.** The comment after each one gives the constant. The rendering is one token, as the address was: kind `string` (or `global` for a name), entity `address` (the constant), basis `assumed`. The bytes and the name are observed in the image at that address; that the constant is used as a pointer to them is inferred from its uses, which is what `assumed` says.
 - **Bounds.** The literal pass examines at most 128 constants per function. Under semantic bit 105 it charges at most 128 KiB for string probes. Each successful probe costs its returned length plus one for the preceding byte, including a retry or a read at the start of a section. Further constants keep their addresses. Earlier profiles retain their original read sizes at the boundary so saved text can be reproduced. The counter excludes the separate two-byte check in the names layer for short strings and the backward checks for shared tails, which request up to 256, 64 and 16 bytes in turn.
@@ -1370,6 +1587,387 @@ The layer trusts a word only where the idiom stands:
 
 The bit is selected for an ARM32 ELF graph of IR schema 61 that names a profiling call or holds one of these A32 words; other ARM32 graphs, and raw firmware, keep their profile and their graph. It applies to one-function requests, to new sweeps of linked ARM32 ELF images and to relocatable objects, which are analysed through their laid-out image. A sweep plan without the bit is analysed as before the APCS analyzer, so earlier profiles and sweep keys keep their graphs and text.
 
+## x86-64 output revision 3
+
+An x86-64 request can select revision 3. The profile, instruction and
+function-index identities keep earlier documents separate. The selected
+packed-instruction variant uses IR document schema 62. Other graphs keep
+their applicable earlier IR schema. A change in output revision alone
+does not imply that instructions were reinterpreted. A pinned read follows
+the producing profile. Optional fields in the type and provenance reports
+default to absent or empty when reading older documents.
+
+### Dispatch evidence
+
+- A sparse `switch` can come from successive tests, ordered comparisons,
+  early returns or a final conditional choice. The structurer partitions
+  the entire bit pattern domain of one selector. It accounts for signed
+  ordering, reversed operands, the taken edge and wraparound. Misses must
+  converge on the same continuation or a proved identical pure result.
+  It declines transformations that would repeat a read, lose a side effect,
+  capture a break or require an extra label. Each candidate allows 64 tests,
+  128 labels, small intervals of at most 16 keys and 2,048 statement nodes.
+- A guarded table can have a shifted origin, a second mapping table or
+  several paths to the same bounds check. The reaching definitions and
+  guards must still establish the domain. In particular, ordinary calls
+  can invalidate a base register. A leaf-function proof is local to a
+  particular table and register. It gives no general exception to the call
+  convention.
+- For a PE32+ function with an independent runtime-function range, an
+  unbounded RIP-relative signed-dword table may yield a verified prefix.
+  Its row count is **not an upper bound on the selector**. A valid local
+  target, read-only data, separate starts, instruction boundaries and
+  the owner range constrain acceptance. The ordinary cap is 128 rows.
+  A separate reference marking an exact end permits up to 256. The
+  `x86_64_rip_relative_i32_prefix` encoding stays partial with an
+  indirect default, preserving the original address expression. A
+  constant index that simplifies to a single proved target has its own
+  fixed-jump evidence.
+- `StoredSwitch` identifies the dispatch instruction, source, selector
+  value, width, grouped keys and default. Key values are unsigned bit
+  patterns at that width. `dispatch_index` subtracts the displayed
+  origin modulo the width before any physical row remapping. A key can
+  have no concrete target when its arm is synthetic. `Absent` means
+  there is no printed default. `Body` identifies a structured default.
+  `Indirect` keeps the unresolved transfer. Several displayed copies
+  can refer to the same instruction. The document limits this mapping
+  to 512 sites and 16,384 labels.
+
+### Types and data references
+
+- Consistent reads can give a parameter a read-only integer, structure or
+  nested pointer view. Signed loads, access width, byte strides and field
+  offsets inform the spelling. Conflicts, escaping values and incompatible
+  uses constrain inference. The qualifier describes accesses through that
+  view only. Synthetic `field_<offset>` names carry the byte displacement
+  in hexadecimal. A reported field has kind `field` and source
+  `inferred_from_use`. No source identifiers or unique object layouts
+  are implied.
+- `LibraryTypes.layouts` exposes each displayed synthetic layout with
+  numeric byte offsets, field widths, type spellings, pointer targets
+  and packing. `min_bytes` ends after the last field.
+  `frame_bytes` describes the inferred frame slot, including any tail
+  padding. This need not match the size of the original object. The
+  `field_at` lookup matches a field start exactly. A field token
+  can refer to an HIR value with its own access width, kind and
+  contributing instruction origins. A single wide zero store can
+  appear in multiple fields. Views are bounded to 512 fields and 256
+  recorded accesses per function, with up to eight accesses per field
+  and eight origins per access. Overflow is marked at the corresponding
+  level. An omitted layout leaves the printed definition intact.
+- A length can belong to one SSA use of an address even when another use
+  refers to a different span of the same pool. Adjacent arguments or
+  stores provide a candidate pointer and byte count. The bytes must form
+  readable UTF-8 in the bounded, read-only probe. A declaration requiring
+  a wide input supplies separate evidence for a UTF-16LE interpretation.
+  The pass does not turn bounded byte slices into C string types.
+- `SliceLength::Bytes(n)` reports the observed count. In
+  `SliceLength::Tagged(word)` the observed odd integer is retained.
+  The candidate length is `word >> 1`. This heuristic requires the
+  ordinary view to fail and corroboration at the proposed end or from
+  independent references using the same placement. It is explicitly
+  marked *possible* and never rewrites the argument or the length store.
+  Neither a nearby zero nor an odd number alone proves a string layout.
+- Eligible Chinese ideographs, Japanese kana and Hangul can appear as
+  UTF-8 in the displayed text. Control characters, bidi controls, invalid
+  bytes and delimiters retain escapes. Token offsets count UTF-8 bytes.
+  The full byte count excludes any terminator. A following zero, observed
+  encoding, wide prototype and display truncation have separate fields.
+- The pinned string report associates a literal with its SSA value,
+  direct arguments and stores. `passed_by_address` records an address
+  reaching a call with the store still visible. This establishes no
+  dereference inside the callee. A store link needs a bounded walk of
+  memory definitions without an intervening alias or unknown effect.
+  The report retains at most 1,024 string sites per document, eight
+  direct arguments, eight writes per site and eight arguments per write.
+  Respect the truncation fields. Paged reads can omit details when
+  evidence is ambiguous, historical or over the 8 MiB document budget.
+
+### Returned values, instructions and exception handlers
+
+The PE x64 register evidence supplements the
+[Microsoft x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170).
+`__with_rdx(a, d)` projects the first operand as the normal result and
+keeps the second as the value of RDX on that return. Its comment gives
+the address of a call whose continuation reads RDX. The PE pass requires
+a full definition of both integer registers after the last call on every
+return path, a complete graph, no conflicting prototype and resolved SSA
+values. A direct reader can be found among the first 64 calls and up to
+12 straight-line instructions per call. Failure to find one in that
+prefix proves nothing about other callers. A separately proved packed
+calculation in XMM0 can return a `uint128_t` bit pattern. The
+`register_outputs` field records the register and width of the
+expression. A caller may read fewer bits. Neither form establishes an
+original C structure, vector type or argument list.
+
+The lifted x86-64 operations cover selected packed comparisons, integer
+arithmetic, shuffles, widening, shifts, sign masks, tests, conversions,
+floating-point operations and memory transfers. A YMM register has an
+XMM low half and a separate `ymmN_hi` high half. The evaluator reads both
+before committing results. A 256-bit memory operand uses two ordered
+16-byte accesses. The model excludes masking, the top 256 bits of a ZMM
+register, cache hints, fault timing and atomicity of the combined access.
+The floating-point data model assumes nearest-even rounding, masked
+exceptions and gradual underflow. It does not compute floating-point
+exception status. The new pseudocode intrinsics document data flow.
+The portable C shim does not implement every intrinsic.
+
+The flag model separates overflow from signed ordering and keeps the
+two independent carry inputs for
+[ADCX](https://cdrdv2-public.intel.com/789575/253666-sdm-vol-2a.pdf#page=140)
+and [ADOX](https://cdrdv2-public.intel.com/789575/253666-sdm-vol-2a.pdf#page=159).
+Scalar vector masks distinguish ordered and unordered inputs according to
+the [comparison predicate](https://cdrdv2-public.intel.com/789575/253666-sdm-vol-2a.pdf#page=292).
+The implicit-length packed string index form models the index and
+arithmetic flags from one read of the operands. Its interpretation
+uses the [control byte](https://cdrdv2-public.intel.com/858447/253667-088-sdm-vol-2b.pdf#page=3)
+and [index operation](https://cdrdv2-public.intel.com/858447/253667-088-sdm-vol-2b.pdf#page=271).
+Additional instruction references cover
+[integer min/max](https://cdrdv2-public.intel.com/858447/253667-088-sdm-vol-2b.pdf#page=347),
+[non-temporal stores](https://cdrdv2-public.intel.com/858447/253667-088-sdm-vol-2b.pdf#page=97),
+[signed](https://www.felixcloutier.com/x86/pmovsx) and
+[unsigned widening](https://www.felixcloutier.com/x86/pmovzx),
+[insertion](https://www.felixcloutier.com/x86/pinsrb:pinsrd:pinsrq),
+[blending](https://www.felixcloutier.com/x86/vpblendd),
+[permutation](https://www.felixcloutier.com/x86/vpermd:vpermw)
+and [bit tests](https://www.felixcloutier.com/x86/ptest).
+The fixtures and Rust implementation are original work.
+
+For PE x64, the stored graph can carry both
+[unwind evidence](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64?view=msvc-170)
+and a validated handler-specific table. A C scope distinguishes filter
+callbacks, the execute-handler sentinel and termination callbacks. A
+local dispatcher requires structural evidence including the flow of
+arguments into [RtlUnwindEx](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlunwindex).
+An FH3 record can provide IP states, unwind callbacks, protected
+regions and catch descriptors. Use the instruction VA with `scope_at`.
+Only `low..=high` covers the protected body. An unknown state lookup
+differs from a known state with no cleanup. Typed catch metadata gives
+descriptor addresses. Neither a catch descriptor nor a continuation
+address means a particular exception will select it. The dispatcher,
+restored machine state and source-level exception syntax are outside
+this model. FH4 requires its own metadata decoder.
+
+The FH3 field layout was cross-checked against LLVM's public
+[handler metadata](https://raw.githubusercontent.com/llvm/llvm-project/main/llvm/include/llvm/CodeGen/WinEHFuncInfo.h#L55-L71)
+and [emission order](https://raw.githubusercontent.com/llvm/llvm-project/main/llvm/lib/CodeGen/AsmPrinter/WinException.cpp#L780-L820).
+These sources are published under Apache-2.0 WITH LLVM-exception.
+No LLVM code or third-party pseudocode is included in the implementation.
+
+The structure check compares the executable statement tree to lifted IR
+under bounded inputs. `check` retains strict whole-register comparisons.
+`check_abi` can use the observable width for certain scalar x86 returns
+and Microsoft x64 arguments. Report both outcomes separately. They
+share lifter assumptions and cannot establish a signature or whole-program
+equivalence. The [Windows x64 check](../benchmarks/output-revision-3/README.md)
+also compares selected printed expressions to independently written
+source expectations.
+
+## PE x64 output revision 4
+
+Revision 4 selects PE x86-64 graphs, including x64 COFF objects processed
+by that front end. Other x86-64 graphs still select revision 3. A pinned
+older function or sweep keeps its previous rules. The new callee log can
+record which integer argument registers a PE callee defines on every
+normal return, even if the caller never names those registers.
+
+### Values between calls
+
+For direct Microsoft x64 calls, the recovery pass compares the callee's
+observed reads, its closed-body analysis and its upper bound on possible
+reads. It uses an agreed prefix of RCX, RDX, R8 and R9. A helper, import,
+known declaration, conflicting evidence or a gap in that mask prevents
+this inference. The pass considers up to 64 distinct targets per build.
+It preserves existing floating-point and stack positions. A register
+the caller sets but the callee ignores can still have been a parameter
+in the source program. A retained guess gets a low-confidence mark.
+
+When the only reported gaps in a callee are calls through verified import
+slots, up to eight targets per build can receive an additional local
+check. It accounts for every use of each excluded incoming register,
+including the flags of self-zeroing XOR or SUB instructions. A read before
+zeroing still counts. The remaining prefix must agree with the local
+data-flow bound. A trailing input carried straight through from the
+caller's entry can then be omitted. The import's behavior remains open.
+
+If a producer defines RDX on every normal return and the next call reads
+RDX, the text can pass `__result_rdx()` through a local without an
+intervening move. At a join both paths need a definition. The text keeps
+the individual producers on their own branches. An intervening write
+supersedes the earlier value. A missing first input no longer hides a
+known second input in a verified prefix. The unresolved position stays
+visible, for example `f(/*?*/ unknown_rcx_1005, 0x1f)`. Copying a still
+unknown volatile integer register to RAX can likewise produce an explicit
+unknown return. Both cases remain partial.
+
+`NativeAnnotations.calls` lists the occurrences on each page. Each
+`site` identifies the call instruction. A duplicated statement can show
+the same site twice. A continuation or handler has its own `routine`
+and SSA value numbers. An ambiguous match has no `details`.
+
+* `details.inputs.positions` gives the displayed order, SSA operand width,
+  register or stack offset, confidence and source. `callee_read` is true
+  for an observed read, false for an excluded read and absent when the
+  pass cannot decide. This describes compiled code. It does not establish
+  a source signature. `incomplete` concerns placement. Inspect
+  `depends_on_unknown` separately for the value in each position.
+* `producers` links scalar dependencies to prior call instructions, their
+  targets when known, and their output registers. A merge can have
+  alternative producers. An expression can use several together. The
+  trace stops at loads and calls. Per argument it visits at most 32 SSA
+  values and records up to eight instruction addresses and eight producer
+  rows. Check `truncated`. A routine has a 2,048-position budget, with
+  an empty call costing one. Later calls can lack `inputs`.
+* `details.protection` uses the instruction address and the original
+  owner's half-open range. C scope rows retain filters, continuations and
+  finally callbacks. FH3 names the interval, state, candidate handlers,
+  decoded exits and cleanup order for a **full** unwind. A selected catch
+  can stop it earlier. FH4 links decoded protected ranges to the catch
+  and continuation. These records add no ordinary control-flow edges.
+  They cannot determine which exception occurs, the filter outcome or the
+  machine state the runtime restores.
+
+The protection lookup considers the first 128 call instructions in an
+owner, with up to 16 rows per list and a truncation flag. The text
+summarizes up to 32 protected C or FH3 calls per section. Missing metadata,
+an unsupported table or a budget limit can leave a call without evidence.
+Absence alone gives no guarantee that a call cannot throw.
+
+## PE x64 output revision 5
+
+This revision applies to x86-64 graphs from the PE front end, including
+COFF objects. Earlier pins and in-progress sweep plans retain their own
+rules. The new evidence belongs to the routine that supplied the SSA.
+
+### Conditional pointer values
+
+The text describes possible pointer values for a computed call. The
+matching `calls[].details.indirect` in the native annotations gives
+`paths` with guards, memory reads and an outcome. A condition records
+its polarity. A join records both ends of the incoming edge. A simple
+diamond also records the corresponding branch condition. A select in
+the slot address can split the search for the last write.
+
+Treat the alternatives as an overapproximation. A `constant` is a numeric
+value. It can be a non-code address, an infeasible alternative or even
+zero. A `symbolic` value depends on inputs or a remaining computation.
+A `call_result` identifies the producer instruction and return register.
+The pointer returned by a factory can vary between invocations.
+An `open` path gives the reason and the instruction when available.
+For example, an object whose table pointer is read from incoming memory
+can give `load64((load64(entry.rcx) + 0x18))` without a concrete callee.
+Neither the direct target field nor the call signature changes.
+
+### Memory witnesses
+
+The first page supplies selected `memory` rows. Match an argument's
+`reads` to their `value` IDs. A child routine carries its own rows in
+`routines[].memory`. Each memory step identifies the load, byte address
+expression, bit width, disjoint stores passed in reverse order and, if
+proved, the full-width store and its SSA operand. An unconditional
+64-bit pointer copy can supply a later address computation.
+
+Addresses use 64-bit wrapping arithmetic. The pass subtracts the load
+address from the store address, combining equal SSA terms. A constant
+difference determines byte overlap directly. With variable terms, their
+common power-of-two divisor gives all possible offset residues. For
+example, four-byte accesses at `base + 8*i` and `base + 8*j + 4` are
+disjoint for all indices. Removing the 4 makes overlap possible.
+Different input registers alone give no disjointness guarantee.
+
+The model assumes ordinary sequential memory. A partial overwrite,
+possible alias, intervening call, ordered access, unmodeled effect or
+loop back edge blocks the corresponding inference. The machine accesses
+remain in the lifted program. The pass considers up to 64 indirect sites
+and 64 loads following stores or memory joins per routine. Each trace has
+48 visits, depth 16 and at most eight alternatives. Check `truncated`
+even if every displayed value is numeric. Text shows up to 24 notes per
+routine and four paths per note. Missing evidence leaves the question open.
+
+### Exception selection
+
+`CallProtection::select` evaluates one first-pass search using observations
+for the same instruction, frame and event. The caller supplies each filter
+result or type-compatibility test by its record VA. See Microsoft's
+[SEH filter semantics](https://learn.microsoft.com/en-us/cpp/cpp/try-except-statement?view=msvc-170)
+and [C++ handler order](https://learn.microsoft.com/en-us/cpp/cpp/how-catch-blocks-are-evaluated-cpp?view=msvc-170).
+
+* SEH accepts the three standard filter results. A negative one requests
+  resumption, zero continues the search and one selects the continuation.
+  A noncontinuable event blocks resumption. A termination callback does
+  not participate in the search.
+* For an ordinary C++ throw, the FH3 search visits strictly nested tries
+  from inside out and handlers in their original order. Missing compatibility
+  evidence stops before a later catch-all. Descriptor equality alone
+  cannot establish compatibility. A selected catch address denotes a
+  funclet entry. Its normal exit and the full unwind chain are separate facts.
+* Duplicate, foreign or invalid observations yield `invalid_facts`.
+  Ambiguous nesting, a truncated table or FH4 continuation evidence alone
+  cannot select a handler. `continue_search` concerns this frame only.
+
+The [native example](rust-library.md) accepts a pinned JSON observation
+as its fourth argument. It emits a separate selection record and preserves
+the static text, page annotations and pin.
+
+## PE x64 output revision 6
+
+This revision retains the image graph and the earlier pin formats. The
+new fields are optional. They belong to one call occurrence in one routine.
+New PE x64 and COFF sweeps select the call-site schema used by individual
+requests, including when the base plan predates that schema. Both readers
+can then attach the same notes to calls that survive printing.
+
+### Table slots and register copies
+
+For a computed call through two pointer loads, `calls[].details.dispatch`
+identifies the base SSA value, both load instructions and a nonnegative
+aligned displacement. For example, `load64(load64(entry.rcx) + 0x18)`
+reads slot 3 using eight-byte entries. `base_argument`, when present,
+is the zero-based displayed argument with the same SSA value as the
+base. Text numbers the first argument as 1. When the base is a register
+result of an earlier call, `base_producer` identifies that call and its
+register. `depends_on_unknown` warns
+that an input to the access path is uncertain. A table can be writable.
+This evidence establishes neither its class nor the code address in it.
+Use `indirect.paths` for the possible contents of the slot.
+
+`xmm_forward` records the earlier call, the copying instruction and the
+number of low bits copied from XMM0 to XMM1, XMM2 or XMM3. The scan
+requires contiguous instructions in one block and reaches the consuming
+call or tail transfer within eight instructions of the first call.
+Only a single register copy and a short list of integer instructions
+are accepted. The source register could contain a temporary. Argument
+count, callee reads and inferred types are unchanged.
+
+### Private frame accesses
+
+For an otherwise inconclusive address difference, the memory walk can
+also prove that an access is to a private Win64 frame slot and the other
+address is independent of the frame. It uses the decompiler's existing
+stack derivation and escape checks, including caller-reserved home space.
+`private_frame_skips` lists the corresponding subset of `disjoint_stores`.
+An intervening call, ordered access, partial overwrite or possible alias
+still stops the walk. If extending the walk through a private frame store
+would exhaust the analysis budget, it retries once with that extension
+disabled to preserve other branches.
+
+### FH4 first-pass search
+
+The reader replays compressed FH4 maps using only the byte witnesses in
+the graph. It checks the function-info reference, handler records, file
+offsets, protected intervals and continuations. Verified candidates carry
+`search` with a try record, half-open state range, qualifiers and optional
+type descriptor. A fallback requires an explicit ellipsis flag. A missing
+row, unsupported map, conflicting witness or unverified continuation leaves
+the search incomplete.
+
+For an ordinary C++ exception, supply compatibility results by
+`handler_record` as in revision 5. Two continuations for one handler
+record share a single test. Strictly nested tries are searched from the
+inside out. A missing type result yields `need_match` before any later
+fallback can be selected. A successful `select_catch` gives the handler
+entry. The exact continuation and restored register values remain open.
+
 ## What the text does not claim
 
 These print where zword could not recover the meaning; a reader or a compiler must not treat them as behaviour:
@@ -1397,3 +1995,61 @@ These print where zword could not recover the meaning; a reader or a compiler mu
 `zw_pair(low, high)` builds the `uint128_t` a function of the pair-results layer returns from the values its return leaves in `rax`/`x0` and `rdx`/`x1` (above, "Pair results").
 
 `zw_effect` implements the effects whose operands are all in the text: wide multiply and divide at 8, 16, 32 and 64 bits from their `src` (the explicit-operands layer), or, in text before that layer, on the one register the text gives besides RAX and RDX (an operand that is RAX or RDX itself, or a memory operand whose address is in RDX, is not in such text and stops). A multiply sets CF and OF where the product does not fit in the operand's width; a read of a flag the multiply or divide leaves undefined stops. It also implements string stores and moves with or without a count, CPUID and RDTSC (on an x86-64 host, by the instruction itself: machine state the text cannot state), AArch64 RBIT at 32 and 64 bits, the x86 bit scans and counts (BSF, BSR, LZCNT, TZCNT, POPCNT) at 16, 32 and 64 bits from their `src` (a BSF or BSR of zero leaves its destination undefined and stops), and on an AArch64 host the pointer authentication effects (by the instruction itself, through x17 and x16). An effect with one destination register gives its result in every general-register field, since the text reads only the destination's (`.rcx`). The effect state also carries `fpcr`, `fpsr` and `v0`..`v31`, so a floating-point effect compiles, and a `src` field for a bit count's source; a bit count without a width or without `src` (the form printed before batch 6, which gave neither the operand width nor a memory source's value) stops; the AArch64 floating-point effects themselves stop, because their names do not carry everything the instruction needs (operand order of `fdiv`, the signedness of a conversion). Every other effect, `__opaque`, the control intrinsics above and a read of an unknown value stop the run with the reason, because the text does not say what happens there. `__x86_save_vector_arguments(p, c)` is not an effect: the replay translator maps it to `zw_save_vector_arguments`, which stores the entry values of `xmm0` to `xmm7` from `p` on when `c` holds.
+
+## PE x64 output revision 7
+
+The PE x64 and COFF x64 request keys advance together. PE image queries
+apply to linked x64 images only. Earlier requests keep their selected
+profile. Recorded image answers are replayed with the originating pin.
+
+### Indirect call evidence
+
+A fixed 64-bit pointer load can have a `fixed_slot` record. The optional
+`image_target` is the original little-endian word at that address when it
+points to file-backed executable bytes in the same image. A loader write,
+a subsequent store or a dispatch helper may change the effective target.
+The record adds no direct edge. A recognized Control Flow Guard helper
+keeps the forwarded expression already shown by the renderer.
+
+`StoredCall::observed_target` checks a supplied branch observation
+against a fixed slot or a two-load `dispatch`. It requires matching
+instruction addresses, an aligned slot and agreement between the loaded
+pointer and the observed branch destination. A table observation must
+also reproduce the slot address by checked addition. The example driver
+checks the pin, routine, call and tail flag first. The observation is
+external evidence about one invocation. The analyzer neither obtains a
+trace nor authenticates its source.
+
+### Types and scalar inputs
+
+`catch_type` records the raw MSVC TypeDescriptor spelling and a bounded
+qualified name for supported classes, structures and primitive types.
+A verified runtime import or thunk for `_CxxThrowException` and a constant
+RDX can identify a `ThrowInfo`. Its complete array of up to 16 conversions
+is retained in `throw_info.catchable`, in metadata order. An unknown
+descriptor prevents the array from being presented as complete.
+Catch qualifiers, handler ordering and the need for runtime match evidence
+are unchanged. Rethrows do not acquire a guessed type.
+
+The Win64 argument pass uses complete simple MSVC import spellings to
+identify written boolean bytes and scalar XMM inputs. An independent check
+recognizes the first use of XMM1 through XMM3 in a direct callee when it
+copies an intact register to nonvolatile vector storage. This adds a
+register input only after a contiguous prefix of available arguments.
+`copied_by_callee` records the read and `shown_input_bits` records the
+width actually displayed for a forwarded input. Neither a physical copy
+nor a known low byte proves the source signature. `known_low` can coexist
+with `depends_on_unknown` for a register whose upper bits remain uncertain.
+
+### Memory evidence
+
+A prior wider write can supply a fully contained read of up to 64 bits
+when all address terms cancel. `store_byte_offset` records the start of the
+little-endian slice. Only the selected bytes feed the result. A subrange
+cannot be used as a whole pointer copy. Partial coverage remains open.
+
+The private-frame proof can also apply to loads in the acyclic entry
+prefix before a frame address could have escaped. It stops at calls,
+opaque effects, ordered accesses and stores of stack-derived values.
+An unrelated earlier write can then be skipped even if a later call
+receives a frame address. The incoming memory state can still be unknown.

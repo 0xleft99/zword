@@ -314,6 +314,8 @@ Copy a binary into the import root, then ask in plain language ("Who calls Creat
 | Every reference to an address | `xrefs {"path":"app.exe","address":"0x140029de8"}` (also `decompile_rows`) |
 | Which code prints this text, and what does it do? | `find_string {"path":"tar","text":"Refusing to read","decompile_rows":1}` |
 | Objective-C or Swift classes | `metadata {"path":"App","kind":"classes"}` lists classes and up to three observed methods each. Add `"methods":0` for counts only or request `{"kind":"class","name":"BYBrain"}` for details. |
+| Which Swift type does a short name refer to? | `metadata {"path":"Directions","kind":"swift_type","name":"Point"}` may return `partial` with `candidates`. Query a unique qualified name from that list. |
+| Where is a selector used? | `metadata {"path":"Directions","kind":"senders","name":"turn:","limit":8}` pages slots, stubs and implementation records together. Follow each sender's own `target` and `next_offset` with `xrefs`. |
 | What is already in the store? | `list_store {}` |
 
 Addresses are hexadecimal strings with `0x`. A result for a call that named a `path` carries the `binary_id` (the SHA-256 of the file); pass it instead of `path` in later calls. An argument a tool does not take is rejected with the list of the arguments it accepts. A name is given as the file spells it (`main.(*reporter).Write`); the spelling pseudocode prints (`main___reporter__Write`) is accepted too. A function without a name has no `name` key in a row, and pseudocode calls it `sub_<address>`: pass its address.
@@ -378,13 +380,39 @@ For an Android method, look up its exact name across the APK with `find_dex_meth
 
 For an ARMv7 Mach-O slice, use `image.armv7_macho_entry.start` from `select_macho_slice` with `decompile_at`. Entry analysis is scoped to the verified Thumb interval. Use the returned canonical address with the graph and pseudocode pins when you need the original call bytes after detaching the input.
 
-For an APK's Dalvik code, use the compact catalog's `discover_tools` and `invoke_tool` for specialist operations, or start with the direct `--tools core,bytecode,materialize_member` catalog. Inspect the APK, materialize a `classes*.dex` member by its observed index, then inspect the child for the class definition index. Pass the child ID and class index to `read_dex_class_methods`, then call `decompile_dex_method`. The latter takes the class index and global method ID. Save its `artifact_id` for `read_dex_decompilation`. Repeat member selection for multidex APKs. APK entries under `lib/` that contain native ELF code use the native tools. [Android method and sweep workflow](agent-workflow.md)
+**Inspect an Apple bundle or all Universal slices.** Call
+`analyze_apple_bundle {"path":"Bearings.ipa","limit":4}` with the
+`--tools core,apple` catalog or the full server. Save the top-level
+`binary_id`. The result lists physical member and slice positions,
+declarations, per-image status, Objective-C and Swift counts, and
+library candidates. Follow each `next_link_offset` with `link_offset`
+on the same window. Advance `offset` using `next_offset` with the library
+offset reset. Use `read_child_origin` on the member's `origin_id`.
 
-For a native DEX declaration, call `android_jni_binding` with the parent APK ID, the original ZIP indexes of the DEX and selected ABI library, and the class and global method indexes. This verifies a direct constant library initializer and an exact named ARM64 or x86-64 export. Use the declaration for the JNI signature and the candidate address for native analysis. Runtime resolution remains unknown. Save the `binding_id` for `read_android_jni_binding` after the original APK is offline. With a restricted catalog, explicitly select both tool names.
+Use an image's own `binary_id` for `metadata`, `decompile` and
+`prepare_sweep`. `max_functions: 0` on the bundle call prepares the
+visible sweeps. A positive value up to 32 advances a shared candidate
+budget. Check the sweep IDs, pending counts, discovery gaps, assumptions
+and the original graph status. A target reached by a library ordinal
+and an export is a static candidate. Runtime dispatch is unknown. A
+name-only query for several distinct Objective-C classes, protocols or
+Swift types can return `partial` with paged `candidates`. Retain their
+addresses. See [whole-package JSON lines](cli-reference.md#apple-application-bundles-and-universal-mach-o)
+to process every admitted image in one CLI invocation.
 
-Materialize the selected ELF member and decompile the candidate address. Pass its `decompilation.artifact_id` and the `binding_id` to `render_android_jni`. Supported void functions show the JNI signature and discard the machine return value while retaining call evaluation. Check the typed result's status and call assumptions. The tool also works from the two saved pins after detaching the inputs. With a restricted catalog, select `render_android_jni` by name.
+**Analyze an APK.** Use `analyze_android_apk {"path":"app.apk","limit":4}` and retain the returned `binary_id`. The direct catalog `--tools core,android,bytecode,read_sweep_page` includes the package and member readers. Repeat the same `offset` and `limit` using the ID while `members[].detail.sweep.pending` is positive. Each request advances at most `max_methods` DEX definitions and `max_functions` native candidates across that window. Both accept 0 to 32. To read only the prepared state set both to 0. Use the child and sweep IDs with `read_dex_sweep` or `read_sweep_page`.
 
-**Fewer tools.** Use `--tools compact` for 19 direct tools plus on-demand discovery and invocation of specialist operations. Use `--tools core` for one-call questions, artifact import and inspection, and sweep jobs with direct schemas; the tools are listed under "One-step setup". Add `apple` for Apple containers or `bytecode` for managed artifacts. For a disc or archive, `--tools core,materialize_member,read_artifact_bytes,read_child_origin` also exposes member selection, original file-offset byte pages, and saved parent coordinates. [Unfamiliar-file workflow](quickstart.md#start-with-an-unfamiliar-file)
+Follow `jni.next_offset` with `jni_offset` before changing windows. Each JNI page covers declarations from this member window and can match ABI libraries elsewhere in the package. Once finished, use top-level `next_offset` as `offset` and reset `jni_offset`. Keep `index` for ZIP coordinates. Never substitute the filtered offset. Failed or unsupported siblings can coexist with usable results. Reduce `limit` and `jni_limit` for smaller replies. For a local full run see [CLI limits and streaming](cli-reference.md) under `apk-analyze --all`.
+
+For an APK's Dalvik code, use the compact catalog's `discover_tools` and `invoke_tool` for specialist operations, or start with the direct `--tools core,bytecode,materialize_member` catalog. Inspect the APK, materialize a `classes*.dex` member by its observed index, then inspect the child for the class definition index. Pass the child ID and class index to `read_dex_class_methods`, then call `decompile_dex_method`. The latter takes the class index across the physical DEX and the method ID local to that class’s DEX header. Save its `artifact_id` for `read_dex_decompilation`. Repeat member selection for multidex APKs. APK entries under `lib/` that contain native ELF code use the native tools. [Android method and sweep workflow](agent-workflow.md)
+
+Use `android_xml` with a standalone compiled XML path or a materialized `binary_id`. For an APK manifest keep the `origin_id`, inspect `summary.manifest` and follow `next_offset` for event rows. A label with `value_type` 1 references a numeric resource ID. Pass its `value_data` as a hexadecimal `numeric_id` to `android_resources` on the same APK's `resources.arsc` child. Read each matching configuration before using the string pool offset and index. These observations do not model Android's runtime defaults or overlays. On `reply_budget_too_small` retry at `retry_offset` with `max_reply_bytes` set to at least `required_bytes`.
+
+For a native DEX declaration, call `android_jni_binding` with the parent APK ID, the original ZIP indexes of the DEX and selected ABI library, and the class and method indexes together. This verifies a direct constant library initializer and an exact short or parameter-qualified export on ARM or x86, 32-bit or 64-bit. Reference and array descriptors are retained. New bindings use schema 2. A historical pin can lack validated initializer evidence. Use the declaration for the JNI signature and the candidate address for native analysis. Runtime resolution remains unknown. Save the `binding_id` for `read_android_jni_binding` after the original APK is offline. With a restricted catalog, explicitly select both tool names.
+
+Select the native artifact at the binding's address from its sweep or decompile that address on the ELF child with full detail. Pass the native `artifact_id` and `binding_id` to `render_android_jni`. The typed view supports selected integer and reference returns and void bodies. Review the separate graph, SSA, unknown and call diagnostics. Use `lines[].source` when present. The tool also works from the two saved pins after detaching the inputs. Include the `android` group or select the tool by name.
+
+**Fewer tools.** Use `--tools compact` for 19 direct tools plus on-demand discovery and invocation of specialist operations. Use `--tools core` for one-call questions, artifact import and inspection, and sweep jobs with direct schemas; the tools are listed under "One-step setup". Add `apple` for Apple containers, `android` for APKs or `bytecode` for managed artifacts. For a disc or archive, `--tools core,materialize_member,read_artifact_bytes,read_child_origin` also exposes member selection, original file-offset byte pages, and saved parent coordinates. [Unfamiliar-file workflow](quickstart.md#start-with-an-unfamiliar-file)
 
 ## 4. Working rules for agents
 

@@ -16,6 +16,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
+  <a href="#rust-library">Rust library</a> ·
   <a href="#desktop-preview">Desktop preview</a> ·
   <a href="#use-it-from-your-agent">Agents</a> ·
   <a href="#use-it-from-the-terminal">Terminal</a> ·
@@ -29,6 +30,46 @@
 Zword reads executables, libraries, firmware and app packages. It finds their functions, follows every reference and decompiles machine code to clean, typed C. Point your agent at a binary and ask what it does. You get the function, its callers, its pseudocode and the evidence behind each answer, all in one call.
 
 The engine ships with `zword` for the terminal and scripts, and `zword-mcp`, an MCP server that many agents can share at once. The optional [desktop preview](#desktop-preview) uses the same server.
+
+## Rust library
+
+Use Zword directly in a Rust process. Point `path` at your checkout and
+disable the default CLI and MCP features. The example below handles native executables and libraries.
+
+```toml
+[dependencies]
+zword = { path = "../zword-main", default-features = false, features = ["native"] }
+```
+
+```rust
+fn main() -> zword::Result<()> {
+    let engine = zword::Engine::new(".zword")?;
+    let binary = engine.open("sample.elf")?;
+    let code = binary.decompile_entry()?;
+    eprintln!("status = {}", code.status());
+    engine.write_code(&code.pin(), std::io::stdout().lock())
+}
+```
+
+Choose `wasm`, `dex`, `jvm`, `jar` or `cil` for one bytecode format.
+`bytecode` combines them. `decompile` adds native analysis. `full` adds
+the analysis extensions without a CLI or MCP server. The GUI is a separate
+application and is excluded from this crate.
+
+See the [Rust library guide (中文)](docs/rust-library.md) and the runnable
+[native](examples/native_agent.rs) and [Wasm](examples/wasm_agent.rs)
+examples for paging, streaming and resuming work.
+
+With `native`, pass the resulting pin to
+`engine.read_native_annotations(&code.pin(), zword::Page::new(0, 128))?`
+to read inferred types, calls, string arguments and switch cases together.
+Continue at `next_offset` even if a page has no matching tokens.
+[PE x64 output revision 7](docs/pseudocode-semantics.md#pe-x64-output-revision-7)
+shows catch and throw metadata, recovers scalar inputs and byte ranges
+within wider stores, and checks supplied indirect branch observations
+against the pinned load instructions.
+The [Windows x64 fixtures](benchmarks/output-revision-3/README.md)
+exercise this path with programs built from source.
 
 ## Why Zword
 
@@ -231,6 +272,16 @@ zword find-string ./app 'usage:'              # who uses this string?
 zword sweep-export ./app --output app.tsv     # decompile everything
 ```
 
+**Analyze an application package in a source build.** Use
+`zword apple-analyze --path app.ipa --all --workers 2` for Apple bundles
+or `zword apk-analyze --path app.apk --all --workers 2` for Android.
+Both stream JSON lines and reuse published sweeps in the same store.
+For DEX in nested unencrypted archives or compressed assets, use
+`zword apk-unpack --path app.apk --workers 2`. Its JSON report separates
+root methods from additional bytecode and tracks each container origin.
+The [command reference](docs/cli-reference.md) covers member IDs,
+partial results and bounded pages.
+
 **Bring your Ghidra and IDA work with you.** `zword interop-import` reads names, comments and prototypes from a Ghidra XML export, an IDA `.idc` or `.map` file, `nm` output or CSV. `zword interop-export` writes them back out as an IDAPython or Ghidra script. [Coming from Ghidra or IDA](docs/coming-from-ghidra.md)
 
 **Name stripped library code.** `zword libsig-build --system` builds signature sets from the static libraries on your machine, and `zword libsig-apply` names the matching functions. [Library signatures](docs/library-signatures.md)
@@ -241,8 +292,8 @@ zword sweep-export ./app --output app.tsv     # decompile everything
 
 | Area | Supported |
 | --- | --- |
-| **Executables and libraries** | ELF and `.so`; PE/PE32+ `.exe`, `.dll`, `.sys`, `.efi` and friends; 16-bit NE (Windows 3.x and OS/2 1.x); Mach-O thin, universal and fileset |
-| **Instruction sets** | x86-64, i386, 16-bit x86, AArch64 (including arm64e), ARM32 and Thumb, RISC-V, PowerPC (including the Wii U's Espresso), MIPS32/64, R5900, Cell PPU and SPU, SPARC, AVR, Xtensa, Motorola 68000 ([first milestone](docs/m68k.md)) |
+| **Executables and libraries** | ELF and `.so`, PE/PE32+ `.exe`, `.dll`, `.sys`, `.efi` and friends, 16-bit NE (Windows 3.x and OS/2 1.x), [DOS MZ and explicitly selected COM](docs/retro-analysis.md), Mach-O thin, universal and fileset |
+| **Instruction sets** | x86-64, i386, 16-bit x86, AArch64 (including arm64e), ARM32 and Thumb, RISC-V, PowerPC (including the Wii U's Espresso), MIPS32/64, R5900, Cell PPU and SPU, SPARC, AVR, Xtensa, Motorola 68000 ([first milestone](docs/m68k.md)), [6502, 65C02 and 8051](docs/retro-analysis.md) |
 | **Apple** | IPSW, kernelcaches, dyld shared caches with subcaches, chained fixups, Objective-C and Swift metadata, IMG4/IM4P, iBoot, SEP, RTKit, DeviceTree, APFS, OTA and cryptex archives |
 | **Managed and bytecode** | .NET CIL, Android DEX, Java class, JAR and JMOD, WebAssembly |
 | **Containers** | ZIP, IPA, APK, UDIF disk images, HFS+, APFS, static archives (`.a`, `.lib`) and objects |

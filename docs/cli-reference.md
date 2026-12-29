@@ -12,6 +12,8 @@ zword dyld-select <binary-id> <image-index> [--subcache BINARY_ID]... [--store D
 zword fileset-image <binary-id> <ordinal> [--store DIR]
 zword fileset-select <binary-id> <ordinal> [--store DIR]
 zword fileset-bytes <binary-id> <ordinal> <segment-index> [--store DIR] [--offset N] [--limit N]
+zword apple-analyze (--path FILE | --binary-id ID) [--store DIR] [--offset N] [--limit N] [--link-offset N] [--link-limit N] [--max-functions N] [--max-expanded-bytes N]
+zword apple-analyze (--path FILE | --binary-id ID) [--store DIR] --all [--metadata-only | --workers N --candidate-deadline-ms N] [--max-expanded-bytes N]
 zword macho-slice-select <universal-binary-id> <slice-index> [--store DIR]
 zword define-function <binary-or-path> (--address 0xADDRESS [--name NAME] | --from FILE) [--remove] [--by user|agent] [--author TEXT] [--store DIR]
 zword remove-function-definition <binary-or-path> (--address 0xADDRESS | --from FILE) [--store DIR]
@@ -27,25 +29,27 @@ zword cil-read <binary-id> <method-token-hex> <artifact-id> [--store DIR] [--off
 zword cil-decompile <binary-id> <method-token-hex> [--store DIR]
 zword cil-read-decompilation <binary-id> <method-token-hex> <artifact-id> [--store DIR] [--offset N] [--limit N]
 zword cil-sweep-prepare <binary-id> [--store DIR]
-zword cil-sweep-run <binary-id> <sweep-id> [--store DIR] [--max-methods N]
+zword cil-sweep-run <binary-id> <sweep-id> [--store DIR] [--max-methods N | --all [--workers N] [--result-pages]]
 zword cil-sweep-progress <binary-id> <sweep-id> [--store DIR]
 zword cil-sweep-page <binary-id> <sweep-id> [--store DIR] [--offset N] [--limit N]
+zword dex-find <name> (--path FILE | --binary-id ID) [--store DIR] [--class-descriptor DESCRIPTOR] [--offset N] [--limit N] [--member-offset N]
 zword dex-class-methods <binary-id> <class-index> [--store DIR] [--offset N] [--limit N]
 zword dex-method-code <binary-id> <class-index> <method-index> [--store DIR] [--offset N] [--limit N]
 zword dex-method-instructions <binary-id> <class-index> <method-index> [--store DIR] [--offset N] [--limit N]
 zword dex-persist <binary-id> <class-index> <method-index> [--store DIR]
 zword dex-read <binary-id> <class-index> <method-index> <artifact-id> [--store DIR] [--offset N] [--limit N]
 zword dex-decompile <binary-id> <class-index> <method-index> [--store DIR]
-zword dex-read-decompilation <binary-id> <class-index> <method-index> <artifact-id> [--store DIR] [--offset N] [--limit N]
+zword dex-read-decompilation <binary-id> <class-index> <method-index> <artifact-id> [--store DIR] [--offset N] [--limit N] [--handler-pages]
+zword apk-unpack (--path FILE | --binary-id ID) [--store DIR] [--workers N] [--max-depth N] [--max-expanded-bytes N]
 zword dex-sweep-prepare <binary-id> [--store DIR]
 zword dex-sweep-run <binary-id> <sweep-id> [--store DIR] [--max-methods N | --all [--workers N] [--result-pages]]
 zword dex-sweep-progress <binary-id> <sweep-id> [--store DIR]
 zword dex-sweep-page <binary-id> <sweep-id> [--store DIR] [--offset N] [--limit N]
-zword jvm-method <binary-id> <method-index> [--store DIR] [--offset N] [--limit N]
+zword jvm-method <binary-id> <method-index> [--store DIR] [--offset N] [--case-offset N] [--limit N]
 zword jvm-decompile <binary-id> <method-index> [--store DIR]
 zword jvm-read-decompilation <binary-id> <method-index> <artifact-id> [--store DIR] [--offset N] [--limit N]
 zword jvm-sweep-prepare <binary-id> [--store DIR]
-zword jvm-sweep-run <binary-id> <sweep-id> [--store DIR] [--max-methods N]
+zword jvm-sweep-run <binary-id> <sweep-id> [--store DIR] [--max-methods N | --all [--workers 1..4] [--result-pages]]
 zword jvm-sweep-progress <binary-id> <sweep-id> [--store DIR]
 zword jvm-sweep-classes <binary-id> <sweep-id> [--store DIR] [--offset N] [--limit N]
 zword jvm-sweep-page <binary-id> <sweep-id> [--store DIR] [--offset N] [--limit N]
@@ -55,7 +59,7 @@ zword wasm-read <binary-id> <index> <artifact-id> [--store DIR] [--offset N] [--
 zword wasm-decompile <binary-id> <index> [--store DIR]
 zword wasm-read-decompilation <binary-id> <index> <artifact-id> [--store DIR] [--offset N] [--limit N]
 zword wasm-sweep-prepare <binary-id> [--store DIR]
-zword wasm-sweep-run <binary-id> <sweep-id> [--store DIR] [--max-functions N]
+zword wasm-sweep-run <binary-id> <sweep-id> [--store DIR] [--max-functions N | --all [--workers N] [--result-pages]]
 zword wasm-sweep-progress <binary-id> <sweep-id> [--store DIR]
 zword wasm-sweep-page <binary-id> <sweep-id> [--store DIR] [--offset N] [--limit N]
 zword source-import <directory> [--store DIR]
@@ -120,31 +124,84 @@ Successful MCP ZIP, Mach-O slice, Image4, and UDIF materializations return an `o
 
 For core WebAssembly modules, `inspect` inventories functions, imports, and exports. `wasm-function` shows validated operators, exact byte spans, and bounded operand and control stack previews. Use `wasm-persist` once, then `wasm-read` with the returned ID for verified operator pages after restart. `wasm-decompile` saves structured stack pseudocode with per-operator byte provenance, and `wasm-read-decompilation` pages it with its own artifact ID.
 
-For Android DEX, `dex-decompile` saves register-slot pseudocode for integer and floating-point operations, checked branches and switches, and supported calls, fields, arrays, and references. Calls retain their encoded method IDs, dispatch kinds, register arguments, and any linked `move-result`. Paged exception regions retain protected ranges and ordered catch targets. Dynamic invocation, array-data fills, and analysis budgets can still produce partial results. `dex-read-decompilation` reopens saved profiles by artifact ID after restart. Use `dex-persist` and `dex-read` for an immutable decoded instruction artifact.
+Use `apk-unpack` for a static DEX sweep across unencrypted containers. The Rust library entry point is `store::android_apk::unpack::Options::analyze`. It checks the start of each file for DEX, Compact DEX, ZIP (including APK sets, JARs and bundle paths), gzip or zlib. Each compressed stream must have a valid trailer and end exactly at EOF. It does not execute the app, decrypt entries, infer runtime loading or recover original names.
 
-Use `android-jni-binding <apk-id> <dex-member-index> <elf-member-index> <class-index> <method-index>` on an imported APK. Use the original archive indexes and the DEX global method ID. The result records the declared signature, the library initializer, and a static ELF export candidate for a supported ARM64 or x86-64 library. Runtime resolution remains unknown. Use `read-android-jni-binding <binding-id>` to retrieve the saved evidence after detaching the original APK.
+```sh
+zword apk-unpack --path app.apks --store STORE --workers 2 > report.json
+zword dex-sweep-page DEX_ID SWEEP_ID --store STORE
+zword dex-read-decompilation DEX_ID CLASS_INDEX METHOD_INDEX ARTIFACT_ID --store STORE
+```
 
-Materialize the selected ELF member, import it, and save the native decompilation with `decompile --detail full` at the binding's candidate address. Use `android-jni-render <binding-id> <native-artifact-id>` to apply the verified declaration to supported void bodies. The result identifies the original native pins and any remaining assumptions. The two saved artifacts can be used after restart with the APK and ELF snapshots detached.
+Use `dex[].sweep.binary_id` and `dex[].sweep.sweep_id` for the second command. Its result entries supply the selectors and saved artifact ID for the third. Follow `dex[].node` into the zero-based `nodes` array, then follow `parent` to the input. Each ZIP member retains its index and each child retains an `origin_id`. Use `duplicate_of` to find an earlier copy. Sweeps count a binary once even when several paths lead to it. Rerunning with the same store reuses completed method records.
+
+`root_methods` covers standalone DEX or an outer APK's conventional `classes*.dex` files. `non_root_methods` covers the remaining distinct DEX inputs, including ordinary feature modules. The optional `component_matches` compares the outer binary manifest to class definitions before and after including those inputs. A match alone does not establish ownership. Whole-package coverage remains partial. Review `ignored_files`, `problem_count`, the first 64 `issues`, and each sweep's `pending` and method counts.
+
+Depth defaults to six container layers and can be set from one to twelve. The default cumulative expansion budget is 4 GiB. Each admitted ZIP member costs the larger of its compressed and declared sizes, including skipped resources. Stream layers charge their decoded bytes separately. A single input is capped at 1 GiB or the lower configured input limit. Traversal admits up to 100,000 ZIP entries and 1,024 content nodes. No archive pathname is used as an output path.
+
+Use `apk-analyze --path app.apk --store STORE` for an APK overview and resumable slices. Repeat with `--binary-id APK_ID` and the same store. The selection includes the root manifest, `resources.arsc`, DEX and shared libraries in ZIP order. Keep each original `index`, `binary_id` and `origin_id`. For code members, keep `detail.sweep.sweep_id` and check `pending`. One request covers 8 members by default, up to 16 with `--limit`. It can process up to 16 DEX methods and 8 native candidates across the whole window by default. Set `--max-methods` and `--max-functions` independently from 0 to 32. Setting both to 0 still prepares the plans. Repeat the same window to advance outstanding work.
+
+Page `jni.next_offset` with `--jni-offset` within that same window. The default `--jni-limit` is 12 and the maximum is 16. Zero disables matching. A declaration can match a library outside the window. Then advance `--offset` to the top-level `next_offset` and reset `--jni-offset` to 0. Failed members keep their coordinates. Use `android-xml` and `android-resources` with the returned child and origin IDs for details.
+
+```sh
+zword apk-analyze --path app.apk --store STORE --all --workers 2 > analysis.jsonl
+zword apk-analyze --binary-id APK_ID --store STORE --all > resumed.jsonl
+```
+
+`--all` streams `inventory`, each `member`, `jni` pages local to the preceding DEX (or `jni_error` on reopen), then a `summary`. A missing summary means the stream is incomplete. Rerunning re-emits the inventory and reuses saved rows. Check `pending` even with a summary if another process has claims. Count members and JNI declarations per physical entry and methods and functions per distinct `(binary_id, sweep_id)` pair. Different libraries can share a sweep ID. Read code with `dex-sweep-page` and `sweep-page` using the child and sweep IDs. Whole-package status remains at most `partial` because runtime loading, resource selection and other assets are unverified.
+
+Each DEX member reports `detail.definitions`. The `--all` summary adds the counts once per distinct DEX sweep in `dex_definitions`. The four buckets are `with_code` (a code offset), `native`, `abstract_methods` and `other_without_code`. Check `dex_methods` separately for decompilation outcomes.
+
+When a single binary manifest can be read, `component_visibility` compares explicit component classes to definitions in root `classes*.dex` entries. An activity alias contributes its target. The Application class is checked separately. `classes_not_seen` counts distinct resolved names missing from the scanned definitions. Check `comparison_complete`, `unresolved_declarations` and `root_dex_scanned` before interpreting the comparison. A skipped DEX, unreadable name or incomplete manifest can leave the result incomplete. A missing class could be supplied by a split, the platform or runtime loading. An unavailable comparison is null.
+
+The APK cap is 1 GiB, with at most 16,384 selected entries. Resource tables, manifest and native members have a 64 MiB member cap. Paged DEX input uses the DEX format limit and configured input budget. Each page normally admits 256 MiB of selected bytes. An oversized DEX can occupy a window by itself. For `--all` the default `--max-expanded-bytes` is 4 GiB. Each admitted ZIP index costs the larger of compressed and declared uncompressed bytes once, regardless of extra reads for JNI. A skipped member leaves room for smaller later ones. Native discovery uses limits of 4,096 candidates, 131,072 instructions and 2 MiB of scanning per library. Check `discovery_status` separately. `--workers` is 1 to 16 per whole sweep, default 1. `--candidate-deadline-ms` defaults to 120,000 for each native candidate. A timeout becomes a failed result and is counted in `detail.native_run` for that invocation. Neither option applies to windows. [Reproduce the comparisons](../benchmarks/dex-compat/README.md#whole-apk-analysis).
+
+Use `dex-find mix --path app.apk` for exact, case-sensitive names. An optional `--class-descriptor 'Lexample/Probe;'` restricts the declaration. Continue with the returned `apk_search.container_binary_id` via `--binary-id` to keep the same input. Follow `next_offset` with `--offset` until exhausted. Then use `next_member_offset` with `--member-offset` and reset `--offset` to zero. The default page size is 16 with a maximum of 64. Each APK window covers at most 32 standard root members and 256 MiB expanded. Inspect skipped, failed, unsupported and remaining counts before drawing conclusions from an empty page. Select matches by prototype as well as name.
+
+Use each APK match's DEX `binary_id` or a standalone result's top-level ID with the returned pair `class_index` and `method_index`. In DEX 041, the class index counts definitions across all logical headers in physical order. The method ID belongs to its own header's pool and can repeat. Keep `dex_header_offset` on method ID rows when correlating references. The `inspect` method page cursor counts rows across headers. The first `header` summarizes one logical DEX and `logical_headers` pages the directory. Offsets of selected items refer to bytes in the physical snapshot. Compact DEX 001 requires the associated data to be present. External VDEX data and quickened instruction recovery remain unsupported.
+
+For Android DEX, `dex-decompile` saves register-slot pseudocode for integer and floating-point operations, checked branches and switches, and supported calls, fields, arrays, and references. Calls retain their encoded method IDs, dispatch kinds, prototype IDs, bounded signatures, register arguments, and any linked `move-result`. For `MethodHandle.invoke` and `invokeExact`, `invoke-polymorphic` and its range form show the call-site prototype. `const-method-type` retains the referenced prototype. Exception regions retain protected ranges and ordered catch targets. An unresolved invocation, invalid boundary or unsupported opcode can still make a result incomplete. `dex-read-decompilation` reopens saved profiles by artifact ID after restart. Use `dex-persist` and `dex-read` for an immutable decoded instruction artifact.
+
+Both listings use zero-based row offsets. Continue at `next_offset` until it is null. A byte budget may shorten a page even when the requested limit is below 64. One large payload can span several pseudocode rows. Use `unit_offset`, `code_units` and `file_offset` to match the two listings. Compare `decoded_code_units` with the declared size and check `status`. A method without code is `absent`.
+
+For a long catch list, pass `--handler-pages` with the same artifact ID and set `--offset` to `exception_region.target_pages.first_page`. Read `page_count` records from `lines`, using `next_offset` within that stream and limiting each request to the remaining record count. The code listing retains its own offsets. Each handler page gives its first target ordinal, the ordered targets and the bytes of their encoded type and address fields. The signed count stays in `handler_bytes_hex`. Short lists remain inline. [Reproduce large method and handler checks](../benchmarks/dex-stream/README.md).
+
+Use `android-xml --path AndroidManifest.xml` or `android-xml --binary-id ID` for compiled Android XML. The summary covers the full structural pass and direct manifest fields. Page the events with `--offset` and `--limit` (1–64). Attributes include their element offset, namespace, name, mapped resource ID, raw text and typed value. Offsets refer to uncompressed member bytes. A missing value on a text node preserves the text and means its typed slot was empty. The XML input limit is 16 MiB.
+
+Use `android-resources --path resources.arsc --summary-only` to create or open the table index. Keep `binary_id` and `resource_id`. Pass `--binary-id ID --resource-id PIN` to page the table without its source snapshot. Use `--numeric-id 0x7f010000` for an exact lookup, including configuration records. The result retains each pool reference. Avoid choosing a configuration without device context. Both commands accept `--origin-id` to verify the materialized ZIP child. For a working sample see [Android checks](../benchmarks/dex-compat/README.md#compiled-android-xml-and-resource-ids).
+
+Use `android-jni-binding <apk-id> <dex-member-index> <elf-member-index> <class-index> <method-index>` on an imported APK. Use the original archive indexes and the returned class and method indexes together. The result records the declared signature, the constant library initializer and an exact ELF export candidate for `arm64-v8a`, `armeabi-v7a`, `x86` or `x86_64`. The search checks short and parameter-qualified names. For Thumb, the aligned entry and the raw symbol value are separate. Runtime resolution remains unknown. Use `read-android-jni-binding <binding-id>` to retrieve the saved evidence after detaching the original APK.
+
+Use the native sweep pin at the candidate's entry, or save a native decompilation with `decompile --detail full` on the corresponding ELF child. Use `android-jni-render <binding-id> <native-artifact-id>` for the typed view. Check its own status, `native_ssa_status`, unknowns, assumptions and source spans. The view can recover a single proven scalar return or a void leaf on the four ABIs. Integer, long and reference inputs require exact calling-convention locations. A 64-bit return split across two 32-bit registers, floating-point arguments and arbitrary control flow remain outside the leaf rule. A static binding alone cannot establish a supported body. The two saved pins can be used after the APK and ELF snapshots are detached.
 
 A binding can also record original call-site evidence for a supported Android Bionic `TIOCSWINSZ` operation. The typed view applies its three-argument contract to that exact site when the proof matches the saved graph. See the [Android request definition](https://android.googlesource.com/platform/bionic/+/android-15.0.0_r1/libc/kernel/uapi/asm-generic/ioctls.h) and [Bionic call implementation](https://android.googlesource.com/platform/bionic/+/android-15.0.0_r1/libc/bionic/ioctl.cpp).
 
-For Java class files, use `inspect` to find method indexes and `jvm-decompile` to save stack-slot pseudocode, source byte spans, and ordered exception table entries. The current profile also renders standard lambda, string concatenation, and null constant bootstraps. Other bootstrap calls retain their metadata and report partial coverage when their stack effects can be determined. `jvm-read-decompilation` pages saved artifacts from both profile versions after restart. `jvm-method` pages structural instruction boundaries and encoded operands by byte offset.
+To expand a JVM switch, pass the opcode byte offset within its `Code` array and a zero-based entry offset. For example, `zword jvm-method ID 3 --offset 12 --case-offset 0 --limit 32` requests the first 32 cases at PC 12. Follow `next_case_offset` until it is null. Limits range from 1 to 64 cases per page. The MCP tool `read_jvm_method_instructions` accepts the same PC in `offset` and the same optional `case_offset`. Omitting the case offset selects ordinary instruction pages.
 
-For a whole Java class, JAR, JMOD 1.0, or ZIP containing class files, prepare a sweep and run bounded slices using its `sweep_id`. Multiple processes can share the store and claim different methods. `jvm-sweep-classes` lists the original class members and class inventory diagnostics. `jvm-sweep-page` gives the class binary ID, method index, status, and saved pseudocode pin. Materialize a nested JAR before preparing its sweep.
+The case view includes signed keys, method-relative targets, the default, class file byte offsets and raw entry bytes. It checks **all** destinations on each request, even those outside the page. A null boundary check means that a decoding error left that destination unverified. A known invalid target returns `failed`. The case view is structural evidence and retains the structural reader's `partial` scope. Reading a case table never rewrites an existing pseudocode pin.
 
-Use `dex-sweep-prepare` to get a sweep ID for one standard DEX. Run `dex-sweep-run --all` to process the sweep in one command, or use `--max-methods` for bounded slices. The full run accepts `--workers` from 1 to 16 and defaults to 1. On Linux and macOS, the effective batch size and worker count also depend on the process's open-file limit. Multiple CLI or MCP processes can share a sweep ID and claim different methods. If all remaining methods are claimed by other workers, the full run returns the current progress. Rerun it with the same sweep ID to resume unfinished work.
+For Java class files, use `inspect` to find method indexes and `jvm-decompile` to save stack-slot pseudocode, source byte spans, and ordered exception table entries. The current profile renders supported lambda, string concatenation, null constant and record object method bootstraps. Other bootstrap calls retain their metadata and report partial coverage when their stack effects can be determined. Profile v3 also checks that every reachable local load or increment reads an assigned slot of the expected category. An invalid load or increment keeps the bytes, reports `failed` and gives a slot diagnostic. Limited analysis can return `partial`. Profile v4 covers the full `Code` length range, including methods with more than 16,384 instructions. The stack, local and output budgets still apply. For a recognized `ObjectMethods.bootstrap` call, `record_equals`, `record_hash_code` or `record_to_string` identifies the operation and ordered constant-pool field handles. Profile v5 checks call names, constructor forms, argument slots and version restrictions on interface references. Nonzero switch padding is accepted from class version 51. `jvm-read-decompilation` pages v1 through v6 pins after restart. Prepare a new sweep to apply current checks. Existing sweep IDs resume under their saved profile. `jvm-method` pages structural instruction boundaries and encoded operands by byte offset.
 
-`dex-sweep-page` lists the class index, global method ID, status, and saved pseudocode pin for each result. Add `--result-pages` to a full run to stream a progress object followed by the same page objects as newline-delimited JSON. New sweeps use profile v3. Existing v1 and v2 plans resume with their original renderers and pins. For an APK with several DEX members, materialize and sweep each member separately.
+For an ordered exception table, start with `zword jvm-read-decompilation ID METHOD PIN --handler-offset 0 --limit 32`. In MCP, pass `handler_offset` to `read_jvm_decompilation`. Omit the line `offset` in this mode. Request 1 to 64 entries and follow `next_offset` until null. Handler offsets count entries from zero. Each entry includes a class-file position, the protected range with an exclusive end, the handler PC and a catch index (zero matches any exception). Compare `available_count` to `declared_count`. The status belongs to the saved method. An older pin or a damaged table can retain only a prefix. The method's inline `exception_table` is a preview in v6. Both page views read the pinned artifact without reopening the class file.
+
+For a whole Java class, JAR, JMOD 1.0, or ZIP containing class files, prepare a sweep and use its `sweep_id` to run the plan. The default slice handles up to eight methods. `--all` claims successive batches with one worker by default. Select up to four with `--workers`. `--result-pages` on a full run writes progress followed by the same ordered pages as `jvm-sweep-page`, one JSON value per line. Each page contains up to 128 rows. Check `pending` after a full run because another client can hold claims. Reuse the same sweep ID to resume. The MCP tool `run_jvm_sweep_slice` keeps its bounded request size. Multiple processes can share the store and claim different methods. `jvm-sweep-classes` lists the original class members and class inventory diagnostics. `jvm-sweep-page` gives the class binary ID, method index, status, and saved pseudocode pin. Materialize a nested JAR before preparing its sweep. JMOD 1.0 is recognized in the ZIP family. Inspect pages and member extraction use absolute file offsets including the four-byte prefix. Check `failed_classes` and `unsupported_classes` in addition to method counts. A damaged payload can have a class row without a binary ID. A bodyless declaration has an `absent` method row, counted under `unsupported` in progress.
+
+Use `dex-sweep-prepare` to get a sweep ID for one physical DEX including its logical headers. Run `dex-sweep-run --all` to process the sweep in one command, or use `--max-methods` for bounded slices. The full run accepts `--workers` from 1 to 16 and defaults to 1. On Linux and macOS, the effective batch size and worker count also depend on the process's open-file limit. Multiple CLI or MCP processes can share a sweep ID and claim different methods. If all remaining methods are claimed by other workers, the full run returns the current progress. Rerun it with the same sweep ID to resume unfinished work.
+
+`dex-sweep-page` lists the class index, method ID in the declaring pool, status, and saved pseudocode pin for each result. Add `--result-pages` to a full run to stream a progress object followed by the same page objects as newline-delimited JSON. New sweeps use Dalvik profile v10 with typed calls, indexed control flow, segmented output, shared switch tables and paged catch targets. Keep existing v1 through v9 sweep IDs and artifact pins to access the corresponding historical profiles. Prepare a new plan to include the current checks on method definitions. For an APK with several DEX members, `apk-analyze --all` prepares and runs the individual sweeps.
 
 Use `source-import` to capture an immutable directory snapshot with file digests, literal UTF-8 search, and byte paging. Build a Rust syntax index with `source-build-symbols`, then use its `index_id` with `source-symbols` for exact-name lookup. Results give the declaration or reference kind, relative path, file digest, one-based line, and half-open byte range. Raw identifiers are searchable without `r#`. The index records Rust syntax, including macro invocation names. Name resolution, type inference, and macro expansions are outside its coverage.
 
 Use `wasm-sweep-prepare` and `wasm-sweep-run` to process all local function bodies in a core module. Multiple CLI or MCP processes sharing the store can run slices against one sweep ID. `wasm-sweep-page` identifies every function index and pins each saved pseudocode result. The imported function prefix is counted separately because those functions have no local body.
 
-For managed PE, `inspect` reports the CLI directory, MethodDef tokens, and available CIL body ranges. Use `cil-decompile` for stack-slot pseudocode and `cil-read-decompilation` to reopen the result by artifact ID. Saved rows include IL offsets, file offsets, and source bytes. The v2 profile follows the stack effects of supported calls, constructors, and field and string instructions. Generic method instantiations, indirect calls, and exception handling can produce partial coverage. Use `cil-instructions` for encoded instructions and `cil-persist` with `cil-read` for saved transfer and exception boundary records.
+For managed PE, `inspect` reports the CLI directory, MethodDef tokens, and available CIL body ranges. Use `cil-decompile` for stack-slot pseudocode and `cil-read-decompilation` to reopen the result by artifact ID. Saved rows include IL offsets, file offsets, and source bytes. Stack effects of supported calls, constructors, and field and string instructions are available since v2. Generic method instantiations, indirect calls, and exception handling can produce partial coverage. Use `cil-instructions` for encoded instructions and `cil-persist` with `cil-read` for saved transfer and exception boundary records.
 
-Use `cil-sweep-prepare` and repeated `cil-sweep-run` calls to process a whole managed assembly. Agents can share the sweep ID across CLI and MCP processes. `cil-sweep-page` gives each MethodDef token, its coverage status, and a saved pseudocode pin. Bodyless methods report `absent` and count as unsupported in sweep progress.
+Use `cil-sweep-prepare` and `cil-sweep-run --all` to process a whole managed assembly. Agents can share the sweep ID across CLI and MCP processes. `cil-sweep-page` gives each MethodDef token, its coverage status, and a saved pseudocode pin. Bodyless methods report `absent` and count as unsupported in sweep progress.
 
-New CIL sweeps use `cil_pseudocode-v5`. The renderer keeps metadata names that could look like statements or comments out of code operands. An array type includes all its dimensions when they fit the display budget. A type that cannot be rendered falls back to its metadata token. Earlier CIL plans retain their original rendering.
+Both `cil-sweep-run` and `wasm-sweep-run` default to a slice of eight. Use `--max-methods` or `--max-functions` to request 1 to 32 rows. Alternatively, `--all` drains available claims in bounded batches. It accepts `--workers 1` through `--workers 4` and defaults to one worker. A full run with `--result-pages` emits progress and then the ordered sweep pages as newline-delimited JSON. Each page contains up to 128 rows. An empty plan emits one empty page. Check `pending` and reuse the sweep ID if another client holds claims or a row needs a retry. MCP requests remain bounded slices.
+
+New CIL sweeps use `cil_pseudocode-v7`. The v6 profile introduced lexical checks on transfers across exception regions and evaluation stack checks at protected block entry, `endfilter` and `localloc`. The v7 profile adds memory prefixes, block operations and symbolic constrained static interface calls and function pointers. Unavailable signature evidence and unsupported prefix chains can still produce partial results. Transfer artifact v3 checks prefix consumers and branch destinations across the method, including destinations outside the requested page. Its structural checks do not include the pseudocode renderer’s signature and stack propagation. Use a new plan for the latest analysis. Earlier versions remain readable by pin.
+
+Since v5, the renderer keeps metadata names that could look like statements or comments out of code operands. An array type includes all its dimensions when they fit the display budget. A type that cannot be rendered falls back to its metadata token. Earlier CIL plans retain their original rendering.
 
 For dyld caches, `dyld-image` reports the selected embedded Mach-O header, command headers, and verified segment and section backing. Use `dyld-select` for a binary ID that analyzes a selected image at its original virtual addresses across verified cache files.
 
@@ -168,6 +225,67 @@ Use `apfs-directory` to page catalog entries from the selected live APFS checkpo
 
 For Wii U executables and libraries (`.rpx`, `.rpl`), `inspect` reports `wiiu_rpx`: the module kind, FILEINFO fields, import modules and export count. Every analysis command takes the file and reads the image Zword lays out from it; file offsets then count in that image, which `file_offset_base: "wiiu_rpx_layout"` says. See [Wii U](wiiu.md) for what is applied, synthesized and missing.
 
+### Apple application bundles and Universal Mach-O
+
+Use an IPA, a ZIP containing Apple bundles, a Universal Mach-O or a thin
+Mach-O. Supply exactly one source. Keep the store and the parent ID for
+later calls. Existing single-image commands keep their default selection.
+
+```sh
+zword apple-analyze --path Bearings.ipa --store STORE --limit 2
+zword apple-analyze --binary-id PARENT_ID --store STORE --offset 2 --limit 1 --max-functions 0
+zword apple-analyze --path UniversalDirections --store STORE --all --metadata-only > slices.jsonl
+zword apple-analyze --binary-id PARENT_ID --store STORE --all --workers 2 > package.jsonl
+```
+
+A page returns an inventory and a window of images. ZIP order comes first,
+then slice order. A missing declared executable has a separate row. Keep
+`offset` and `limit` fixed while following an image's `next_link_offset`
+with `--link-offset`. This cursor applies to **each** image in the window.
+Then follow the top-level `next_offset` with `--offset` and reset the
+library offset. Image pages default to 4, maximum 8. Library pages default
+to 8, maximum 32. Pages show up to four symbol matches per dependency.
+`more_bindings` signals additional matches in the stream. A complete page
+only describes its requested work. Check the inventory and both cursors.
+
+By default a page reads runtime metadata and dependencies. Set
+`--max-functions 0` to prepare native sweeps, or 1 through 32 to process
+up to that many candidates across the window. Use the image's `binary_id`
+and `sweep.sweep_id` with `sweep-progress` or `sweep-page`. For a fat
+member, `member.member_binary_id` names the full member and the image ID
+names a specific slice view. `slice.offset` is relative to that member's
+uncompressed bytes. `member.stored_offset` locates the compressed data in
+the archive. Use `member.origin_id` with MCP `read_child_origin`.
+
+`--all` produces one JSON object per line, starting with `inventory`,
+followed by `image` records and ending with `summary`. A missing summary
+means the stream did not finish. Rerun with the parent ID and the same
+store. The catalog is rebuilt and published sweep results can be reused.
+The summary counts physical image rows and deduplicates native candidates
+by binary and sweep ID. `--metadata-only` skips native sweeps explicitly.
+Only full native runs accept `--workers` (1 through 64, default 1) and
+`--candidate-deadline-ms` (default 120000). A complete pseudocode row can
+depend on assumptions. Check `graph_status`, `assumptions` and the
+discovery status separately. A completed stream may still be partial.
+
+Paths are virtual. `@loader_path`, `@executable_path` and selected
+`@rpath` expansions support static candidates. Each package target needs
+a compatible CPU, subtype and, when both are known, platform. The reader
+uses the importing library ordinal and exact exported name. It does not
+load code, follow symbolic links or prove runtime dispatch. System paths
+are classified separately. Ambiguous, unscoped, incompatible, indirect,
+protected and unavailable evidence stays visible. Inspect `issues`,
+`unscoped_imports` and `symbols_partial` before interpreting an empty list.
+
+The parent cap is 8 GiB, subject to the configured input limit. The ZIP
+reader admits up to 131072 entries, 32 MiB of directory data, 4096 images
+and 512 MiB per executable member. `--max-expanded-bytes` defaults to
+1 GiB, maximum 4 GiB, shared by selected plist and executable bytes.
+A failed decode can consume its reservation. Plists are limited to
+2 MiB each and 16 MiB total. A page can require reading other members
+to establish dependencies. See [implementation limits](architecture.md#apple-bundle-analysis)
+and [reproducible checks](../benchmarks/macho-runtime/README.md#apple-package-checks).
+
 ### Mach-O fileset members
 
 For Mach-O filesets, `inspect` lists embedded images. Use `fileset-image` and `fileset-bytes` for original segment mappings and bytes. Use `fileset-select` to create a member-specific binary ID for the native analysis and sweep commands.
@@ -185,6 +303,11 @@ zword dyld-cache <cache> <action> ...
 zword firmware <operation> <input> ...
 zword firmware inspect <flash.bin> --arch cortex-m --base <address>
 zword firmware select <flash.bin> --arch cortex-m --base <address> [--store DIR]
+zword firmware select <flash.bin> --arch arm|thumb [--base ADDR] [--code-range START:END:MODE]... [--entry ADDR[:MODE]]...
+zword firmware select <flash.bin> --arch arm|thumb [--base ADDR] --code-end END
+zword firmware select <program.com> --arch dos-com
+zword firmware select <rom.bin> --arch 6502|65c02|8051 [--base ADDR] [--entry ADDR]... [--vectors]
+zword firmware select <rom.bin> --arch 8051 --map OFFSET:CODE:SIZE [--map bank:N:OFFSET:CODE:SIZE:HELPER]...
 zword firmware select <image.bin> --arch m68k|m68020 --base <address> [--entry <address>]... [--vectors] [--abi none|gcc] [--store DIR]
 zword firmware select <megadrive.bin> [--abi none|gcc] [--store DIR]
 zword firmware select <game.gba> [--arch gba] [--base 0x2000000] [--map ROM:RAM:SIZE]... [--entry <address>[:arm|:thumb]]... [--store DIR]
@@ -209,8 +332,21 @@ view clears bit 0 of the vector for its entry address and records Thumb mode.
 A Cortex-M core executes only Thumb, so every halfword-aligned address in the
 flash segment decodes as Thumb, without a sweep spreading the mode from reset.
 Flash after the first two words can contain code, data, and more vectors; no
-other handlers or RAM regions are inferred. `--arch arm` retains its existing
-raw ARM instruction interpretation.
+other handlers or RAM regions are inferred. For an ARM reset stub followed by a Thumb body,
+declare the two disjoint executable ranges. START and END are file offsets,
+with END exclusive. Entries use loaded addresses. Gaps are data. A Thumb
+entry may set bit zero. Supply `--base` if the load address is unknown.
+
+```sh
+zword firmware select mixed.bin --arch arm --base 0x20040000 \
+  --code-range 0:0x40:arm --code-range 0x40:0x80:thumb --entry 0x20040000
+```
+
+For a uniform image, `--code-end` selects code from byte zero up to END.
+`--arch thumb` defaults to a whole-file Thumb range. For the MCP
+`apple_firmware` tool the repeated fields are arrays (`code_range`, `entry`,
+`map`). See [DOS and 8-bit programs](retro-analysis.md) for the address
+spaces, instruction coverage, limitations and bank selection examples.
 
 For a raw Motorola 68000-family image, pass `--arch m68k` (or `m68020`) with the
 address of the file's first byte, and name its code with `--entry` or, when the
@@ -228,6 +364,31 @@ program at 0x02000000 (`--base`), or to open a file whose header is not
 recognized (`--arch gba`). See
 [Game Boy Advance ROMs](gba.md).
 
+For Objective-C and Swift, `metadata` accepts the executable path or
+its imported ID, including a selected Universal slice or dyld image.
+
+```sh
+zword metadata Directions --kind summary
+zword metadata Directions --kind swift_types --limit 3
+zword metadata Directions --kind swift_type --name Directions.West.Point
+zword metadata Directions --kind imp --name='-[ZWCompass turn:]'
+zword metadata Directions --kind senders --name turn: --limit 8
+```
+
+Use `--offset` with the returned `next_offset`. In `senders` this cursor
+pages the selector slots, stubs and implementations in parallel. `totals`
+counts each list. A row in `senders` can also have a `next_offset`. Pass
+its `target` and that offset to `xrefs` for the rest of its references.
+A reference is evidence of a use. Dynamic dispatch may choose among
+multiple implementations.
+
+A Swift short name with several matches returns `partial` and
+`candidates`. Choose a qualified name when it is unique. Check
+`objc_status`, `swift_status`, `truncated` and warnings before treating
+an empty page as absence. Unreadable or encrypted records may leave
+useful neighboring rows. See the
+[reproducible examples](../benchmarks/macho-runtime/README.md).
+
 `kernel` reads an IM4P, raw or fileset kernelcache and answers about its kexts, system calls, Mach traps, MIG routines, IOKit classes and vtables, fixed-up pointers and callers across kexts; names derived from tables and vtables are labelled inferred with their source. `kernel-sweep` runs resumable per-kext sweeps. `dyld-cache` reads a split dyld shared cache (subcaches and `.symbols`, slide info v1-v5, cross-image stubs, ObjC tables) and `select` returns a cache-aware image view. `firmware` handles iBoot, SecureROM, SEP, DeviceTree, trust caches and IM4M, with an inferred load base and its evidence; `decrypt` needs a user-supplied IV and key. `apple` reads IPSW and OTA components, APFS OS volumes (sealed, snapshots, firmlinks, compressed, sparse and cloned files), pbzx, xz, Apple Archive and AEA containers and RTKit firmware; AEA profile 1 is decrypted only with `--aea-key` or `--aea-private-key`. Run `zword <command> --help` for each command's operations and options. The MCP tools are `kernelcache`, `kernelcache_select_kext`, `dyld_cache`, `apple_firmware` and `apple_platform`.
 
 ## One-call questions
@@ -238,7 +399,7 @@ These commands answer a question about a native binary from a file path or a bin
 zword find-function <path-or-id> <name> [--contains] [--ignore-case] [--detail brief|full]
 zword function-at <path-or-id> <address> [--detail brief|full]
 zword function-coverage <path-or-id>
-zword decompile <path-or-id> (<name-or-0xaddress> | --entry | --export NAME) [--text | --evidence | --emit-c] [--max-bytes N] [--offset N] [--detail brief|full]
+zword decompile <path-or-id> (<name-or-0xaddress> | --entry | --export NAME) [--text | --evidence | --emit-c] [--readable-floats] [--abi none|cdecl|pascal|watcom] [--max-bytes N] [--offset N] [--detail brief|full]
 zword xrefs <path-or-id> <name-or-0xaddress> [--detail brief|full]
 zword callers <path-or-id> <name-or-0xaddress> [--detail brief|full]
 zword callees <path-or-id> <name-or-0xaddress> [--detail brief|full]
@@ -286,6 +447,30 @@ To describe every recorded exit, check the reachability and completeness of the 
 If a decompilation reports `macho_cleanup_available`, pass its decompilation artifact ID to `read-semantic-document` with `macho_cleanup`. The document traces action-zero AArch64 Mach-O landing pads from unknown entry register and memory values. It carries original LSDA rows, instruction addresses and bytes, direct branch targets, and the X0–X7 values at modeled calls. Schema 2 also carries symbolic immediate-offset memory accesses and any base writeback. A `memory_read_result` refers to the value assigned by the named load in the current trace. A signed load to W extends to 32 bits and clears the upper half of X. Follow `next_offset` and assemble the verified JSON from its base64 pages. The status remains partial because landing-pad selection, memory contents, and callee effects remain unresolved.
 
 Schema 3 can end a trace segment with `conditional_branch`. The stop records the original word, the value and test, and the `taken` and `fallthrough` segments. Those paths inherit the preceding steps and the corresponding branch condition. Each path has an explicit stop, including `infeasible_branch` when a constant rules it out and `branch_depth_limit` when nesting is capped.
+
+### Reading scalar arithmetic and inferred prototypes
+
+On AArch64 ELF inputs, inspect `decompilation.confidence.abi_result_assumptions` together with `undecided_result` and the leading pseudocode comments. The count is omitted when zero. It covers a direct caller using X0 as well as packed loops whose V0 is treated as temporary. An assumed result classification lowers confidence even when all recorded instructions have an exact rendering. A known conflicting use or a partial store cannot justify treating V0 as a loop temporary.
+
+For DOS MZ and selected COM views, `decompile --abi cdecl` or MCP
+`abi: "cdecl"` interprets incoming words for this reply only. The
+[DOS notes](retro-analysis.md) describe the four choices and evidence.
+This option is independent of the m68k firmware selection option.
+
+`zword decompile <path-or-id> scale --readable-floats` shows verified scalar
+SSE addition, subtraction, multiplication and division as operators. The
+MCP `decompile` tool accepts `readable_floats: true`. The view assumes the
+default floating-point environment. Eligible finite constants come from
+read-only storage. Min/max keep their instruction order and helper names.
+The underlying artifact, token provenance and default output remain
+available under the same ID. The option cannot be combined with `--emit-c`.
+
+In the JSON answer, `decompilation.prototype_basis` identifies an assumed
+prototype separately from coverage. On Microsoft x64,
+`decompilation.confidence.return_width_fallback` can report a 64-bit RAX
+declaration with all returned values proven to fit 32 bits. The source
+return type and signedness are still unknown. A 32-bit parameter is
+narrowed only if no full-width read can affect a printed value.
 
 ## Export one native function as C
 

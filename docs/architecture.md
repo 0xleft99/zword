@@ -77,6 +77,8 @@ ISO 9660 inspection pages through the primary directory tree of a cooked image o
 
 For PlayStation 2, supported little-endian ELF32 R5900 EABI64 and ABI2 headers select the v81 whole-image sweep. The loader keeps original LOAD mappings and bounds code observation to verified file-backed executable sections. On ABI2, verified `.eh_frame` entries supply function starts. Graphs preserve branch-delay execution and put an annulled slot on its taken path. The `movz` and `movn` lifter reads the low 64 bits of the condition register and conditionally writes the low 64 bits of the destination. The `lwc1` and `swc1` lifter carries raw 32-bit values across memory and the COP1 registers on the successful path and remains partial for unresolved coprocessor and memory exceptions. The `lq` and `sq` lifter carries 128 bits across memory and the GPRs for successful accesses. It adds the signed 16-bit displacement to the low 32 bits of the base with 32-bit wraparound and then clears the low four bits. Stores read their source from the pre-instruction state, including a zero value for `$zero`. Loads into `$zero` discard the value. The original v73, v78, v79, and v80 plans retain their saved semantics. Three PS2SDK setup syscalls have an inferred continuation when the exact literal setup reaches the original syscall word sequentially. The ABI, runtime effects, and remaining unmodeled register behavior stay explicit.
 
+Output revision 1 retains EE register inputs, scalar and full-width V0 results and checked F0 writes across blocks. Both integer pipelines keep independent HI and LO values. The EE multiply-accumulate and divide families carry word results and signed extensions through their normal paths. For signed trapping arithmetic, alignment faults and exceptional division inputs the result stays partial. Packed AND, OR, XOR and NOR use all 128 bits. COP1 transfers preserve raw bits. Scalar FP operations use ordered `__r5900_*` intrinsics with FCR31 and the internal accumulator where applicable. These retain the target operation, including repeated operands. They make no host rounding or exception assumption. See the [EE Core Instruction Set Manual](https://docs.alexrp.com/mips/ee_insns.pdf#page=343) and [register observations](pseudocode-semantics.md).
+
 R5900 ABI2 ELF32 files use verified Emotion Engine text sections. The v78 sweep seeds their checked `.eh_frame` ranges and retains each original CIE and FDE file offset with the eight location and range bytes. The catalog marks the extent as declared unwind evidence. Unmodeled ABI effects and control transfers can still produce partial decompilation. Prior v73 pins remain readable. For PS2 ISO 9660, a resolved `BOOT2` record points from the bounded original `SYSTEM.CNF` bytes to the existing primary catalog member index.
 
 Cell OS big-endian ELF64 PPU inspection preserves the header entry and pages original eight-byte `.opd` descriptors. The mapped code entry and checked descriptors seed native traversal within executable section bytes. A sized ELF symbol bounds its function graph, and outgoing call and successor addresses remain visible. Big-endian ELF32 SPU images use a separate decoder and preserve 18-bit local-store branch coordinates. Code is scoped to verified `.init`, `.text`, and `.fini` ranges. Sweep v75 gives both Cell profiles a bound of 32,768 instructions and 4,096 blocks per function. Graph and IR results retain unresolved memory, ABI, and control effects.
@@ -103,6 +105,41 @@ PE x64 graph pages can include exception continuations from a verified runtime-f
 
 The PE x64 analyzer also proves selected local CRT handler bodies and their import bindings. A verified stack-cookie handler records its continue-search disposition without adding an in-function entry. A verified local C scope dispatcher can expose catch continuations and list unwind cleanup callbacks with their own original metadata. Cleanup callbacks retain their separate entry state and keep the owning semantic result partial.
 
+ARM64 can also select a sparse set of relative table rows without
+an unsigned guard. `aarch64_jump_table::selected` tracks values 0–63
+in a window of at most 64 instructions including at most one incoming
+branch. It accepts a constant, a copy or the union of both bounded arms
+of a conditional selection. A clobber, unknown arm or overflowing
+increment loses the fact. Each `SelectorProof::ConditionalSelection`
+lists the value set and contributing instruction addresses. Recheck
+the proof with the final predecessors and verify the lifted selector
+independently before rendering a switch. Gaps in the value set have no
+edge. Existing Rust matches over `SelectorProof` need to handle this
+additional variant. The `aarch64-selected-v1` analyzer and optional
+`selected_tables` plan marker isolate these graphs. Fresh ARM64 plans
+in the matching CPU profiles include the marker even if no switch is
+present. Older plans retain their original traversal rules and pins.
+[Swift witness checks](../benchmarks/macho-runtime/README.md#sparse-arm64-switches)
+
+For x86-64 ELF and Mach-O the same proof can support a signed 32-bit
+relative table. `jump_table_selected.rs` traces the register required by
+the indexed load backwards through copies, constants, self-zeroing,
+low-byte SETcc, a scaled sum of one register with itself and register
+CMOVcc. It stops after 64 records or 12 levels, follows all direct
+predecessors at a join and takes the union of both conditions. A byte
+write requires proof of the previous upper bits. The branch must use a
+local RIP-relative address. FS and GS cannot supply a flat image base
+for either this path or the existing masked path. The HIR checks the
+selector again, including when two operands refer to the same value.
+
+The `x64-selected-v1` analyzer and its stack-check variant take separate
+graph and sweep keys. Pinning still selects historical results. When both
+generations are present the default read selects the current policy even
+if an old graph inferred extra edges and called itself complete. Resuming
+a large Intel Mach-O plan from before finite selectors retains the
+existing whole-image stack-check proof. The still older explicit policy
+from before that proof keeps its own graph. See the [Intel checks](../benchmarks/macho-runtime/README.md#intel-mac-switches-and-swift-returns).
+
 PE x64 switch recovery tracks sign extension across verified writes and the Windows calling convention. An unsigned 32-bit guard can establish the full register index when its accepted values exclude the sign bit. A second checked path into the same switch is recorded only when the exact guard has the same bound and default, its bridge preserves the selector, and the dispatch works independently of register values from the primary path. The graph retains the raw table rows and the addresses proving each additional path.
 
 Native IR records the default call ABI inferred from the format and instruction set. SSA preserves the modeled nonvolatile registers on normal returns that follow that convention. The call's signature, return behavior, and unresolved callee effects retain partial status. At a recorded return, SSA and pseudocode can identify the current definition of the conventional scalar integer result register when the function tracks it. The renderer structures closed conditionals and single-entry loops, retaining original instruction provenance and placing validated copies on their corresponding edges. It annotates explicit memory effects with entry-stack-relative addresses when their saved SSA definitions support the inference. The evidence preserves the original memory state. Variable types remain open.
@@ -115,21 +152,133 @@ IR v9 records `BSWAP` and the available addressing forms of `MOVBE` on x86-64, a
 
 IR v10 reserves the standard x86-64 return effect for near `RET`. Far, interrupt, and system returns report opaque effects. Earlier writable sweeps keep their original IR profiles and preserve saved artifact identities. [Intel instruction reference](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
 
-Wasm and DEX support pinned instruction views that readers can open after restart without rereading the source module. Core Wasm also has pinned structured stack pseudocode for integer operations, linear memory, scoped branches, and direct and indirect calls. Unsupported operators produce partial pseudocode with exact source spans. DEX supports pinned register-slot pseudocode for scalar operations and checked branch and switch targets. Its structural pages preserve exact code-unit positions, file offsets, and encoded reference operands. MCP shares one SHA-256-verified copy of the most recently used DEX of up to 64 MiB across method builds.
+Wasm and DEX support pinned instruction views that readers can open after restart without rereading the source module. Core Wasm also has pinned structured stack pseudocode for integer operations, linear memory, scoped branches, and direct and indirect calls. Unsupported operators produce partial pseudocode with exact source spans. DEX supports pinned register-slot pseudocode for scalar operations and checked branch and switch targets. Its structural pages preserve exact code-unit positions, file offsets, and encoded reference operands. The method cache shares a verified DEX input. `dex::DexFile` keeps small files in memory. For larger verified inputs it retains page digests and checks 64 KiB pages as they enter a 16-page cache.
 
 JVM class methods have pinned pseudocode over named operand-stack and local slots. The renderer checks branch and switch destinations, operand stack categories at joins, and word-based stack limits. It resolves supported constants and member references and seeds handler stacks from the ordered Code exception table. The current profile renders standard lambda and string concatenation call sites and the null constant bootstrap with constant-pool identities and bootstrap file offsets. Unmodeled bootstrap targets remain symbolic and report partial coverage. Saved rows retain original byte offsets and bytes. Multiple MCP processes share immutable method packs, and one server reuses verified bytes across builds for the same class. Legacy subroutines and full JVM verification remain open. [JVM class-file specification](https://docs.oracle.com/javase/specs/jvms/se26/html/jvms-4.html)
 
-JVM sweeps authenticate their class inventory and original archive indexes under one sweep ID. They preserve duplicate paths and each multi-release variant. Each class group parses a shared constant pool and method index once per slice, then renders methods individually. Workers hold method claims through result publication. A restarted worker can reuse an already committed pseudocode pack when the prior worker stopped before publishing its result batch. The archive budget is 4,096 class members, 512 MiB expanded class bytes, and one million method definitions. The class page retains failed and unsupported entries and valid classes with zero methods. [JAR file specification](https://docs.oracle.com/en/java/javase/26/docs/specs/jar/jar.html)
+From v3 the JVM renderer checks the category and definite assignment of each reachable local load and `iinc`. It reuses the decoded effects, control-flow edges and validated handler ranges. Entry slots come from the receiver and method descriptor. Writes invalidate overlapping pairs, joins keep facts shared by every incoming path, and handlers see the locals before protected instructions. A failed load retains its instruction bytes and becomes opaque. Unknown effects end that local path. A block saves just the slots read by the method, up to 1,048,576 saved categories and 8,388,608 work units. Exceeding either budget produces a partial result unless already failed. Reference identity, uninitialized objects and `StackMapTable` conformance remain outside this pass. Earlier pins and unfinished plans keep their original semantics. See [JVM local-slot validation](../benchmarks/jvm-locals/README.md).
+
+Profile v4 decodes through the [JVMS Code limit](https://docs.oracle.com/javase/specs/jvms/se26/html/jvms-4.html#jvms-4.7.3) of 65,535 bytes per method. Each instruction consumes at least one byte. Earlier profiles keep the 16,384-row ceiling. A truncated descriptor preview no longer hides the result type of a factory call. The descriptor parser exposes the validated result slice directly to the current renderer. The renderer also recognizes the standard `java.lang.runtime.ObjectMethods.bootstrap` invokedynamic form emitted by `javac` for records. It checks the call signature and host, then matches the ordered component names to distinct `REF_getField` handles. The result records the class and handle constants. A mismatching handle, unsupported getter or ambiguous preview leaves symbolic evidence. No bootstrap executes during analysis.
+
+Profile v5 in `jvm/invocation.rs` checks the defining method and the constant-pool targets of ordinary and dynamic calls. It distinguishes interface references before and after class version 52, reserves direct constructor calls for `invokespecial` and rejects explicit class initializers. Oversized method names are checked beyond the display prefix. A lazy per-pool cache avoids rescanning the same long name at every call site. These local rules cannot establish the receiver's runtime class or whether every constructor receives a correctly initialized or uninitialized reference.
+
+`jvm/switch.rs` shares one signed, alignment-aware table parser across instruction previews, control-flow edges and `jvm::switch_cases`. From version 51, alignment bytes in switch instructions are opaque. Earlier classes, raw code without class identity and historical pseudocode profiles retain the zero-padding check. The raw preview holds at most 16 cases and rendered text holds at most 96. A separate case page walks the complete method, accounts for every target including the default and allocates at most 64 case records. Unverified boundaries after an invalid suffix are distinct from known invalid boundaries.
+
+Profile v6 parses ordered exception handlers through the class-file count limit of 65,535. The decoded catch-name budget is 8 MiB. Limits on analysis work still apply and yield explicit diagnostics. The method manifest keeps at most 64 entries and 6 KiB of preview data. Additional entries use digest-checked chunks of up to 64 rows in the same immutable pack as the pseudocode. The v6 manifest limit is 512 KiB. Earlier profiles keep their original encoding and bounds. `jvm_store::handler_page` verifies the manifest and the chunks needed for the requested interval, retaining the original method status and both the declared and saved counts. Clients can page either view after the source moves. Instruction and exception requests have distinct in-flight keys. See the [JDK comparison](../benchmarks/jvm-locals/README.md#ordered-exception-tables).
+
+The JVM CLI can retain one opened plan and visit result pages from a single verified index. A full run claims up to 32 rows per worker, with at most four workers. Claims are rechecked after locking and held until publication ends. An error leaves the successfully published groups available for a later run. A pass with no progress returns the remaining pending count, including work held by other clients. The bounded CLI and MCP slices share the same class groups, locks and immutable packs.
+
+JVM sweeps authenticate their class inventory and original archive indexes under one sweep ID. They preserve duplicate paths and each multi-release variant. Each class group parses a shared constant pool and method index once per slice, then renders methods individually. Workers hold method claims through result publication. A restarted worker can reuse an already committed pseudocode pack when the prior worker stopped before publishing its result batch. The archive budget is 8,192 class members, 512 MiB of admitted expanded class bytes, 2 MiB of class paths and one million method definitions. If the directory contains more than 8,192 entries, first count classes before materializing any of them. A JMOD 1.0 prefix followed by a ZIP signature enters generic ZIP inspection with file-relative offsets. The JVM inventory still checks the exact JMOD offset. Each class must pass its own size and decoder checks even when the digest can reuse a previously verified snapshot. Isolated CRC, decompression and local size failures have no input pin. A class declaring more than 64 MiB remains visible as unsupported. Directory errors, aggregate limit failures and storage errors still stop preparation. The class page retains failed and unsupported entries and valid classes with zero methods. [JAR file specification](https://docs.oracle.com/en/java/javase/26/docs/specs/jar/jar.html)
+
+CIL uses separate versioned artifacts for structural transfers and instruction pseudocode. Both share the CLR decoder. Transfer v2 and pseudocode v6 validate protected entries, exits, leaves and exception-only instructions against lexical try, handler and filter intervals. The renderer also checks evaluation stack constraints, so the two statuses can differ. Transfer v3 and pseudocode v7 check the entire prefix chain before accepting a branch destination. Prefixes retain individual rows and byte offsets. Their effects are consumed once by the following instruction. The renderer preserves alignment, volatile and readonly annotations, symbolic constraints and static interface references. Local MethodDefs permit additional flags and owner checks. Cross-assembly dispatch remains symbolic. Unsupported combinations remain partial. Earlier saved formats and unfinished sweep profiles retain their semantics. See [CIL scope and evidence](../benchmarks/cil-control/README.md).
+
+CIL and Wasm have a full-run API and ordered result-page iterator in addition to the bounded slices. `Runner::run_to_completion` shares a lazily verified immutable input within the invocation. A failed load can be retried. A completed plan requires no source reopen. One to four workers claim at most 32 pending entries at a time and commit artifacts before publishing result batches. Another process can hold a claim. Check the returned pending count even with `--all`. `visit_pages` opens one verified index and supplies up to 128 entries per CLI output page. The empty case emits one empty page. MCP retains bounded requests with an independent byte budget. Clients follow the returned cursor. Desktop reads check the source, selector, format, artifact and page identities before replacing the last good page. Raw evidence and pseudocode have independent pins.
 
 Whole-module Wasm sweeps pin the module digest, semantic profile, and function index space. Each slice parses metadata once and validates its claimed bodies separately. Independent CLI and MCP processes use shared file locks for claims. Pseudocode packs commit before their authenticated result batch. Completed rows and pinned pages remain readable after restart without the input snapshot. Imports retain their indices and count as unsupported without a local body.
 
 Wasm pseudocode v2 adds scalar floating-point instructions, including bit-exact literals, conversions, and ordinary loads and stores. V3 adds bounds-checked bulk memory copies and fills, and branches with up to 512 non-default table targets. The wider branch representation retains the ordered relative depths and separate default. V1 and v2 sweeps resume under their respective semantics. Identical body artifacts share their content IDs across profiles.
 
-Whole-DEX sweeps pin the input digest, Dalvik pseudocode profile, and the digest of a compact ordered inventory. The inventory comes from encoded class members and includes native and abstract definitions. Each server shares a verified snapshot and method location index across slices. CLI and MCP workers hold per-method claims until the result batch commits. Semantic failures retain a pseudocode pin with diagnostics. A transient artifact-store error releases the claims for retry. Sweep pages verify result batches and reopen without the DEX. The inventory is bounded to 64 MiB of input and one million definitions. [DEX format](https://source.android.com/docs/core/runtime/dex-format)
+Whole-DEX sweeps pin the input digest, Dalvik pseudocode profile, and the digest of a compact ordered inventory. The inventory comes from encoded class members and includes native and abstract definitions. Each server shares a verified snapshot and method location index across slices. CLI and MCP workers hold per-method claims until the result batch commits. Semantic failures retain a pseudocode pin with diagnostics. A transient artifact-store error releases the claims for retry. Sweep pages verify result batches and reopen without the DEX. The inventory is bounded to one million definitions. Input policy and the unsigned 32-bit physical DEX size constrain the input separately. [DEX format](https://source.android.com/docs/core/runtime/dex-format)
 
 Dalvik profile v2 resolves bounded DEX method, field, string, and type metadata while retaining the encoded pool index. It lowers ordinary direct, virtual, super, static, and interface calls, including range forms. It validates slot counts, adjacent wide pairs, and the lexical producer and result category of `move-result`. Object allocation and constructor invocation remain separate effects. The reference renderer covers object moves, casts, class and string constants, field and array access, and monitor operations. [Dalvik instructions](https://source.android.com/docs/core/runtime/dalvik-bytecode)
 
-Dalvik profile v3 adds IEEE-754 arithmetic, comparisons, conversions and narrowing, and supported filled-array constructors. The exception renderer checks protected ranges and handler targets and keeps the raw try-table and catch-handler bytes with each first protected row. Typed handlers retain their type IDs and bounded descriptor text. Handler reachability follows ordinary edges from declared entries. Runtime type assignability and exception propagation determine which handler executes. Dynamic and polymorphic invocation, array-data payload effects, and full bytecode type verification remain open. Earlier sweep plans use their original renderers and keep their pins. [DEX format](https://source.android.com/docs/core/runtime/dex-format)
+Dalvik profile v3 adds IEEE-754 arithmetic, comparisons, conversions and narrowing, and supported filled-array constructors. The exception renderer checks protected ranges and handler targets and keeps the raw try-table and catch-handler bytes with each first protected row. Typed handlers retain their type IDs and bounded descriptor text. Handler reachability follows ordinary edges from declared entries. Runtime type assignability and exception propagation determine which handler executes. This profile leaves dynamic and polymorphic invocations, array-data payload effects, and full bytecode type verification open. Earlier sweep plans use their original renderers and keep their pins. [DEX format](https://source.android.com/docs/core/runtime/dex-format)
+
+Dalvik profile v7 adds indexed flow and streamed payloads. Like v6 it checks the complete selected method prototype, including owner, shorty, return and parameter descriptors outside the display preview. Earlier profile IDs remain readable. DEX 041 uses logical headers and physical offsets in a single immutable container. Keep aggregate class ordinals and header-local method IDs together. Compact DEX 001 resolves an attached data range and its preheaders, code and debug offsets. A missing external range or a quickened opcode cannot be supplied by the ordinary DEX decoder.
+
+Dalvik profile v8 stores a long method independently of the shared sweep pack. A first pass records instruction starts and payloads in sparse blocks of 512 code units. Later passes validate branches, mark normal and handler reachability separately and link adjacent call results across page boundaries. The writer consumes rows in order and checks the complete byte interval. Raw instruction schema 2 also streams rows and compresses each chunk separately. The million-definition inventory budget is independent of the number of instructions or lines in one method.
+
+Dalvik profile v9 checks a shared switch payload once for further users. It retains distinct signed offsets for the control-flow graph and rebases them at every switch. Ordered keys and their original offsets remain in paged pseudocode, including repeated destinations. A guard against disproportionate expansion counts distinct edges of repeated large switches. If that guard is reached the analysis remains partial. A record that violates the page-size contract now fails publication so a missing suffix cannot be cached.
+
+Dalvik profile v10 retains the prototype index and up to 512 bytes of validated signature text on calls and `const-method-type`. Longer signatures keep the index. [JADX's instruction decoder](https://github.com/skylot/jadx/blob/master/jadx-core/src/main/java/jadx/core/dex/instructions/InsnDecoder.java) and the [AOSP instruction formats](https://source.android.com/docs/core/runtime/instruction-formats) informed the two-reference handling. In formats 45cc and 4rcc, the method ID identifies the erased MethodHandle declaration. The second prototype determines register widths and the result kind. The renderer checks both references and the adjacent result consumer. It leaves other polymorphic families, `invoke-custom` and `const-method-handle` unresolved.
+
+Whole-APK analysis reads a single admitted manifest before scanning DEX members and keeps the original ZIP order in the stream. The index holds up to 65,536 distinct component descriptors within 4 MiB of names. It resolves relative names with the package and uses [activity alias targets](https://developer.android.com/guide/topics/manifest/activity-alias-element). Each root DEX contributes class definitions from all logical headers. External type references and asset DEX files cannot establish a match. The comparison measures static visibility in this APK only.
+
+The pseudocode directory has fanout 128 and stores only one unfinished block at each level. Payloads beyond 32 MiB use a sequence of 32 MiB files. The store installs all segments before publishing the manifest and lookup. A seek verifies the selected directory path and chunk digests. The single-method command and sweep use the same ordering and pin. A failed read of a required segment returns an error. Legacy pins use their original readers.
+
+The [DEX catch table](https://source.android.com/docs/core/runtime/dex-format#encoded-catch-handler) supplies a byte offset into the handler list for each protected range. The parser validates list boundaries, shared entries, target instruction boundaries and typed descriptors. A large list has a separate stream of authenticated pages in the same artifact. The parser verifies the last target before publishing any page of a handler. Instructions and payloads retain their code positions. Handler reachability records possible execution from a handler entry without predicting which exception will be thrown.
+
+### Package member storage
+
+The Android and Apple coordinators use `store::package::Publication`
+and the materializer's existing ZIP reader. For an uncompressed member
+up to 1 MiB the reader keeps one bounded buffer through the CRC and
+length check. It computes the child digest and can reuse a matching
+verified snapshot. A larger member streams to the staging area. Both
+paths check the parent and selected member again before publication.
+The physical index, compressed byte range, original name and parent
+remain part of the origin. Every reuse rechecks the stored origin by
+digest. A missing or damaged record is written again.
+
+### Apple bundle analysis
+
+`store::apple_bundle::Request::analyze` returns a bounded window over a
+stored parent. `FullOptions::analyze` emits inventory, image records
+and a final summary through a fallible callback. The CLI uses JSON
+lines. A consumer error stops emission without removing published
+native artifacts. Reopening the verified parent rebuilds the catalog.
+The interactive MCP tool uses the window API. The GUI retains the
+source, image ID, ordinal and cursor for each navigation step.
+
+`directory` visits physical ZIP entries, including duplicate names.
+Admission charges plist and executable sizes before decoding. Prefix
+checks for additional binaries visit at most 16384 members and charge
+up to 512 MiB of compressed input. A prefix never establishes a
+successful image parse. The existing classifier distinguishes a JVM
+class from a Universal binary with the same magic. The plist reader
+accepts XML and `bplist00`, selecting top-level executable, identifier
+and package type fields. Inputs stay under content-derived store names.
+Multiple declarations, missing files, links, unsafe paths and failures
+of one slice do not erase a valid sibling.
+
+The existing Universal reader verifies disjoint slice ranges.
+`macho_slice_view` assigns slice identities. A load-command observer
+records platform, CPU and subtype, library paths and run paths.
+An unreadable load name still consumes its ordinal. Static lookup
+uses the loader and a compatible enclosing executable where unique.
+It normalizes paths entirely inside the archive. It cannot escape the
+outer application or follow a symlink. Multiple compatible paths
+remain ambiguous. A match by filename alone is insufficient.
+
+The reader admits up to 2048 library commands and 64 run paths per
+header, 65536 combined commands and 16 MiB of name text for the package.
+Repeated loader contexts are charged for their own lookups. The path
+work budget is 128 MiB of charged text and candidate visits. This is an
+accounting bound independent of resident memory. Per image the shared
+symbol reader retains up to 16384 rows and 4 MiB of row text per view.
+At most 128 export maps, 65536 rows and 16 MiB of export names are
+retained for the pass. A cut table cannot establish a unique export.
+Dependencies remain static candidates. Other loader chains, versioning,
+weak symbol overrides and runtime dispatch require more evidence.
+
+Native work shares the verified sweep path with Android package
+analysis. Distinct origins retain separate image records even when their
+content IDs and native plans coincide. The stream counts native results
+once per unique plan. Runtime metadata and graph coverage are separate
+from the pseudocode status. See [the CLI](cli-reference.md#apple-application-bundles-and-universal-mach-o)
+and [comparison corpus](../benchmarks/macho-runtime/README.md#apple-package-checks).
+
+### Android package analysis
+
+`store::android_apk` verifies a single parent snapshot before visiting the ZIP directory. Child IDs use uncompressed bytes. Origins retain the parent, original ZIP index and name, including when two entries share a digest. `Request::analyze` returns a bounded window with separate member and JNI cursors. `FullOptions::analyze` reuses this reader and the existing sweep runners and emits individual records to a fallible callback. Stopping the consumer leaves published plans and pins available on restart. JNI rows in that stream use offsets local to one physical DEX. Method and function totals are deduplicated by sweep ID. The standard multidex name search in `store::dex_search` remains narrower than the package inventory.
+
+The typed JNI view combines an exact static binding pin with a native decompilation pin. For a leaf it checks export extent, graph coverage, instruction set, ABI and source evidence. Stack loads require a matching saved IR document. The native profile and raw diagnostics are retained. A missing call-site document on an older graph is acceptable only for a verified leaf without calls. The renderer cannot establish Android loader behavior. See [Android fixtures and boundaries](../benchmarks/dex-compat/README.md#jni-views-and-return-values).
+
+### Native analysis and persisted evidence
+
+Native output revision 2 selects a separate artifact for affected AArch64 ELF graphs. Selection includes the owner's exception landing pads, even when the owner has only integer operations. A normal lookup can reuse a previous profile for unrelated graphs. Historical sweep plans keep their graph and text requests. The current dispatcher uses the same graph and output selection for a sweep and for a single function.
+
+The AArch64 lifter tracks the active width, lane size, sign, rounding, saturation, immediate count and indexed operands of supported packed operations. Status updates and destination writes observe the same original operands when registers overlap. Guarded table recovery can follow a hoisted table base through verified incoming edges. It needs an unambiguous base and read-only mapped table data. A missing continuation remains visible at `__function_end()` with its destination in the diagnostic.
+
+Supported binary16 arithmetic uses integer multiples of 2^-24 for each finite input. The emulator rounds a fused result once and accumulates invalid, division-by-zero, overflow, underflow and inexact flags under the default FPCR. Other FPCR modes for these instructions stop concrete execution. The IR keeps FPCR as an explicit input. A narrowing write to the high half reads the old low half even when both operands use the same register. By-element half operations use all three lane index bits.
+
+The result analysis can return the packed bits of V0 when all normal exits have a single unused packed producer or a merge of such producers. A direct consumer of a computed X0 provides different evidence under the [AAPCS64 result convention](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#result-return). It must agree with the integer expression shown at every normal return. A separate analysis handles loops with an unchanged V0 on a zero-trip path. It follows register uses through cyclic components, requires an exact store of a packed value or a verified input to that store, and rejects conflicting uses. An identical instruction stream could also return those bits. The text describes the assumption and the confidence summary counts it in `abi_result_assumptions`. See the [local instruction and function checks](../benchmarks/output-revision-2/README.md).
+
+Graph, index and sweep selection use the same verified snapshot choice
+as the input reader. Cache facts are read from the handle used during
+verification, including when only a repair slot matches the digest.
+A failed verification cannot populate the per-process facts. Explicit
+historical pins and stored plans remain readable when detached.
 
 Native sweep references can be captured as a separate content-addressed index. A target-sorted index verifies its manifest and the queried record chunks without reopening source graphs. Each row retains the transfer instruction's exact bytes and the graph ID that supplied it. Calls and direct branches use their encoded destinations. Validated jump tables add inferred references, one per distinct destination from each source instruction and graph. The graph pin leads to the original table rows. The index reports which indirect sites have table evidence and retains v1 for direct-only indexes.
 
@@ -207,6 +356,27 @@ In Rust, reopen either descriptor with `ImageSource::resolve_in_store(root, &pat
 
 Universal Mach-O slice views use an 80-byte descriptor containing a verified parent digest and a slice index. Bounded reads keep every Mach-O metadata and code access within the selected slice. Virtual addresses and load-command offsets retain their thin-image meanings. Published segment mappings and raw byte pages also report offsets in the universal binary. Native targeted analysis and sweeps use the descriptor ID, and their saved artifacts reopen even when the parent is unavailable. [Apple universal header definitions](https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/fat.h) · [Evidence status](../benchmarks/evidence-status.md)
 
+Objective-C and Swift metadata share the image reader's encryption
+declarations. `macho_meta` maps them through each file-backed segment.
+It skips overlapping sections with a warning. `macho_fixups` checks
+loader payloads and slots, and `dyld_objc::CacheReads` checks a cache
+image's declared VM ranges again when a pointer leads outside the copied
+sections. The parser checks relative records and reports inaccessible
+data. Independent expansion limits bound names, members and method
+labels. The query layer renders only the requested page and reports
+nested arrays shortened to 256 rows, with up to 32 truncation notes.
+
+`store::input_policy` chooses the runtime reader for relevant Mach-O
+headers and all dyld views. A bounded process cache holds known policies
+by input ID. The optional `macho_runtime` marker separates graphs, code
+and function indexes and sweep keys on these inputs. Ordinary images
+keep their previous keys. Pinned historical evidence remains readable.
+If the input is detached, an unknown policy permits historical reads.
+Reattaching the input makes old unmarked evidence ineligible as the
+current result for an affected image. See
+[the sweep tests](../src/sweep/macho_runtime_tests.rs) and
+[the metadata checks](../benchmarks/macho-runtime/README.md).
+
 The v20 sweep measures linked thin and universal-slice Mach-O discovery over validated instruction and stub sections, with validated `LC_DATA_IN_CODE` ranges removed. A verified mapped header can be excluded from the segment fallback when section evidence is absent. The progress record identifies the coverage scope. A code-backed Mach-O symbol supplies an inferred start and its recorded name. An image entry or `LC_FUNCTION_STARTS` can corroborate the start. Direct discovery traversal and gap scans stay within the selected bounds. A section split by inline data supplies one fallback seed. [Apple Mach-O load commands](https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h) · [Apple Mach-O symbol records](https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/nlist.h)
 
 The v21 sweep recovers Go 1.18 and later runtime function records from named, file-backed metadata sections in linked x86-64 and arm64 ELF and thin or selected Mach-O slices. For a zero text base, Zword verifies a runtime module record against the same function table or uses a verified `runtime.text` symbol. Each result records the table layout, original function-table row offset, and declared PC span. A verified text build-ID record in Mach-O is excluded from discovery. The loader preserves ordinary symbol names where they already identify the same address, and uses the Go name when the ordinary name is absent. Unverified metadata produces a warning while other discovery sources remain available. [Go function table reader](https://go.dev/src/debug/gosym/pclntab.go) · [Go runtime table structures](https://go.dev/src/runtime/symtab.go) · [Go linker writer](https://go.dev/src/cmd/link/internal/ld/pcln.go) · [Evidence status](../benchmarks/evidence-status.md)
@@ -256,6 +426,8 @@ The v134 sweep of linked little-endian ARM32 ELF images (IR schema 61 and the re
 New sweeps of eligible stripped Cortex-M ELF files add the v197 discovery marker to the v134 key. The scan requires a verified snapshot up to 8 MiB, a static little-endian executable with an odd Thumb entry and a uniquely mapped, read-only executable `.text` section. M-profile build attributes must permit Thumb-2 and exclude A32. The ordinary walk finishes first and retains each candidate's evidence and extent, including unknown ends. Two distinct Thumb `BL` encodings in `.text` can then suggest a new start where the target saves LR with `PUSH` or `STMDB sp!`. Discovery excludes potential instruction suffixes, IT slots, PC-relative load literals and overlaps with decoded code. The `arm32_thumb_calls` evidence records both source addresses. A callee reached by a `BL` on such a speculative path records `arm32_speculative_call` evidence with the call's source, never the `direct_call` evidence of a call the ordinary walk reached. The calls and start are inferences from bytes. Further calls inside the same interval between established starts need a separate frame or a preceding return at the target boundary. The new starts carry speculative confidence and discovery remains partial. A zero scan budget disables this pass. Stored sweeps keep their inventories and IDs. Default function and code indexes, listings without a sweep ID and one-function lookups keep their existing behavior.
 
 Linked MIPS and SPARC ELF images are also searched for the instructions a compiler opens a function with (`src/discovery/frame_starts.rs`; function index v27, code index discovery version 5, new sweeps). Such a program calls most functions through a register, so without symbols the walk from the entry point reaches few of them. The pattern is, on MIPS, the global pointer (or another register) computed from `$t9`, or a stack frame with `$ra` saved in it, and on SPARC `save %sp, -N, %sp`. The start is looked for backwards from there, no further than the end of the code before it. A MIPS function without a frame is taken from its address in writable data, where nothing has reached it, the code before it has ended, and the address is neither a page address of the global offset table nor a lazy binding stub. Only sections the section table calls code are searched; in a file without that table the whole executable segment is searched and addresses in data are not used. Every start found this way is speculative.
+
+A raw ARM32 view can also declare code by half-open file ranges with separate ARM and Thumb modes. In such a view, declared Thumb regions can supply pointer and prologue seeds even with an ARM entry. Every seed must fit its mode, range and alignment. An explicit entry can supply a mode at an address. Contradictory declarations fail validation. See the [CLI examples](cli-reference.md) for `--code-range`, `--code-end` and `--entry`. [DOS and 8-bit programs](retro-analysis.md) describes real-mode windows and banked 8051 images.
 
 Raw ARM32 firmware views plan v203 (v192 before, and v146 before that; plans of either keep their keys, candidates and text). v203 has v192's candidates and limits, analyzes under the rules of one-function commands, and selects from the readable twin of semantic row 85 (IR schema 61) with the ARM32 layers a one-function command selects for a raw view, so a row and a `decompile` of the same function agree; the layers that read an ELF image's call index, APCS frames and returns (bits 95, 97, 99, 105, 116) are not selected for raw views by either. From v192, when the entry is Thumb code (PR #78), besides the literal-pool pointers of v146, discovery seeds, all as inferred candidates in Thumb mode: the handlers of every ARMv7-M vector table in a readable segment, at a multiple of 0x20, whose first word is a word-aligned stack pointer in the SRAM region (0x2000_0000 to 0x4000_0000) and whose reset vector and at least six of the next thirty words name Thumb code (each cites its slot); the targets of runs of two or more consecutive Thumb code pointers that open with `push {..., lr}` or `push.w {..., lr}`; and, within the gap scan limit, a gap prologue of the same kind (starting up to two 16-bit instructions earlier at a variadic `push {r1-r3}`, a `cmp rN, #imm` or a `cbz` placed before it) whose run decodes, every instruction with a known flow, to a return, an indirect branch or a branch to code before any other code. A candidate a verified data location or another mode contradicts is dropped. Function and code indexes keep their discovery, and Mach-O and ELF ARM32 images are not affected.
 
