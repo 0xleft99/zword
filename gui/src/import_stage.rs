@@ -28,6 +28,7 @@ pub(crate) struct StagedImport {
     cleanup: bool,
     lease: Option<Lease>,
     digest: [u8; 32],
+    prefix: [u8; 4],
 }
 
 impl StagedImport {
@@ -54,6 +55,7 @@ impl StagedImport {
             cleanup: true,
             lease: None,
             digest: [0; 32],
+            prefix: [0; 4],
         };
         #[cfg(windows)]
         crate::mcp::session::verify_staging_dir(stage.root())?;
@@ -68,7 +70,7 @@ impl StagedImport {
         let mut output = options.open(&copy)?;
         stage.lease = Some(Lease::acquire(stage.root(), stage.name(), &output)?);
 
-        stage.digest = copy_unchanged(&mut input, &before, &mut output, &current)?;
+        (stage.digest, stage.prefix) = copy_unchanged(&mut input, &before, &mut output, &current)?;
         Ok(stage)
     }
 
@@ -78,6 +80,11 @@ impl StagedImport {
 
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Captured with the digest. No second read of the selected path.
+    pub(crate) fn prefix(&self) -> [u8; 4] {
+        self.prefix
     }
 
     pub(crate) fn digest(&self) -> [u8; 32] {
@@ -399,7 +406,8 @@ fn copy_unchanged(
     before: &Metadata,
     output: &mut impl Write,
     current: impl Fn() -> bool,
-) -> io::Result<[u8; 32]> {
+) -> io::Result<([u8; 32], [u8; 4])> {
+    let mut prefix = [0; 4];
     let mut buffer = vec![0; COPY_BUFFER_BYTES];
     let mut remaining = before.len();
     let mut digest = Sha256::new();
@@ -407,6 +415,9 @@ fn copy_unchanged(
         check_current(&current)?;
         let count = remaining.min(buffer.len() as u64) as usize;
         input.read_exact(&mut buffer[..count])?;
+        if remaining == before.len() && count >= 4 {
+            prefix.copy_from_slice(&buffer[..4]);
+        }
         output.write_all(&buffer[..count])?;
         digest.update(&buffer[..count]);
         remaining -= count as u64;
@@ -423,7 +434,7 @@ fn copy_unchanged(
     }
     output.flush()?;
     check_current(&current)?;
-    Ok(digest.finalize().into())
+    Ok((digest.finalize().into(), prefix))
 }
 
 fn open_input(source: &Path) -> io::Result<File> {

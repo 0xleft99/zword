@@ -8,6 +8,7 @@ pub mod autoscroll;
 pub mod calls;
 pub mod changes;
 pub mod classes;
+pub mod dex;
 pub mod diff;
 pub mod disassembly;
 pub mod document_retry;

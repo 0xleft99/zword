@@ -105,6 +105,19 @@ impl Tab {
     /// Why the document commands (Go to, Quick Open, Analyze) cannot run,
     /// or `None` when they can.
     fn document_unavailable(&self) -> Option<&'static str> {
+        if let Some(browser) = self.state.binary.as_ref().and_then(|b| b.dex.as_ref()) {
+            return Some(if browser.apple() {
+                "Choose an Apple image and open Native functions"
+            } else if browser.jvm() {
+                "Choose a method or run a JVM sweep in the Java view"
+            } else if browser.cil() {
+                "Choose a CIL method or switch to native functions"
+            } else if browser.managed().is_some() {
+                "Choose a WebAssembly function or run a Wasm sweep"
+            } else {
+                "Use method search or DEX sweep in the Android view"
+            });
+        }
         if self.failed() {
             return Some("Zword cannot analyze this file");
         }

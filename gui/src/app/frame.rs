@@ -617,12 +617,14 @@ impl eframe::App for ZwordApp {
             // The code pane keeps MIN_CENTER: the side panes shrink, then
             // fold, before it narrows.
             let plan = pane_layout::plan(&ctx, ui.available_width(), tab.has_inspector());
-            pane_layout::side_panel(ui, Rail::Functions, plan.functions, |ui| {
-                // Widget state (scroll offsets, filters, the marked word,
-                // listing caches) belongs to this tab, not to whichever
-                // tab is drawn next in the same place.
-                ui.push_id(("tab", tab.uid), |ui| tab.function_rail(ui));
-            });
+            if !tab.has_dex() {
+                pane_layout::side_panel(ui, Rail::Functions, plan.functions, |ui| {
+                    // Widget state (scroll offsets, filters, the marked word,
+                    // listing caches) belongs to this tab, not to whichever
+                    // tab is drawn next in the same place.
+                    ui.push_id(("tab", tab.uid), |ui| tab.function_rail(ui));
+                });
+            }
             // Flush: the panes draw their own surfaces and insets.
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(DARK.bg_panel))

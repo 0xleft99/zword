@@ -425,6 +425,9 @@ impl Tab {
     }
 
     pub(super) fn start_analysis(&mut self, ctx: &egui::Context) {
+        if self.has_dex() {
+            return;
+        }
         let Some(binary_id) = self.binary_id().map(str::to_owned) else {
             return;
         };
@@ -481,6 +484,9 @@ impl Tab {
     /// The analysis state in a few words, for the status bar and summary.
     pub fn analysis_summary(&self) -> (String, file_summary::Tone) {
         use file_summary::Tone;
+        if let Some(browser) = self.state.binary.as_ref().and_then(|b| b.dex.as_ref()) {
+            return (browser.summary(), Tone::Normal);
+        }
         if self.analysis.is_some() {
             let text = match self.analysis_progress.as_ref().and_then(|p| p.counts) {
                 Some((done, total)) => format!("analyzing {done}/{total} functions"),
@@ -710,6 +716,7 @@ impl Tab {
     /// The file is open, automatic analysis is on and has not started.
     pub fn wants_auto_analysis(&self) -> bool {
         self.auto_analysis
+            && !self.has_dex()
             && self.analysis_file_size.is_some()
             && self.analysis.is_none()
             && self.binary_id().is_some()

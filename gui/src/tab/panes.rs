@@ -244,12 +244,68 @@ impl Tab {
     /// Whether the tab has an inspector beside its code (once a file is
     /// open).
     pub fn has_inspector(&self) -> bool {
-        self.state.binary.is_some()
+        self.state.binary.is_some() && !self.has_dex()
     }
 
     /// The function header, the centre and the inspector, shown as
     /// `inspector` says (from [`pane_layout::plan`]).
     pub fn panes_with(&mut self, ui: &mut Ui, inspector: Fit) {
+        if let Some(binary) = self.state.binary.as_mut()
+            && binary.managed_pe()
+        {
+            let enabled = !binary.loading
+                && self.analysis.is_none()
+                && !self.annotate.pending_writes()
+                && binary.dex.as_ref().is_none_or(|b| !b.busy());
+            egui::Panel::top("managed_pe_selection").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(text::caption("Managed PE"));
+                    let caption = if binary.dex.is_some() {
+                        "Native functions"
+                    } else {
+                        "CIL methods"
+                    };
+                    if ui.add_enabled(enabled, widgets::action(caption)).clicked() {
+                        binary.toggle_pe_view(&self.worker);
+                        ui.ctx().request_repaint();
+                    }
+                });
+            });
+        }
+        if let Some(binary) = self.state.binary.as_mut()
+            && let Some(parent) = &binary.universal_binary_id
+        {
+            let browsing = binary.dex.is_some();
+            let enabled = !binary.loading
+                && self.analysis.is_none()
+                && binary.dex.as_ref().is_none_or(|b| !b.busy());
+            egui::Panel::top("universal_selection").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(text::caption("Universal Mach-O"));
+                    let caption = if browsing {
+                        "Return to functions"
+                    } else {
+                        "Browse all slices"
+                    };
+                    if ui.add_enabled(enabled, widgets::action(caption)).clicked() {
+                        binary.dex = if browsing {
+                            None
+                        } else {
+                            Some(Box::new(crate::views::dex::Browser::slices(
+                                parent.clone(),
+                                &self.worker,
+                                ui.ctx(),
+                            )))
+                        };
+                        ui.ctx().request_repaint();
+                    }
+                });
+            });
+        }
+        if let Some(browser) = self.state.binary.as_mut().and_then(|b| b.dex.as_mut()) {
+            browser.show(ui, &self.worker);
+            return;
+        }
         self.function_header(ui);
         if let Some((function, note)) = &self.session.note
             && *function == self.state.selected_function

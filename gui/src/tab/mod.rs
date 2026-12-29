@@ -301,6 +301,10 @@ impl Tab {
         }
     }
 
+    pub fn has_dex(&self) -> bool {
+        self.state.binary.as_ref().is_some_and(|b| b.dex.is_some())
+    }
+
     pub fn binary_id(&self) -> Option<&str> {
         self.state.binary.as_ref()?.binary_id.as_deref()
     }
@@ -476,6 +480,10 @@ impl Tab {
         while let Ok(event) = self.events.try_recv() {
             self.apply_event(event);
         }
+        if let Some(browser) = self.state.binary.as_mut().and_then(|b| b.dex.as_mut()) {
+            browser.poll(ctx, &self.worker);
+            return;
+        }
         if self.bookmarks.saving() {
             self.bookmarks.poll_save();
         }
@@ -496,6 +504,10 @@ impl Tab {
 
     /// The active tab's per-frame input, requests and scripted run.
     pub fn frame(&mut self, ctx: &egui::Context) {
+        if self.has_dex() {
+            self.run_script(ctx);
+            return;
+        }
         crate::views::global_card::publish(
             ctx,
             &self.worker,
@@ -520,7 +532,10 @@ impl Tab {
 
     /// Whether background work wants another frame soon.
     pub fn busy(&self) -> bool {
-        self.state.binary.as_ref().is_some_and(|b| b.loading)
+        self.state
+            .binary
+            .as_ref()
+            .is_some_and(|b| b.loading || b.dex.as_ref().is_some_and(|browser| browser.busy()))
             || self
                 .state
                 .view

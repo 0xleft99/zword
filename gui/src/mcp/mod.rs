@@ -6,6 +6,7 @@
 pub mod calls;
 pub mod classes;
 pub mod client;
+pub mod dex;
 pub mod diff;
 pub mod framing;
 pub mod inspection;

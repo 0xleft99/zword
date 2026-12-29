@@ -152,6 +152,15 @@ pub enum ServerState {
 /// The open binary and its function list.
 #[derive(Debug, Default)]
 pub struct BinaryState {
+    /// The shared bytecode and package browser. Keep the historical field
+    /// name for GUI clients that already check whether this view is open.
+    pub dex: Option<Box<crate::views::dex::Browser>>,
+    pub(crate) universal_binary_id: Option<String>,
+    /// Keep the managed selection and page history while inspecting native code.
+    paused_cil: Option<Box<crate::views::dex::Browser>>,
+    cil_native_started: bool,
+    /// A failed native index does not invalidate the managed artifact.
+    cil_native_error: Option<String>,
     pub path: PathBuf,
     pub generation: u64,
     pub binary_id: Option<String>,
@@ -198,6 +207,28 @@ pub struct BinaryState {
 }
 
 impl BinaryState {
+    pub(crate) fn managed_pe(&self) -> bool {
+        self.paused_cil.is_some() || self.dex.as_ref().is_some_and(|b| b.cil())
+    }
+
+    pub(crate) fn toggle_pe_view(&mut self, worker: &crate::worker::Worker) {
+        if self.loading || !self.managed_pe() || self.dex.as_ref().is_some_and(|b| b.busy()) {
+            return;
+        }
+        std::mem::swap(&mut self.error, &mut self.cil_native_error);
+        if let Some(browser) = self.paused_cil.take() {
+            self.dex = Some(browser);
+        } else if let Some(id) = &self.binary_id {
+            self.paused_cil = self.dex.take();
+            if !self.cil_native_started {
+                self.cil_native_started = true;
+                self.loading = true;
+                self.list_status = Status::Preparing;
+                worker.list_pe_native(self.generation, id.clone());
+            }
+        }
+    }
+
     pub(crate) fn replace_stored_status(&mut self, rows: HashMap<u64, Status>) {
         self.stored_status = rows;
         self.revision += 1;
@@ -1013,6 +1044,28 @@ impl AppState {
                 }
             }
             Event::WorkspaceChanged { .. } => {}
+            Event::DexOpened {
+                generation,
+                page,
+                elapsed,
+            } => {
+                let Some(binary) = self.binary.as_mut().filter(|b| b.generation == generation)
+                else {
+                    return;
+                };
+                binary.drop_kept();
+                binary.binary_id = Some(page.request.source.id.clone());
+                binary.list_status = page.status.clone();
+                binary.loading = false;
+                binary.load_time = Some(elapsed);
+                self.activity.log(format!(
+                    "Opened {} in {:.2} s",
+                    page.title,
+                    elapsed.as_secs_f64()
+                ));
+                self.activity.task = None;
+                binary.dex = Some(Box::new(crate::views::dex::Browser::new(*page)));
+            }
             Event::FunctionsPage { generation, page } => {
                 let Some(binary) = self.binary.as_mut().filter(|b| b.generation == generation)
                 else {
@@ -1020,6 +1073,7 @@ impl AppState {
                 };
                 binary.drop_kept();
                 if binary.binary_id.is_none() {
+                    binary.universal_binary_id = page.universal_binary_id.clone();
                     binary.binary_id = page.binary_id.clone();
                 } else if page.binary_id.is_some() && page.binary_id != binary.binary_id {
                     binary.answered_id = page.binary_id.clone();

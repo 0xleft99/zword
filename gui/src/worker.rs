@@ -55,6 +55,40 @@ const LINEAR_INSTRUCTION_CAP: usize = 4096;
 /// Most retries of a `preparing` or `busy` answer before giving up.
 const MAX_RETRIES: usize = 400;
 
+/// A plain ZIP retains its normal open path unless the verified directory
+/// contains an Apple bundle. Never use a filename from the ZIP on the host.
+fn has_apple_manifest(
+    binary: &BinaryRef,
+    expected_id: &str,
+    call: impl FnOnce(Value) -> Result<Value, String>,
+) -> bool {
+    let BinaryRef::Path(path) = binary else {
+        return false;
+    };
+    let Ok(reply) = call(serde_json::json!({"path":path,"limit":24,"name_contains":"Info.plist"}))
+    else {
+        return false;
+    };
+    let observed = &reply["observed"];
+    reply["binary_id"] == expected_id
+        && observed["kind"] == "zip"
+        && observed["archive"]["entries"]
+            .as_array()
+            .is_some_and(|rows| {
+                rows.iter().take(24).any(|item| {
+                    item["is_directory"] == false
+                        && item["name"].as_str().is_some_and(|name| {
+                            name.ends_with("/Info.plist")
+                                && name.split('/').any(|part| {
+                                    [".app", ".framework", ".appex", ".xpc"]
+                                        .iter()
+                                        .any(|s| part.ends_with(s))
+                                })
+                        })
+                })
+            })
+}
+
 /// Where the disassembly came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisasmSource {
@@ -115,6 +149,11 @@ pub enum Event {
     Progress {
         task: String,
         fraction: Option<f32>,
+    },
+    DexOpened {
+        generation: u64,
+        page: Box<crate::mcp::dex::Page>,
+        elapsed: Duration,
     },
     FunctionsPage {
         generation: u64,
@@ -663,6 +702,24 @@ impl Worker {
                 return;
             }
             w.emit(Event::SourceVerified { generation, digest });
+            let prefix = stage.prefix();
+            use crate::mcp::dex::{Managed, Request};
+            let managed = if prefix == *b"\0asm" {
+                Some(Managed::Wasm)
+            } else if prefix.starts_with(b"MZ") {
+                Some(Managed::Cil)
+            } else {
+                None
+            };
+            let dex = matches!(&prefix, b"dex\n" | b"cdex");
+            let archive = |extension: &str| {
+                matches!(&prefix, b"PK\x03\x04" | b"PK\x05\x06")
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+            };
+            let apk = archive("apk");
+            let ipa = archive("ipa");
             let binary = BinaryRef::Path(stage.name().to_owned());
             let client = match w.start_server(&settings, stage, generation) {
                 Ok(Some(client)) => client,
@@ -671,15 +728,116 @@ impl Worker {
                     return w.open_failed(generation, message);
                 }
             };
-            w.list_on_client(
-                &client,
-                binary,
-                digest.iter().map(|byte| format!("{byte:02x}")).collect(),
-                generation,
-                started,
-            );
+            let expected_id: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            let bundle_zip = archive("zip")
+                && has_apple_manifest(&binary, &expected_id, |args| {
+                    w.call_with_retry(
+                        &client,
+                        "inspect_artifact",
+                        args,
+                        Some("Checking ZIP members"),
+                        current,
+                    )
+                });
+            let apple = ipa || bundle_zip;
+            let jvm = !apple
+                && !apk
+                && matches!(
+                    &prefix,
+                    b"\xca\xfe\xba\xbe" | b"JM\x01\x00" | b"PK\x03\x04" | b"PK\x05\x06"
+                );
+            if (dex || apk || apple || jvm || managed.is_some())
+                && let BinaryRef::Path(staged) = &binary
+            {
+                let mut call = |tool: &str, args| {
+                    w.call_with_retry(
+                        &client,
+                        tool,
+                        args,
+                        Some(if apple {
+                            "Reading Apple images"
+                        } else if jvm {
+                            "Checking JVM classes"
+                        } else if managed == Some(Managed::Cil) {
+                            "Checking PE metadata"
+                        } else if managed == Some(Managed::Wasm) {
+                            "Reading WebAssembly functions"
+                        } else {
+                            "Reading Android bytecode"
+                        }),
+                        current,
+                    )
+                };
+                let page = if let Some(kind) = managed {
+                    Request::open_managed(&expected_id, staged, kind, &mut call)
+                } else if jvm {
+                    Request::open_jvm(&expected_id, staged, &prefix, &mut call)
+                } else {
+                    let request = if apple {
+                        Request::apple(expected_id.clone())
+                    } else {
+                        Request::root(expected_id.clone(), apk)
+                    };
+                    request.read(Some(staged), &mut call).map(Some)
+                };
+                match page {
+                    Ok(Some(page)) if !apk || page.total != 0 => {
+                        if current() {
+                            w.emit(Event::DexOpened {
+                                generation,
+                                page: Box::new(page),
+                                elapsed: started.elapsed(),
+                            });
+                        }
+                        return;
+                    }
+                    // The PE inventory already verified the import ID. Reuse
+                    // it for native discovery instead of importing twice.
+                    Ok(None) if managed == Some(Managed::Cil) => {
+                        w.list_on_client(
+                            &client,
+                            BinaryRef::BinaryId(expected_id.clone()),
+                            expected_id,
+                            generation,
+                            started,
+                        );
+                        return;
+                    }
+                    // Preserve native discovery for fat Mach-O and packages
+                    // without a matching bytecode inventory.
+                    Ok(_) => {}
+                    Err(error) => return fail(&w, error),
+                }
+            }
+            w.list_on_client(&client, binary, expected_id, generation, started);
         });
         generation
+    }
+
+    /// Lazily load the original native view on a managed PE. Reuse the
+    /// running server and immutable input, including the file generation.
+    pub(crate) fn list_pe_native(&self, generation: u64, id: String) {
+        let fail = move |w: &Worker, message| {
+            w.emit(Event::FunctionsFailed {
+                generation,
+                message,
+            });
+        };
+        self.spawn("zword-gui-native-pe", fail, move |worker| {
+            if !worker.open_is_current(generation) {
+                return;
+            }
+            let Some(client) = worker.client() else {
+                return fail(&worker, "zword-mcp is not running".into());
+            };
+            worker.list_on_client(
+                &client,
+                BinaryRef::BinaryId(id.clone()),
+                id,
+                generation,
+                Instant::now(),
+            );
+        });
     }
 
     fn list_on_client(
@@ -1665,6 +1823,7 @@ mod tests {
         });
         let page = FunctionPage::checked(&first, &file, 0, None, None).unwrap();
         assert_eq!(page.binary_id.as_deref(), Some(slice.as_str()));
+        assert_eq!(page.universal_binary_id.as_deref(), Some(file.as_str()));
         let mut last = json!({
             "status":"partial", "binary_id":slice, "offset":1, "total":2,
             "functions":[{"address":"0x1100"}],

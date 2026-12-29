@@ -425,6 +425,8 @@ impl FunctionRow {
 /// One page of `list_functions`.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionPage {
+    /// Set only on a validated first page of a Universal selection.
+    pub universal_binary_id: Option<String>,
     pub status: Status,
     pub binary_id: Option<String>,
     pub rows: Vec<FunctionRow>,
@@ -445,6 +447,7 @@ impl FunctionPage {
     pub fn parse(reply: &Value) -> FunctionPage {
         let status = Status::parse(&reply["status"]);
         let mut page = FunctionPage {
+            universal_binary_id: None,
             preparing: (status == Status::Preparing).then(|| Preparing::parse(reply)),
             status,
             binary_id: reply["binary_id"]
@@ -551,6 +554,9 @@ impl FunctionPage {
                 .is_some_and(|(last, first)| first.address <= last)
         {
             return Err("list_functions: The function list changed between pages.".into());
+        }
+        if selected && selection["container"] == "universal_macho" && id != expected_id {
+            page.universal_binary_id = Some(expected_id.to_owned());
         }
         // Only apply the local bound after validating the entire page,
         // including the server's continuation.

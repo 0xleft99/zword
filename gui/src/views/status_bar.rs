@@ -361,7 +361,22 @@ fn file(ui: &mut Ui, binary: &BinaryState) -> bool {
         tip.push_str(&format!("\nBinary ID {id}"));
     }
     if let Some(t) = binary.load_time {
-        tip.push_str(&format!("\nFunctions listed in {:.2} s", t.as_secs_f64()));
+        let task = if let Some(browser) = &binary.dex {
+            if browser.apple() {
+                "Apple file opened"
+            } else if browser.jvm() {
+                "JVM file opened"
+            } else if browser.cil() {
+                "CIL methods opened"
+            } else if browser.managed().is_some() {
+                "WebAssembly module opened"
+            } else {
+                "Android file opened"
+            }
+        } else {
+            "Functions listed"
+        };
+        tip.push_str(&format!("\n{task} in {:.2} s", t.as_secs_f64()));
     }
     if let Some(bytes) = binary.unexplored_bytes {
         tip.push_str(&format!(
