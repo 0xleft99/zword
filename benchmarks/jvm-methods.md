@@ -1,5 +1,7 @@
 # Durable JVM method decompilation
 
+For later profiles and historical replay, see [JVM locals, record methods, switches and whole-module checks](jvm-locals/README.md). The historical measurements below retain their original inputs and scope.
+
 Four independent HTTP MCP clients shared one store across two servers. They materialized the class inputs from a JAR inside a ZIP and built all 161 definitions. Duplicate builds returned the same pin. Fresh servers reopened every saved page after the source ZIP and all four class snapshots were moved.
 
 | Class | Definitions | Complete | Partial | Absent | Instruction rows |

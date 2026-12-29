@@ -1,0 +1,164 @@
+{
+  "artifacts": {
+    "Bearings.ipa": "e19c7f9126d1b455bb90857a367c28403452873de8463d96f73d937fd2562a61",
+    "UniversalDirections": "59124e34b3719b55dbb655ad4ea2c739f68c799d63790a67c92db3a5a564fafd"
+  },
+  "samples": {
+    "ios-arm64-debug-chained": {
+      "arch": "arm64",
+      "chains": true,
+      "files": {
+        "Directions": "ccb8d523f7c58c7f5378a8922e7394a1404ea017573716cad8dc9c1206799180",
+        "Navigate": "6086c552d9f1f009c2b46b5bbd090a626605ee24e259d7ccf356ade812096ccd",
+        "Widget": "ec8b08079484b33bb0eeea2841290b248ce143d94329ae2fddacb69b92b74b9f",
+        "libGauge.dylib": "997dde2398a912fc2354246aa76659bfc8200a799d0de7c8f0a54f6bec615166"
+      },
+      "mode": "debug",
+      "target": "ios-arm64"
+    },
+    "ios-arm64-debug-classic": {
+      "arch": "arm64",
+      "chains": false,
+      "files": {
+        "Directions": "35fc40a797e0f231a7bcef89400a2817d3c3de89ab6d9dee51db39ed3217e37f",
+        "Navigate": "888889bf3041e8090aeb21614aedfb72936d3dfae8bd8c4f0afc058c0bf5d07f",
+        "Widget": "90afe17a4464029e73b9125e44ff8fd34ec32e38790b8178e30cb6185495e64d",
+        "libGauge.dylib": "0e57ff2f8ea6878d7664ef1aaf56f2fd9fd24ebb00241f33062acc5d86692a63"
+      },
+      "mode": "debug",
+      "target": "ios-arm64"
+    },
+    "ios-arm64-optimized-chained": {
+      "arch": "arm64",
+      "chains": true,
+      "files": {
+        "Directions": "63e57e1db79a0f813b47fbcd6cf137e85516c228a0fe3fa23307a991a84fde0c",
+        "Navigate": "ed25fb583b19b425a72142226efa6a6319597443f597d9fc8d3ff022ac3619b9",
+        "Widget": "cdb087a0ebc7b06c54b42270cd9ca6d3dd2f438ed336b4b2526c25855404a4f5",
+        "libGauge.dylib": "c6630f9e85870729a4aabef91800882425096205ab6104196c4508367667d8e1"
+      },
+      "mode": "optimized",
+      "target": "ios-arm64"
+    },
+    "ios-arm64-optimized-classic": {
+      "arch": "arm64",
+      "chains": false,
+      "files": {
+        "Directions": "a103b45968c5b812579fc31811564ac38777e3e50f3d38fe324cc9d69442b6fe",
+        "Navigate": "93eae2d67149a8431b1a64e17387c57990765102502da325aa5902327e9dbbc9",
+        "Widget": "e9fe95b5ef671ee7473a969feb076cf372a01a5318c030fcee078ec337491e2c",
+        "libGauge.dylib": "8484306478f55fe7c0038fcff69ea81bc384594e426627f87367a429b8bc68d3"
+      },
+      "mode": "optimized",
+      "target": "ios-arm64"
+    },
+    "mac-arm64-debug-chained": {
+      "arch": "arm64",
+      "chains": true,
+      "files": {
+        "Directions": "2c89670be77c7c7ee4cceeb8bb3d3c4f5de017d93304f877b17a84885a789d2b",
+        "Navigate": "8b45f392d5b7e7525ef1c18408bf91cd5365a55dff5e504678431e0050d84d0e",
+        "Widget": "31d4e5e755f20efb8a743e4b26f1e51be502245fcee4034cc4a7073b1e981610",
+        "libGauge.dylib": "702d6f38e9eb220471e6d7977f20b5b89aedd77c2cd9acbae3e1576e9deb009d"
+      },
+      "mode": "debug",
+      "target": "mac-arm64"
+    },
+    "mac-arm64-debug-classic": {
+      "arch": "arm64",
+      "chains": false,
+      "files": {
+        "Directions": "4ec1f22c45331e3732bd1a597bf691db77b8633b5266e4cb88400b6a4e4f0c00",
+        "Navigate": "556f9aa45db07386932816f5d67df2fb250fdb3899a684fe3eca32b085f95336",
+        "Widget": "c0596d23bfb1c49dc33e7852796048fbf0cbe55f24f1b323961be3b3e8e89547",
+        "libGauge.dylib": "0af7d6806f60bd7aee6da20537c665bec17a48464106b83d114fad4bb2a4573e"
+      },
+      "mode": "debug",
+      "target": "mac-arm64"
+    },
+    "mac-arm64-optimized-chained": {
+      "arch": "arm64",
+      "chains": true,
+      "files": {
+        "Directions": "bcc3a790c4f02818de4b6b4a823ab4345c87e1331273ba361c0e3196709a6946",
+        "Navigate": "425b10564a59b9f1c3452a9a08ad6e4ab968f653e4ac278d47a8024109990b51",
+        "Widget": "abca91f5e871e7d375e4651f89d35f89addb7b1caf9871fd8737c17fd4b6afcc",
+        "libGauge.dylib": "1b2f3696ee5f22da8c6217601ff0cb0ee951012d4cb8eb42cbde1b019c1970c5"
+      },
+      "mode": "optimized",
+      "target": "mac-arm64"
+    },
+    "mac-arm64-optimized-classic": {
+      "arch": "arm64",
+      "chains": false,
+      "files": {
+        "Directions": "f7e81ada971534a2150be9ddcfa307613a22c204f4268ce682ececc9907adcfa",
+        "Navigate": "c0a6f632157868e08ffa3b980df9fec63b92125c5fe457faee0d8693006b1bd7",
+        "Widget": "f72e2b7c8963fad38c8a9b168df2479e386628c9ca07a01dcdfc916ab408c53f",
+        "libGauge.dylib": "30029a0d166c5af57e3b0e5fba91fc286c5a425663844725c86edfe0776f6d90"
+      },
+      "mode": "optimized",
+      "target": "mac-arm64"
+    },
+    "mac-x86_64-debug-chained": {
+      "arch": "x86_64",
+      "chains": true,
+      "files": {
+        "Directions": "d251b3bd034e93e84e9ea12b7f1a28782c84f0ad831beca84071f4cf506a6760",
+        "Navigate": "a4e321552890d00f7d1c7a0f4c8828c39a4eb030f694bf852d9cd73b2c14417e",
+        "Widget": "0b1205a8652fb932ef7f71a93b0092ae18e415f36c6b706a52f1dd3fc25ab7e2",
+        "libGauge.dylib": "1305ccbc20090742fbfc00a9ddb0cf29d84575e8ee3e5d1ad10f2ae930c9bbcf"
+      },
+      "mode": "debug",
+      "target": "mac-x86_64"
+    },
+    "mac-x86_64-debug-classic": {
+      "arch": "x86_64",
+      "chains": false,
+      "files": {
+        "Directions": "75e3b992b21e8518a4315d0a0ce249bc4c6695024a04971801e88d960b076dc3",
+        "Navigate": "150995d41f474acd07b75c473cf989c37833b18e119a384f6589b3433cc9a720",
+        "Widget": "a71802a90716eda15630165ec160afc55cffec8265079fbb7c0244f55ba5ff2e",
+        "libGauge.dylib": "e8c6815591cf4dbbf3d2a012d9932a9039cf12b051f5e7d686e284a96d46d6e4"
+      },
+      "mode": "debug",
+      "target": "mac-x86_64"
+    },
+    "mac-x86_64-optimized-chained": {
+      "arch": "x86_64",
+      "chains": true,
+      "files": {
+        "Directions": "d2316ad6fc7cf31259dcd05469781021f082b7a90fb1053d4e26af452933342b",
+        "Navigate": "251d97efbd558a2606af807b2a561cdb086e54fc771b4ba815f6b3740355c165",
+        "Widget": "da85ac392b28131ca968cb23494de74b877b015cf6164a36dcb3dceb96ec8c30",
+        "libGauge.dylib": "f352de887b49860f31fbb0219369fdf42eb4ba24e1dbac392ebea6e5d79e81a7"
+      },
+      "mode": "optimized",
+      "target": "mac-x86_64"
+    },
+    "mac-x86_64-optimized-classic": {
+      "arch": "x86_64",
+      "chains": false,
+      "files": {
+        "Directions": "031e164b261bfa485a4a58cdec32fc54dbef1cf728992dc172e93014323564b1",
+        "Navigate": "fa9bb13726428ab0e715022ecca3e828120adbc226ab206c2888ac1afb1e75d0",
+        "Widget": "14470bd0c47ae43ca83a1c42744c6e1b56e394fc455eb69503a16f02e10e0228",
+        "libGauge.dylib": "286fdbdf440e86048486b701e77efa58b93908294cc3fd3ef2368bdda6529db1"
+      },
+      "mode": "optimized",
+      "target": "mac-x86_64"
+    }
+  },
+  "sources": {
+    "Application.c": "0e83af79cee4e1c5b1079ecf2a0efa25dea265885f6f140bcdad137874311648",
+    "Compass.m": "2c1e2286642df95fc09389746689d63f2ffb0aca4abe6a89b0f6d8ecd075f910",
+    "Directions.swift": "01136a6944d1ed4ba169848d9d0bb56251c35dca608954e5ea19bb5ad041b511",
+    "Gauge.c": "512053bf3685062c24b7b1c4dc0e3db2581986b5ea7fa6050e21f4757b15657e"
+  },
+  "tools": {
+    "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+    "linker": "LLD 22.1.8 (/checkout/src/llvm-project/llvm 52ed14fcd56afc30f9cccd8ca8ce237c2eef7e04)",
+    "lipo": "llvm-lipo",
+    "swiftc": "Swift version 6.0.3 (swift-6.0.3-RELEASE)"
+  }
+}
