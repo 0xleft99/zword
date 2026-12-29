@@ -276,7 +276,7 @@ impl Printer<'_> {
         if from >= m {
             return false;
         }
-        self.sign_extension_text(line, id, extended, from, false);
+        self.sign_extension_text(line, id, extended, from, self.choice_arm_width == Some(m));
         true
     }
 

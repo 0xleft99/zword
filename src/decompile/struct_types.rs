@@ -80,6 +80,19 @@ pub struct StructField {
 }
 
 impl StructField {
+    /// Single spelling for the definition and structured metadata.
+    pub(in crate::decompile) fn declaration_type(
+        &self,
+        all: &[StructDef],
+        view: Option<super::FieldView>,
+    ) -> String {
+        match view {
+            Some(v @ super::FieldView::Pointer { .. }) => v.spelling(),
+            Some(v) => format!("{} ", v.spelling()),
+            None => field_type(self, all),
+        }
+    }
+
     pub fn name(&self) -> String {
         format!("field_{:x}", self.offset)
     }
@@ -116,6 +129,14 @@ impl StructDef {
     /// The definition, one line each: `struct s_1 {`, the padding and the
     /// fields, `};`. `all` names the structures pointer fields point to.
     pub fn definition(&self, all: &[StructDef]) -> Vec<String> {
+        self.definition_with(all, |_| None)
+    }
+
+    fn definition_with(
+        &self,
+        all: &[StructDef],
+        view: impl Fn(u64) -> Option<super::FieldView>,
+    ) -> Vec<String> {
         let mut lines = vec![format!("struct {} {{", self.name)];
         let mut at = 0u64;
         let packed = if self.packed() {
@@ -134,7 +155,7 @@ impl StructDef {
             let attribute = if field.bits > 8 { packed } else { "" };
             lines.push(format!(
                 "    {}{}{attribute};",
-                field_type(field, all),
+                field.declaration_type(all, view(field.offset)),
                 field.name()
             ));
             at = field.offset + u64::from(field.bits / 8);
@@ -669,6 +690,16 @@ impl Inferred {
 
     /// The definition lines of a structure.
     pub fn definition(&self, structure: &StructDef) -> Vec<String> {
+        if !self.field_views.is_empty()
+            && let Some(index) = self
+                .structs
+                .iter()
+                .position(|s| std::ptr::eq(s, structure) || s == structure)
+        {
+            return structure.definition_with(&self.structs, |off| {
+                self.field_views.get(&(index, off)).copied()
+            });
+        }
         structure.definition(&self.structs)
     }
 }

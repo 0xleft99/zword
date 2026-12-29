@@ -1,5 +1,6 @@
 //! Content-addressed, paged structural instruction views for standard DEX.
 
+pub(crate) use crate::store::{checked_file, digest};
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -15,19 +16,25 @@ use crate::{
         ArrayWidthCheck, DexCodeItem, DexDefinedMethod, DexInstruction, DexIssue, DexStatus,
         INSTRUCTION_COVERAGE, MAX_ROWS, visit_method,
     },
+    dex::{DexFile, FORMAT_BYTES, FORMAT_LIMIT},
     store::{
-        Materialization, default_max_input_bytes, is_redirect, object_directory, snapshot_input,
-        trust, validate_binary_id,
+        Materialization, default_max_input_bytes, object_directory, snapshot_input, trust,
+        validate_binary_id,
     },
 };
 
-const SCHEMA_VERSION: u32 = 1;
-// Change the lookup, not the pinned artifact format. A v1 lookup may name a
+mod pages;
+
+const LEGACY_SCHEMA: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
+// Keep the reader for pinned layouts. A v1 lookup may name a
 // failed decode of an unreferenced array payload with a nonstandard width.
-const DECODER_VERSION: u32 = 2;
+// v2 can also name an unsupported result for a container or Compact DEX.
+// v3 could pin a size-only refusal for an otherwise decodable DEX.
+// v4 stopped at a million rows. v5 streams a tree of compressed pages.
+const DECODER_VERSION: u32 = 5;
 const SEMANTIC_FORMAT: &str = "dalvik_instruction_layout";
-const MAX_DEX_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_INSTRUCTIONS: usize = 1_000_000;
+const LEGACY_ROWS: usize = 1_000_000;
 const CHUNK_ROWS: usize = 64;
 const MAX_CHUNK_BYTES: u64 = 64 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
@@ -79,6 +86,8 @@ impl From<DexIssue> for DexArtifactIssue {
 struct Manifest {
     metadata: DexArtifactMetadata,
     chunks: Vec<Chunk>,
+    #[serde(default)]
+    depth: u8,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -197,7 +206,7 @@ pub fn build_with_snapshot(
             coverage: INSTRUCTION_COVERAGE.to_owned(),
             issue: Some(DexArtifactIssue {
                 offset: None,
-                message: "DEX input exceeds the 64 MiB instruction analysis budget".to_owned(),
+                message: FORMAT_LIMIT.to_owned(),
             }),
             method: None,
             code_item: None,
@@ -206,8 +215,9 @@ pub fn build_with_snapshot(
             instruction_array_decoded: false,
         },
         chunks: Vec::new(),
+        depth: 0,
     };
-    if input_size > MAX_DEX_BYTES {
+    if input_size > FORMAT_BYTES {
         let mut reader = input.take(input_size + 1);
         let mut hasher = Sha256::new();
         let mut buffer = [0; 64 * 1024];
@@ -223,40 +233,26 @@ pub fn build_with_snapshot(
             "DEX snapshot digest or size mismatch"
         );
     } else {
-        let mut bytes = Vec::with_capacity(input_size as usize);
-        input.take(MAX_DEX_BYTES + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 == input_size && digest(&bytes) == binary_id,
-            "DEX snapshot digest or size mismatch"
-        );
-        let mut position = 0;
+        let bytes = DexFile::verified(input, input_size, binary_id)?;
+        let mut pages = pages::Writer::default();
         let mut instructions = Vec::with_capacity(CHUNK_ROWS);
         let (result, decoded_code_units) = visit_method(
             &bytes,
             class_index,
             method_index,
             ArrayWidthCheck::Reference,
-            MAX_INSTRUCTIONS,
+            None,
             |instruction| {
                 instructions.push(instruction);
                 manifest.metadata.instruction_count += 1;
                 if instructions.len() == CHUNK_ROWS {
-                    write_chunk(
-                        &mut output,
-                        &mut manifest.chunks,
-                        &mut position,
-                        &mut instructions,
-                    )?;
+                    pages.write(&mut output, &mut instructions)?;
                 }
                 Ok::<_, anyhow::Error>(())
             },
         )?;
-        write_chunk(
-            &mut output,
-            &mut manifest.chunks,
-            &mut position,
-            &mut instructions,
-        )?;
+        bytes.check()?;
+        pages.write(&mut output, &mut instructions)?;
         manifest.metadata.status = result.status;
         manifest.metadata.issue = result.issue.map(Into::into);
         manifest.metadata.method = result.method;
@@ -267,6 +263,7 @@ pub fn build_with_snapshot(
                 .is_some_and(|item| item.instruction_code_units == decoded_code_units);
         manifest.metadata.code_item = result.code_item;
         manifest.metadata.decoded_code_units = decoded_code_units;
+        pages.finish(&mut output, &mut manifest)?;
     }
 
     let encoded = serde_json::to_vec(&manifest)?;
@@ -317,32 +314,6 @@ pub fn build_with_snapshot(
     })
 }
 
-fn write_chunk(
-    output: &mut impl Write,
-    chunks: &mut Vec<Chunk>,
-    position: &mut u64,
-    instructions: &mut Vec<DexInstruction>,
-) -> Result<()> {
-    if instructions.is_empty() {
-        return Ok(());
-    }
-    let bytes = serde_json::to_vec(instructions)?;
-    let length = bytes.len() as u64;
-    ensure!(
-        length <= MAX_CHUNK_BYTES,
-        "DEX instruction chunk exceeds the size limit"
-    );
-    output.write_all(&bytes)?;
-    chunks.push(Chunk {
-        offset: *position,
-        length,
-        sha256: digest(&bytes),
-    });
-    *position += length;
-    instructions.clear();
-    Ok(())
-}
-
 pub fn page(
     root: &Path,
     binary_id: &str,
@@ -368,15 +339,7 @@ pub fn page(
     let mut instructions = Vec::with_capacity(end.saturating_sub(offset));
     if offset < end {
         for i in offset / CHUNK_ROWS..=(end - 1) / CHUNK_ROWS {
-            let chunk = &manifest.chunks[i];
-            input.seek(SeekFrom::Start(chunk.offset))?;
-            let mut bytes = vec![0; chunk.length as usize];
-            input.read_exact(&mut bytes)?;
-            ensure!(
-                digest(&bytes) == chunk.sha256,
-                "DEX instruction chunk digest mismatch"
-            );
-            let rows: Vec<DexInstruction> = serde_json::from_slice(&bytes)?;
+            let rows = pages::load(&mut input, &manifest, i)?;
             let start = i * CHUNK_ROWS;
             let count = CHUNK_ROWS.min(total - start);
             ensure!(
@@ -440,39 +403,14 @@ fn open_artifact(
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     let metadata = &manifest.metadata;
     ensure!(
-        metadata.schema_version == SCHEMA_VERSION
-            && metadata.semantic_format == SEMANTIC_FORMAT
+        metadata.semantic_format == SEMANTIC_FORMAT
             && metadata.binary_id == binary_id
             && metadata.class_index == class_index
-            && metadata.method_index == method_index
-            && metadata.instruction_count <= MAX_INSTRUCTIONS
-            && manifest.chunks.len() == metadata.instruction_count.div_ceil(CHUNK_ROWS),
+            && metadata.method_index == method_index,
         "DEX artifact manifest identity or format mismatch"
     );
-    let mut end = 0_u64;
-    for chunk in &manifest.chunks {
-        ensure!(
-            chunk.offset == end && (1..=MAX_CHUNK_BYTES).contains(&chunk.length),
-            "invalid DEX artifact chunk bounds"
-        );
-        end = end
-            .checked_add(chunk.length)
-            .context("DEX artifact chunk offset overflow")?;
-    }
-    ensure!(end == manifest_start, "invalid DEX artifact payload size");
+    pages::validate(&manifest, manifest_start)?;
     Ok((input, manifest))
-}
-
-pub(crate) fn checked_file(path: &Path, options: &OpenOptions) -> Result<File> {
-    let metadata =
-        fs::symlink_metadata(path).with_context(|| format!("checking {}", path.display()))?;
-    ensure!(
-        !is_redirect(&metadata) && metadata.is_file(),
-        "DEX store path is redirected or is not a file"
-    );
-    options
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))
 }
 
 fn artifact_path(
@@ -484,10 +422,6 @@ fn artifact_path(
     directory.join(format!(
         "dex-method-{class_index}-{method_index}-{artifact_id}.bin"
     ))
-}
-
-pub(crate) fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 #[cfg(test)]
@@ -581,6 +515,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn compact_and_container_decodes_ignore_legacy_unsupported_lookups() -> Result<()> {
+        let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-version"))?;
+        let root = staging.directory();
+        let path = root.join("sample.dex");
+        for (bytes, class, start) in [
+            (crate::dex::tests::compact_fixture(), 0, 274),
+            (crate::dex::tests::container_fixture(), 1, 384 + 252),
+        ] {
+            fs::write(&path, bytes)?;
+            let snapshot = snapshot_input(&path, root, default_max_input_bytes())?;
+            let id = &snapshot.binary_id;
+            let directory = object_directory(root, id, false)?;
+            let old = directory.join(format!("dex-method-v2-{class}-0.id"));
+            fs::write(&old, "0".repeat(64))?;
+            let artifact = build_with_snapshot(root, id, class, 0, &snapshot.path)?;
+            assert!(artifact.metadata.instruction_array_decoded);
+            assert_eq!(fs::read_to_string(old)?, "0".repeat(64));
+            fs::remove_file(&snapshot.path)?;
+            let saved = page(root, id, class, 0, &artifact.artifact_id, 0, 1)?;
+            assert_eq!(saved.instructions[0].file_offset, start);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn current_decoder_uses_a_separate_lookup_for_array_widths() -> Result<()> {
         let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-store"))?;
         let root = staging.directory();
@@ -594,7 +553,7 @@ pub(crate) mod tests {
         let snapshot = snapshot_input(&path, root, default_max_input_bytes())?;
         let id = &snapshot.binary_id;
         let directory = object_directory(root, id, false)?;
-        let old = directory.join("dex-method-v1-0-0.id");
+        let old = directory.join("dex-method-v3-0-0.id");
         // A legacy lookup with a missing pin must neither poison nor be
         // replaced by the new decode.
         fs::write(&old, "0".repeat(64))?;
@@ -604,7 +563,7 @@ pub(crate) mod tests {
         assert_eq!(artifact.metadata.instruction_count, 3);
         assert_eq!(fs::read_to_string(old)?, "0".repeat(64));
         assert_eq!(
-            fs::read_to_string(directory.join("dex-method-v2-0-0.id"))?,
+            fs::read_to_string(directory.join("dex-method-v5-0-0.id"))?,
             artifact.artifact_id
         );
         Ok(())
@@ -653,7 +612,7 @@ pub(crate) mod tests {
         let bytes = fixture(148);
         let mut offsets = Vec::new();
         let (result, decoded) =
-            visit_method(&bytes, 0, 0, ArrayWidthCheck::Reference, 70, |row| {
+            visit_method(&bytes, 0, 0, ArrayWidthCheck::Reference, Some(70), |row| {
                 offsets.push(row.file_offset);
                 Ok::<_, anyhow::Error>(())
             })?;
@@ -675,7 +634,89 @@ pub(crate) mod tests {
         assert!(error.to_string().contains("digest or size mismatch"));
         assert!(!directory.join("dex-method-v1-0-0.id").exists());
         assert!(!directory.join("dex-method-v2-0-0.id").exists());
+        assert!(!directory.join("dex-method-v3-0-0.id").exists());
+        assert!(!directory.join("dex-method-v4-0-0.id").exists());
+        assert!(!directory.join("dex-method-v5-0-0.id").exists());
         assert!(build_with_snapshot(root, &snapshot.binary_id, 0, 0, &snapshot.path).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_layout_reads_across_levels_and_isolates_damaged_directories() -> Result<()> {
+        let staging = Materialization::new(&trust::tests::scratch("dex-layout-tree"))?;
+        let root = staging.directory();
+        let path = root.join("tree.dex");
+        let rows = 64 * 64 * 64 + 3;
+        fs::write(&path, fixture(rows))?;
+        let snap = snapshot_input(&path, root, default_max_input_bytes())?;
+        let binary = &snap.binary_id;
+        let directory = object_directory(root, binary, false)?;
+        fs::write(directory.join("dex-method-v4-0-0.id"), "0".repeat(64))?;
+        let built = build_with_snapshot(root, binary, 0, 0, &snap.path)?;
+        assert!(built.metadata.instruction_array_decoded);
+        assert_eq!(built.metadata.instruction_count, rows);
+        let id = &built.artifact_id;
+        let read = |offset| page(root, binary, 0, 0, id, offset, 5);
+        let (_, mut index) = open_artifact(root, &directory, binary, 0, 0, id)?;
+        assert_eq!(index.depth, 2);
+        assert_eq!(index.chunks.len(), 2);
+        fs::remove_file(&path)?;
+        for start in [0, 63, 4095, 8190, rows - 4, rows - 1] {
+            let slice = read(start)?;
+            assert_eq!(slice.instructions.len(), 5.min(rows - start));
+            for (i, item) in slice.instructions.iter().enumerate() {
+                assert_eq!(item.file_offset, 244 + 2 * (start + i));
+                assert_eq!(item.unit_offset, start + i);
+            }
+        }
+        assert!(read(usize::MAX)?.instructions.is_empty());
+        assert_eq!(read(rows - 1)?.instructions[0].mnemonic, "return-void");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(artifact_path(&directory, 0, 0, id))?;
+        file.seek(SeekFrom::Start(index.chunks[0].offset))?;
+        file.write_all(b"!")?;
+        assert!(read(0).unwrap_err().to_string().contains("digest mismatch"));
+        assert!(read(rows - 4).is_err());
+        assert_eq!(read(rows - 1)?.instructions[0].mnemonic, "return-void");
+        let last = index.chunks.last().unwrap();
+        let end = last.offset + last.length;
+        index.depth = u8::MAX;
+        assert!(pages::validate(&index, end).is_err());
+        index.depth = 2;
+        index.chunks[0].offset = u64::MAX;
+        assert!(pages::validate(&index, end).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_uncompressed_layout_without_an_index_depth_still_opens() -> Result<()> {
+        let staging = Materialization::new(&trust::tests::scratch("dex-layout-old"))?;
+        let root = staging.directory();
+        let path = root.join("old.dex");
+        fs::write(&path, fixture(12))?;
+        let mut current = build(&path, root, 0, 0)?;
+        let binary = current.metadata.binary_id.clone();
+        let directory = object_directory(root, &binary, false)?;
+        let rows = page(root, &binary, 0, 0, &current.artifact_id, 0, 12)?.instructions;
+        let payload = serde_json::to_vec(&rows)?;
+        current.metadata.schema_version = LEGACY_SCHEMA;
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "metadata":current.metadata,
+            "chunks":[{"offset":0,"length":payload.len(),"sha256":digest(&payload)}]
+        }))?;
+        let id = digest(&manifest);
+        let mut out = File::create(artifact_path(&directory, 0, 0, &id))?;
+        out.write_all(&payload)?;
+        out.write_all(&manifest)?;
+        out.write_all(&(manifest.len() as u64).to_le_bytes())?;
+        out.write_all(TRAILER_MAGIC)?;
+        drop(out);
+        let old = page(root, &binary, 0, 0, &id, 11, 1)?;
+        assert_eq!(old.instructions[0].mnemonic, "return-void");
+        assert_eq!(old.artifact.metadata.schema_version, LEGACY_SCHEMA);
+        assert_ne!(id, current.artifact_id);
         Ok(())
     }
 

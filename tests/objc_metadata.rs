@@ -746,6 +746,74 @@ fn query(
 }
 
 #[test]
+fn distinct_objc_descriptors_do_not_collapse_to_the_first_name_match() {
+    use zword::macho_meta_query::{ImageMetadata, Request, answer};
+
+    let mut input = fixture(CPU_TYPE_ARM64);
+    // Two independent class_ro_t pairs now refer to the same string.
+    for ro in [0x5000, 0x5048] {
+        input.u64(a(ro + 24), a(0x2210));
+    }
+    input.section("__DATA", "__objc_protolist", 0x8500, 8, 0);
+    input.u64(a(0x8500), a(0xa080));
+    input.u64(a(0xa088), a(0x2230));
+    input.u32(a(0xa0c0), 96);
+    let (meta, objc) = parsed(&input);
+    assert_eq!(objc.protocols.len(), 2);
+    let md = ImageMetadata {
+        meta,
+        objc,
+        swift: Default::default(),
+    };
+    let first = answer(
+        "id",
+        &md,
+        &Request {
+            kind: "classes".into(),
+            filter: Some("foo".into()),
+            limit: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["offset"], 0);
+    assert_eq!(first["next_offset"], 1);
+    assert!(first["classes"][0].get("methods_next_offset").is_none());
+    for (kind, name, addresses) in [
+        ("class", "Foo", [a(0x9000), a(0x9050)]),
+        ("protocol", "Proto", [a(0xa000), a(0xa080)]),
+    ] {
+        let mut seen = Vec::new();
+        for offset in 0..2 {
+            let reply = answer(
+                "id",
+                &md,
+                &Request {
+                    kind: kind.into(),
+                    name: Some(name.into()),
+                    offset,
+                    limit: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(reply["status"], "partial", "{reply}");
+            assert_eq!(reply["total"], 2);
+            assert_eq!(reply["offset"], offset);
+            assert_eq!(reply["next_offset"].as_u64(), (offset == 0).then_some(1));
+            assert!(reply.get(kind).is_none() && reply.get("methods").is_none());
+            assert_eq!(reply["candidates"].as_array().unwrap().len(), 1);
+            let item = &reply["candidates"][0];
+            assert_eq!(item["name"], name);
+            seen.push(item["address"].as_str().unwrap().to_owned());
+        }
+        seen.sort();
+        assert_eq!(seen, addresses.map(|value| format!("{value:#x}")));
+    }
+}
+
+#[test]
 fn class_method_samples_continue_into_category_methods() {
     use serde_json::json;
     use zword::macho_meta_query::{ImageMetadata, Request, answer};
@@ -938,4 +1006,420 @@ fn swift_metadata_names_accessors_and_the_entry_point() {
         ]
     );
     assert!(named.contains(&(a(0x1000), "-[Base init]".to_owned(), NamedBy::Objc)));
+}
+
+#[test]
+fn protected_objc_slots_are_not_used_as_class_evidence() {
+    let mut m = fixture(CPU_TYPE_ARM64);
+    m.encryption(0x4001, 1, 1);
+    let scratch = common::Scratch::new("objc-protected-slots");
+    let source = scratch.file("objc.macho", &m.finish());
+    let image = Image::open(&source).unwrap();
+    assert!(image.is_encrypted_address(a(0x4001)));
+    let md = zword::macho_meta_query::read_image(&image)
+        .unwrap()
+        .unwrap();
+    assert!(md.meta.section("__objc_classlist").unwrap().data.is_none());
+    assert_eq!(md.objc.status, Some(MetaStatus::Partial));
+    assert!(md.objc.classes.is_empty());
+    assert!(md.objc.warnings.iter().any(|s| s.contains("encrypted")));
+    assert!(md.objc.image_info.is_some());
+    let (meta, objc) = parsed(&m);
+    assert_eq!(objc.classes.len(), md.objc.classes.len());
+    assert_eq!(query(meta, objc, "summary", None)["status"], "partial");
+}
+
+#[test]
+fn objective_c_slot_lists_account_for_trailing_bytes() {
+    let mut m = fixture(CPU_TYPE_ARM64);
+    m.sections
+        .iter_mut()
+        .find(|s| s.name == "__objc_classlist")
+        .unwrap()
+        .size += 3;
+    let (_, objc) = parsed(&m);
+    assert_eq!(objc.classes.len(), 4);
+    assert_eq!(objc.status, Some(MetaStatus::Partial));
+    assert!(objc.warnings.iter().any(|s| s.contains("__objc_classlist")));
+}
+
+#[test]
+fn malformed_objc_image_info_is_not_an_absent_runtime() {
+    let mut m = MachO::new(CPU_TYPE_ARM64);
+    m.section("__DATA", "__objc_imageinfo", u64::MAX - BASE - 1, 8, 0);
+    let (_, objc) = parsed(&m);
+    assert_eq!(objc.status, Some(MetaStatus::Partial));
+    assert!(objc.image_info.is_none());
+    assert!(objc.warnings.iter().any(|s| s.contains("__objc_imageinfo")));
+}
+
+#[test]
+fn metadata_absence_and_unsupported_status_are_scoped_to_the_requested_runtime() {
+    use zword::macho_meta_query::{ImageMetadata, Request, answer};
+    let (meta, mut objc) = parsed(&fixture(CPU_TYPE_ARM64));
+    objc.status = Some(MetaStatus::Partial);
+    let mut md = ImageMetadata {
+        meta,
+        objc,
+        swift: Default::default(),
+    };
+    let call = |md: &ImageMetadata, kind: &str, name: &str| {
+        answer(
+            "id",
+            md,
+            &Request {
+                kind: kind.to_owned(),
+                name: Some(name.to_owned()),
+                limit: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    for (kind, name) in [
+        ("class", "Missing"),
+        ("protocol", "Missing"),
+        ("senders", "absent"),
+        ("imp", "-[Missing absent]"),
+    ] {
+        let value = call(&md, kind, name);
+        assert_eq!(value["status"], "partial", "{kind}");
+        assert!(value["note"].is_string());
+    }
+    assert_eq!(
+        call(&md, "demangle", "$s4main5PointV")["status"],
+        "complete"
+    );
+    md.objc.status = Some(MetaStatus::Complete);
+    assert_eq!(call(&md, "class", "Missing")["status"], "not_found");
+    md.swift.status = Some(MetaStatus::Partial);
+    assert_eq!(call(&md, "class", "Foo")["status"], "complete");
+    assert_eq!(call(&md, "swift_type", "Unavailable")["status"], "partial");
+    md.objc.status = Some(MetaStatus::Unsupported);
+    assert_eq!(call(&md, "protocol", "Unknown")["status"], "unsupported");
+    md.swift.status = Some(MetaStatus::Complete);
+    assert_eq!(call(&md, "swift_types", "")["status"], "complete");
+    assert_eq!(call(&md, "summary", "")["status"], "partial");
+}
+
+#[test]
+fn metadata_method_matches_and_sender_sources_are_pageable() {
+    use zword::macho_meta_query::{ImageMetadata, Request, answer};
+    let (meta, mut objc) = parsed(&fixture(CPU_TYPE_ARM64));
+    let foo = objc
+        .classes
+        .iter_mut()
+        .find(|class| class.name.as_deref() == Some("Foo"))
+        .unwrap();
+    let base = &foo.methods.instance[0];
+    foo.methods.instance = (0..7)
+        .map(|index| {
+            let mut method = base.clone();
+            method.imp = Some(a(0x2300 + 4 * index));
+            method
+        })
+        .collect();
+    objc.selrefs = (0..5)
+        .map(|i| (a(0x2200 + 8 * i), "doThing:with:".to_owned()))
+        .collect();
+    let md = ImageMetadata {
+        meta,
+        objc,
+        swift: Default::default(),
+    };
+    for (kind, name) in [
+        ("imp", "-[Foo doThing:with:]"),
+        ("senders", "doThing:with:"),
+    ] {
+        let mut imps = vec![];
+        let mut slots = vec![];
+        for offset in [0, 3, 6] {
+            let req = Request {
+                kind: kind.into(),
+                name: Some(name.into()),
+                offset,
+                limit: 3,
+                ..Default::default()
+            };
+            let reply = answer("id", &md, &req).unwrap();
+            assert_eq!(
+                reply["next_offset"].as_u64(),
+                (offset < 6).then_some((offset + 3) as u64)
+            );
+            let rows = reply["implementations"].as_array().unwrap();
+            assert!(rows.len() <= 3);
+            imps.extend(
+                rows.iter()
+                    .map(|row| row["imp"].as_str().unwrap().to_owned()),
+            );
+            if kind == "senders" {
+                let rows = reply["selector_references"].as_array().unwrap();
+                assert!(rows.len() <= 3);
+                slots.extend(rows.iter().map(|v| v.as_str().unwrap().to_owned()));
+            }
+        }
+        assert_eq!(
+            imps,
+            (0..7)
+                .map(|i| format!("0x{:x}", a(0x2300 + 4 * i)))
+                .collect::<Vec<_>>()
+        );
+        if kind == "senders" {
+            assert_eq!(slots.len(), 5);
+        }
+    }
+}
+
+#[test]
+fn a_short_swift_name_is_not_a_unique_descriptor_or_a_missing_conformance_key() {
+    use zword::macho_meta_query::{ImageMetadata, Request, answer};
+    use zword::swift::{SwiftConformance, SwiftType};
+    let (meta, objc) = parsed(&fixture(CPU_TYPE_ARM64));
+    let mut md = ImageMetadata {
+        meta,
+        objc,
+        swift: Default::default(),
+    };
+    let mut ty = SwiftType {
+        address: a(0x5000),
+        kind: "struct",
+        name: Some("Point".into()),
+        qualified_name: Some("A.Point".into()),
+        flags: 0x51,
+        generic: false,
+        access_function: None,
+        superclass: None,
+        fields: vec![],
+        field_descriptor: None,
+        vtable: vec![],
+        overrides: vec![],
+        status: MetaStatus::Complete,
+        problems: vec![],
+    };
+    md.swift.types.push(ty.clone());
+    ty.address += 64;
+    ty.qualified_name = Some("B.Point".into());
+    md.swift.types.push(ty.clone());
+    md.swift.status = Some(MetaStatus::Complete);
+    let call = |md: &ImageMetadata, name: &str| {
+        answer(
+            "id",
+            md,
+            &Request {
+                kind: "swift_type".into(),
+                name: Some(name.into()),
+                limit: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let ambiguous = call(&md, "Point");
+    assert_eq!(ambiguous["status"], "partial");
+    assert!(ambiguous.get("type").is_none());
+    assert_eq!(ambiguous["total"], 2);
+    assert_eq!(
+        call(&md, "B.Point")["type"]["descriptor"],
+        format!("0x{:x}", ty.address)
+    );
+    ty.qualified_name = None;
+    md.swift.types = vec![ty];
+    md.swift.conformances.push(SwiftConformance {
+        address: a(0x8080),
+        protocol: Some("Unknown".into()),
+        type_reference: "unknown",
+        conforming_type: None,
+        witness_table: None,
+        flags: 0,
+        retroactive: false,
+        conditional_requirements: 0,
+        status: MetaStatus::Partial,
+        problems: vec![],
+    });
+    assert_eq!(
+        call(&md, "Point")["type"]["conformances"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn class_reference_limits_name_the_omitted_lists() {
+    let (meta, full) = parsed(&fixture(CPU_TYPE_ARM64));
+    assert_eq!((full.classrefs.len(), full.superrefs.len()), (1, 1));
+    let names = |limit| {
+        objc::parse_with_limits(
+            &meta,
+            &PlainPointers { meta: &meta },
+            objc::ParseLimits {
+                class_references: limit,
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(names(1).status, Some(MetaStatus::Complete));
+    let cut = names(0);
+    assert_eq!(cut.status, Some(MetaStatus::Partial));
+    assert!(cut.classrefs.is_empty() && cut.superrefs.is_empty());
+    for name in ["__objc_classrefs", "__objc_superrefs"] {
+        assert!(
+            cut.warnings
+                .iter()
+                .any(|s| s.contains(name) && s.contains("limit")),
+            "{:?}",
+            cut.warnings
+        );
+    }
+    assert_eq!(cut.classes.len(), full.classes.len());
+}
+
+#[test]
+fn repeated_selector_targets_cannot_expand_a_small_section_without_limit() {
+    use zword::macho_meta::MetaSection;
+    let sections = [
+        (
+            "__objc_methname",
+            0x1000_u64,
+            vec![b'X'; 4096].into_iter().chain([0]).collect::<Vec<_>>(),
+        ),
+        (
+            "__objc_selrefs",
+            0x3000,
+            0x1000_u64.to_le_bytes().repeat(17_000),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, address, data)| MetaSection {
+        name: name.to_owned(),
+        segment: "__DATA".to_owned(),
+        address,
+        size: data.len() as u64,
+        flags: 0,
+        data: Some(data),
+    })
+    .collect();
+    let meta = MachoMeta {
+        sections,
+        cputype: CPU_TYPE_ARM64,
+        ..Default::default()
+    };
+    let md = objc::parse(&meta, &PlainPointers { meta: &meta });
+    assert_eq!(md.status, Some(MetaStatus::Partial));
+    assert_eq!(md.declared["__objc_selrefs"], 17_000);
+    assert_eq!(md.selrefs.len(), (64 * 1024 * 1024) / 4096);
+    assert_eq!(md.selrefs[&0x3000].len(), 4096);
+    assert!(
+        md.warnings.iter().any(|s| s.contains("text byte limit")),
+        "{:?}",
+        md.warnings
+    );
+}
+
+#[test]
+fn protected_metadata_has_fresh_graph_pins_and_keeps_historical_reads() -> anyhow::Result<()> {
+    use zword::analysis::{Limits, analyze_function};
+    let scratch = common::Scratch::new("objc-store-profile");
+    let root = scratch.path().join("store");
+    let mut m = fixture(CPU_TYPE_ARM64);
+    m.encryption(0x4003, 2, 1);
+    let source = scratch.file("metadata-profile.macho", &m.finish());
+    let id = store::hash_file(&source)?;
+    let address = a(0x1020);
+    let limits = Limits {
+        max_instructions: 32,
+        max_blocks: 16,
+    };
+    let graph = analyze_function(&Image::open(&source)?, address, limits)?;
+    // A store with no input can write the previous graph shape only.
+    let old = store::save_function(&root, &id, &graph)?.artifact_id;
+    assert_eq!(
+        store::snapshot_input(&source, &root, 1 << 20)?.binary_id,
+        id
+    );
+    assert!(store::cached_function(&root, &id, address, limits)?.is_none());
+    let new = store::save_function(&root, &id, &graph)?.artifact_id;
+    assert_ne!(old, new);
+    assert_eq!(
+        store::cached_function(&root, &id, address, limits)?
+            .unwrap()
+            .artifact_id,
+        new
+    );
+    for pin in [old, new] {
+        store::read_function_page_artifact(&root, &id, address, 0, 16, Some(&pin))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sender_targets_page_their_references_independently() -> anyhow::Result<()> {
+    use zword::macho_meta_query::Request;
+    use zword::onecall::{self, Session, Subject};
+    let mut m = MachO::new(CPU_TYPE_X86_64);
+    const SLOTS: usize = 20;
+    const LOADS: usize = 22;
+    let mut code = Vec::new();
+    for i in 0..SLOTS {
+        let slot = a(0x8000 + i as u64 * 8);
+        m.u64(slot, a(0x3000));
+        for _ in 0..LOADS {
+            // mov rsi,[rip+disp32]
+            let next = a(0x1000 + code.len() as u64 + 7);
+            code.extend_from_slice(&[0x48, 0x8b, 0x35]);
+            code.extend_from_slice(&i32::try_from(slot - next)?.to_le_bytes());
+        }
+    }
+    code.push(0xc3);
+    m.section("__TEXT", "__text", 0x1000, code.len() as u64, CODE);
+    m.bytes(a(0x1000), &code);
+    m.section("__TEXT", "__objc_methname", 0x3000, 10, S_CSTRING_LITERALS);
+    m.string(a(0x3000), "refresh:");
+    m.section("__DATA", "__objc_selrefs", 0x8000, (SLOTS * 8) as u64, 0);
+    m.extra_commands.push(
+        [0x8000_0028_u32, 24, 0x1000, 0, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect(),
+    );
+    let mut bytes = m.finish();
+    bytes[12..16].copy_from_slice(&2_u32.to_le_bytes());
+    let scratch = common::Scratch::new("objc-sender-pages");
+    let root = scratch.path().join("store");
+    let input = store::snapshot_input(&scratch.file("many-refs.bin", &bytes), &root, 1 << 20)?;
+    let open = || {
+        Ok((
+            input.path.clone(),
+            zword::lookup::OpenedImage::Image(Box::new(Image::open(&input.path)?)),
+        ))
+    };
+    let session = Session::new(&root, &input.binary_id, &open);
+    let request = Request {
+        kind: "senders".into(),
+        name: Some("refresh:".into()),
+        limit: SLOTS,
+        ..Default::default()
+    };
+    let value = onecall::metadata(&session, &request)?;
+    let results = value["senders"].as_array().expect("sender rows");
+    assert_eq!(results.len(), SLOTS);
+    assert_eq!(value["next_offset"], serde_json::Value::Null);
+    assert_eq!(value["totals"]["selector_references"], SLOTS);
+    let first = results[0]["references"].as_array().unwrap();
+    assert_eq!(results[0]["total"], LOADS);
+    assert_eq!(results[0]["next_offset"], first.len());
+    let shown = results
+        .iter()
+        .map(|row| row["references"].as_array().unwrap().len())
+        .sum::<usize>();
+    assert!(shown <= onecall::MAX_PAGE);
+    let mut combined = first.clone();
+    let rest = onecall::xrefs(&session, &Subject::Address(a(0x8000)), first.len(), LOADS)?;
+    combined.extend(rest["references"].as_array().unwrap().iter().cloned());
+    assert_eq!(combined.len(), LOADS);
+    for (i, row) in combined.iter().enumerate() {
+        assert_eq!(row["source"], format!("0x{:x}", a(0x1000 + 7 * i as u64)));
+    }
+    Ok(())
 }

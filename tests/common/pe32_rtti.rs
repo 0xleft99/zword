@@ -143,6 +143,21 @@ impl Pe32 {
         self.bytes[at..at + 4].copy_from_slice(&0x6000_0020_u32.to_le_bytes());
     }
 
+    /// Give the synthetic image a load configuration and a SafeSEH table
+    /// in the unused tail of .rdata. The rows are RVAs, the pointer a VA.
+    pub fn safe_seh(&mut self, handlers: &[u32]) {
+        assert!(handlers.len() <= 64);
+        let at = DIRECTORIES + 10 * 8;
+        self.bytes[at..at + 4].copy_from_slice(&0x2500u32.to_le_bytes());
+        self.bytes[at + 4..at + 8].copy_from_slice(&72u32.to_le_bytes());
+        self.u32(0x2500, 72);
+        self.pointer(0x2540, va(0x2600));
+        self.u32(0x2544, handlers.len() as u32);
+        for (i, &rva) in handlers.iter().enumerate() {
+            self.u32(0x2600 + 4 * i as u32, rva);
+        }
+    }
+
     /// The file offset of an RVA of `.text`, `.rdata` or `.data`.
     pub fn file_offset(rva: u32) -> usize {
         match rva {

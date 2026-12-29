@@ -16,10 +16,9 @@ use serde_json::Value;
 
 use crate::{
     artifact::{self, ArtifactKind},
-    cil_sweep, dex_sweep, dyld_view, fileset_view, jvm_sweep, macho_slice_view, native_view,
-    references,
+    dyld_view, fileset_view, macho_slice_view, native_view, references,
     store::{object_directory, validate_binary_id},
-    strings, sweep, wasm_sweep,
+    strings, sweep,
 };
 
 pub const MAX_CATALOG_PAGE: usize = 64;
@@ -263,13 +262,14 @@ pub fn best_native_sweep(root: &Path, binary_id: &str) -> Result<Option<String>>
     let current = crate::function_definitions::load(root, binary_id)?
         .digest
         .clone();
-    let mut best: Option<(bool, bool, usize, String)> = None;
+    let mut best: Option<(bool, bool, bool, usize, String)> = None;
     let mut arm32_object = None;
     let mut rpx = None;
-    let mut large_imports = None;
+    let mut policy = None;
     let mut vita = None;
     for sweep_id in native_sweep_ids(root, binary_id)? {
-        let Ok(progress) = sweep::sweep_status_progress(root, binary_id, &sweep_id) else {
+        let Ok((progress, actual, selected)) = sweep::catalog_progress(root, binary_id, &sweep_id)
+        else {
             continue;
         };
         if progress.candidate_count == 0
@@ -302,26 +302,26 @@ pub fn best_native_sweep(root: &Path, binary_id: &str) -> Result<Option<String>>
         {
             continue;
         }
-        // A plan of a PE image with large import tables from before they
-        // were read: its calls have no import names.
-        // Without the input the store cannot tell, and a plan that did read
-        // such tables is preferred to one that may be older.
-        let large = *large_imports
-            .get_or_insert_with(|| crate::store::known_large_pe_imports(root, binary_id));
-        let reads_imports =
-            large != Some(false) && sweep::plan_reads_large_pe_imports(root, binary_id, &sweep_id);
-        if large == Some(true) && !reads_imports {
+        // Attached stores must match the reader policy. Without input,
+        // a marked plan is stronger evidence than any unmarked one.
+        let expected =
+            *policy.get_or_insert_with(|| crate::store::known_input_policy(root, binary_id));
+        if expected.is_some_and(|p| p != actual) {
             continue;
         }
+        let marked = actual != crate::store::InputPolicy::Original;
         let matches = progress.user_definitions == current;
         let done = progress.candidate_count - progress.pending;
-        if best.as_ref().is_none_or(|(matched, reads, most, _)| {
-            (matches, reads_imports, done) > (*matched, *reads, *most)
-        }) {
-            best = Some((matches, reads_imports, done, sweep_id));
+        if best
+            .as_ref()
+            .is_none_or(|(matched, reads, newest, most, _)| {
+                (matches, marked, selected, done) > (*matched, *reads, *newest, *most)
+            })
+        {
+            best = Some((matches, marked, selected, done, sweep_id));
         }
     }
-    Ok(best.map(|(_, _, _, sweep_id)| sweep_id))
+    Ok(best.map(|(_, _, _, _, sweep_id)| sweep_id))
 }
 
 /// Whether the stored input is a little-endian ELF32 ARM relocatable object.
@@ -413,30 +413,41 @@ fn entry(root: &Path, binary_id: &str, listed: usize) -> Result<BinaryEntry> {
                     continue;
                 }
                 let row = match kind {
+                    #[cfg(feature = "cil")]
                     "cil" => listing(
                         kind,
                         sweep_id.clone(),
-                        cil_sweep::Runner::open(root, binary_id, &sweep_id)
+                        crate::cil_sweep::Runner::open(root, binary_id, &sweep_id)
                             .and_then(|runner| runner.progress()),
                     ),
+                    #[cfg(feature = "dex")]
                     "dex" => listing(
                         kind,
                         sweep_id.clone(),
-                        dex_sweep::Runner::open(root, binary_id, &sweep_id)
+                        crate::dex_sweep::Runner::open(root, binary_id, &sweep_id)
                             .and_then(|runner| runner.progress()),
                     ),
+                    #[cfg(feature = "jvm")]
                     "jvm" => listing(
                         kind,
                         sweep_id.clone(),
-                        jvm_sweep::Runner::open(root, binary_id, &sweep_id)
+                        crate::jvm_sweep::Runner::open(root, binary_id, &sweep_id)
                             .and_then(|runner| runner.progress()),
                     ),
-                    _ => listing(
+                    #[cfg(feature = "wasm")]
+                    "wasm" => listing(
                         kind,
                         sweep_id.clone(),
-                        wasm_sweep::Runner::open(root, binary_id, &sweep_id)
+                        crate::wasm_sweep::Runner::open(root, binary_id, &sweep_id)
                             .and_then(|runner| runner.progress()),
                     ),
+                    // A store can have been populated by a different feature set.
+                    _ => SweepListing {
+                        kind,
+                        sweep_id,
+                        progress: None,
+                        error: Some(format!("reading this plan requires the '{kind}' feature")),
+                    },
                 };
                 sweeps.push(row);
             }

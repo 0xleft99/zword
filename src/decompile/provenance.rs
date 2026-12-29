@@ -16,11 +16,37 @@ use crate::ir::CallConvention;
 use crate::ssa::SsaStatus;
 
 use super::SourceLine;
+mod calls;
+pub use calls::{CallInput, CallInputs, CallProducer, CallUse, InputSource, KnownLow};
+mod flow;
+pub use flow::{
+    FlowGuard, FlowOutcome, FlowPath, FlowStop, MemoryStep, PointerDispatch, ValueFlow,
+};
+mod dispatch_evidence;
+pub use dispatch_evidence::{DispatchFacts, FixedSlot, ObservedTarget};
+mod forwarding;
+pub use forwarding::XmmForward;
+mod protection;
+pub use protection::{CallProtection, CatchType, Fh3Candidate, Fh4Candidate, ThrowInfo, ThrowType};
+mod selection;
+pub use selection::{
+    CatchMatch, ExceptionDecision, ExceptionFacts, ExceptionSelection, FilterResult,
+};
+pub(in crate::decompile) mod routines;
+pub use routines::{RoutineAnnotations, RoutineKind, RoutineScope, StoredRoutine};
+mod strings;
+mod switches;
 use super::calls::{ArgPlace, CallTable, CalleeKind, Source};
 use super::confidence::{Confidence, ConfidenceSummary};
 use super::hir::{Assumption, Elimination, Fate, Function, Issue};
 use super::origin::{EMPTY_ORIGIN, InsnIx, OriginId};
 use super::summary::FunctionSummary;
+pub use strings::{
+    StoredString, StringArgument, StringStore, StringUse, StringUsePage, StringWrite,
+};
+pub use switches::{
+    StoredSwitch, SwitchArm, SwitchDefault, SwitchSource, SwitchUse, SwitchUsePage,
+};
 
 /// What became of an instruction, as a number in the instruction table.
 /// The numbers are part of the stored format and append-only.
@@ -68,6 +94,28 @@ pub struct StoredCall {
     pub convention: Option<CallConvention>,
     pub arity: Source,
     pub arguments: u8,
+    /// Evidence for the displayed positions, including gaps and inferred
+    /// register inputs. Absent for older or over-budget calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<CallInputs>,
+    /// Possible pointer values, never an assertion that they are executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indirect: Option<Box<ValueFlow>>,
+    /// Ordered list of catchable types at a statically identified throw site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throw_info: Option<Box<ThrowInfo>>,
+    /// Fixed slot, possibly with a different value at execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_slot: Option<Box<FixedSlot>>,
+    /// A two-load table access, independent of the dynamic pointer value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<Box<PointerDispatch>>,
+    /// Physical register transfer only. Does not add a prototype or argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmm_forward: Option<Box<XmmForward>>,
+    /// Candidate exception actions covering this call instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection: Option<Box<CallProtection>>,
     /// Lowest confidence among the shown arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lowest_confidence: Option<Confidence>,
@@ -117,6 +165,22 @@ pub struct Provenance {
     pub summary: Option<FunctionSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<StoredCall>,
+    /// Selected load witnesses in this routine's own SSA namespace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory: Vec<ValueFlow>,
+    /// Typed views of printed literals when the probe and SSA identity are
+    /// both available. Ordered by line and UTF-8 byte offset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strings: Vec<StoredString>,
+    /// Distinct structured switches ordered by dispatch address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switches: Vec<StoredSwitch>,
+    /// A fixed row supplies exactly one destination.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_table_jumps: Vec<super::switch::FixedTableJump>,
+    /// Resolved evidence in independently lifted PE exception sections.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routines: Vec<StoredRoutine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assumptions: Vec<Assumption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -170,6 +234,7 @@ pub fn build(
     status: SsaStatus,
     counts: Counts,
 ) -> Provenance {
+    let strings = strings::collect(function, calls, lines);
     // Keep exactly the sets some token cites, in identifier order.
     let mut renamed = vec![EMPTY_ORIGIN; function.origins.len()];
     let mut used = vec![false; function.origins.len()];
@@ -216,6 +281,13 @@ pub fn build(
                 convention: call.convention,
                 arity: call.arity,
                 arguments: call.args.len().min(usize::from(u8::MAX)) as u8,
+                inputs: None,
+                indirect: None,
+                dispatch: None,
+                fixed_slot: None,
+                throw_info: None,
+                xmm_forward: None,
+                protection: None,
                 lowest_confidence: call.lowest_confidence(),
                 tail: call.tail,
                 carried_register: call.carried.and_then(|carried| match carried.place {
@@ -242,6 +314,11 @@ pub fn build(
         truncated_origins,
         summary,
         calls: stored_calls,
+        memory: Vec::new(),
+        strings,
+        switches: Vec::new(),
+        fixed_table_jumps: Vec::new(),
+        routines: Vec::new(),
         assumptions: function.assumptions.clone(),
         issues: function.issues.clone(),
         omitted_issues: function.omitted_issues,

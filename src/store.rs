@@ -1,42 +1,86 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use serde::{Deserialize, Serialize};
+#[cfg(feature = "native")]
+use anyhow::anyhow;
+use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "native")]
+use serde::Deserialize;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sha2_fast::{Digest as FastDigest, Sha256 as FastSha256};
+#[cfg(any(test, not(windows), feature = "jvm", feature = "native"))]
+use std::fs::OpenOptions;
+#[cfg(feature = "native")]
+use std::sync::Arc;
 
+#[cfg(feature = "native")]
 use crate::analysis::{
     AnalysisProfile, AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, Limits,
 };
+#[cfg(feature = "full")]
 use crate::android_jni::{self, BindingEvidence, BindingInput, BindingStatus};
+#[cfg(feature = "native")]
 use crate::batch_pack::{self, PackSource};
+#[cfg(feature = "native")]
 use crate::image::Image;
 use crate::io_stats::{self, Op};
+#[cfg(feature = "native")]
 use crate::semantic_pack;
 
+#[cfg(feature = "native")]
 #[path = "store/block_json.rs"]
 mod block_json;
 
+mod files;
 #[path = "store/import_paths.rs"]
 mod import_paths;
+pub(crate) use files::*;
+#[cfg(feature = "native")]
+#[path = "store/input_policy.rs"]
+mod input_policy;
 
+#[cfg(feature = "native")]
+pub(crate) use input_policy::{InputPolicy, known_input_policy};
+#[cfg(feature = "native")]
+#[cfg(test)]
+pub(crate) use input_policy::{fixture as runtime_fixture, forget as forget_input_policy};
+
+#[cfg(feature = "native")]
 pub(crate) use import_paths::NonRegularImportFile;
 #[cfg(windows)]
 pub(crate) use import_paths::open_windows_import_child;
 
+#[cfg(feature = "native")]
 #[cfg(test)]
 #[path = "store/large_pe_import_tests.rs"]
 mod large_pe_import_tests;
 
+#[cfg(feature = "full")]
+#[path = "store/android_apk.rs"]
+pub mod android_apk;
+#[cfg(feature = "full")]
+pub mod apple_bundle;
+#[cfg(all(feature = "jvm", feature = "archive"))]
+mod package;
+#[cfg(all(feature = "jvm", feature = "archive"))]
+pub(crate) use package::snapshot_zip_stream;
+
+#[cfg(feature = "jvm")]
+mod pack_staging;
+#[cfg(feature = "jvm")]
+pub(crate) use pack_staging::PackStaging;
+
+#[cfg(feature = "dex")]
+#[path = "store/dex_search.rs"]
+pub mod dex_search;
+
+#[cfg(feature = "native")]
 #[path = "store/indexed_graph.rs"]
 mod indexed_graph;
 
@@ -46,33 +90,47 @@ pub mod pseudo_fs;
 #[path = "store/trust.rs"]
 pub mod trust;
 
+#[cfg(feature = "native")]
 const STORE_VERSION: u32 = 3;
+#[cfg(feature = "native")]
 const MAX_PAGE_BLOCKS: usize = 256;
+#[cfg(feature = "native")]
 const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 // Current macOS restore IPSWs exceed 16 GiB. Snapshotting streams the input;
 // retain a finite default while allowing these archives without reconfiguration.
 const DEFAULT_MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+#[cfg(feature = "native")]
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(feature = "native")]
 const MAX_GRAPH_LOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CHILD_ORIGIN_BYTES: u64 = 64 * 1024;
+#[cfg(feature = "native")]
 const MAX_WARNINGS: usize = 256;
+#[cfg(feature = "native")]
 const MAX_WARNING_BYTES: usize = 512;
+#[cfg(feature = "native")]
 /// The call targets kept for one exception cleanup (PE SEH, Mach-O LSDA).
 /// Saved graphs of every sweep were cut here, so it stays.
 pub(crate) const MAX_CALL_TARGETS: usize = 1024;
+#[cfg(feature = "native")]
 /// The call targets one function's graph may record. A function past 1,024
 /// (a Control Flow Guard table function of a large Windows image makes
 /// 1,458 calls) could not be saved at all before. Releases up to 0.2.1
 /// refuse a graph past 1,024 as invalid. Larger analyses retain the
 /// first `MAX_GRAPH_CALL_TARGETS` targets and are saved as partial.
 pub(crate) const MAX_GRAPH_CALL_TARGETS: usize = 65_536;
+#[cfg(feature = "native")]
 /// Page retained call targets independently of blocks. At the last page
 /// `call_targets_truncated` still reports any loss at the store limit.
 const MAX_PAGE_CALL_TARGETS: usize = 1024;
+#[cfg(feature = "native")]
 const LOOKUP_SLOTS: u8 = 128;
+#[cfg(feature = "native")]
 const MAX_LOOKUP_BYTES: u64 = 4096;
+#[cfg(feature = "native")]
 const LOADER_PROFILE: &str = "default-loader-v1";
 
+#[cfg(feature = "native")]
 fn executable_loader_profile(format: &str) -> &'static str {
     // The new Mach-O loader uses initial segment permissions and a VM entry.
     if format == "macho" {
@@ -82,82 +140,127 @@ fn executable_loader_profile(format: &str) -> &'static str {
     }
 }
 
+#[cfg(feature = "native")]
 const DIRECT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v2");
+#[cfg(feature = "native")]
 const X86_TABLE_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v3");
+#[cfg(feature = "native")]
 const AARCH64_TABLE_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v4");
+#[cfg(feature = "native")]
 const MACHO_TABLE_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v5");
+#[cfg(feature = "native")]
 const PE_TABLE_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v6");
+#[cfg(feature = "native")]
 const GO_CALL_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v7");
+#[cfg(feature = "native")]
 const PE_GO_CALL_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v8");
+#[cfg(feature = "native")]
 const PE_IMPORT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v9");
+#[cfg(feature = "native")]
 const I386_GO_CALL_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v10");
+#[cfg(feature = "native")]
 const THUMB_IT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v11");
+#[cfg(feature = "native")]
 const ARM32_TRANSFERS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v12");
+#[cfg(feature = "native")]
 const ARM32_PARALLEL_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v13");
+#[cfg(feature = "native")]
 /// Sweep profile v46: evidence-based noreturn calls, table guards outside
 /// the entry block, several tables per function, classified boundaries.
 const FUNCTION_BOUNDS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v14");
+#[cfg(feature = "native")]
 const BOUNDED_DISPATCH_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v15");
+#[cfg(feature = "native")]
 const EXTENDED_DISPATCH_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v16");
+#[cfg(feature = "native")]
 const MACHO_CLEANUP_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v17");
 
+#[cfg(feature = "native")]
 const MIPS_DELAY_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v18");
 
+#[cfg(feature = "native")]
 const MIPS_O32_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v19");
+#[cfg(feature = "native")]
 const PE_EXCEPTION_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v20");
+#[cfg(feature = "native")]
 const VERIFIED_PE_HANDLER_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v21");
+#[cfg(feature = "native")]
 const PE_DISPATCH_REENTRY_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v22");
+#[cfg(feature = "native")]
 const PE_REMAPPED_SWITCH_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v23");
+#[cfg(feature = "native")]
 const PE_SWITCH_BOUNDS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v24");
+#[cfg(feature = "native")]
 const PE_FH4_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v25");
+#[cfg(feature = "native")]
 const GO_PANIC_RECOVERY_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v26");
+#[cfg(feature = "native")]
 const MACHO_TYPED_LSDA_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v27");
+#[cfg(feature = "native")]
 /// Mach-O arm64 with the detached traversal also seeded by landing pads that
 /// have catch or filter actions (sweep profiles v93 and v94).
 const MACHO_ACTION_PAD_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v32");
+#[cfg(feature = "native")]
 /// Mach-O arm64 graphs include observed writes to preserved registers.
 const MACHO_CALLEE_WRITES_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v43");
+#[cfg(feature = "native")]
 const XBE_KERNEL_IMPORT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v28");
+#[cfg(feature = "native")]
 const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v29");
+#[cfg(feature = "native")]
 /// Little-endian RISC-V ELF graphs (sweep profile v95).
 const RISCV_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v33");
+#[cfg(feature = "native")]
 /// PowerPC ELF graphs (sweep profile v104).
 const POWER_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v38");
+#[cfg(feature = "native")]
 /// MIPS32/MIPS64 ELF graphs (sweep profile v105).
 const MIPS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v39");
+#[cfg(feature = "native")]
 /// SPARC ELF graphs (sweep profile v107).
 const SPARC_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v40");
+#[cfg(feature = "native")]
 /// AVR ELF graphs (sweep profile v108).
 const AVR_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v41");
+#[cfg(feature = "native")]
 /// Xtensa ELF graphs (sweep profile v109).
 const XTENSA_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v42");
+#[cfg(feature = "native")]
 /// Raw 68000-family graphs (sweep profile v189).
 const M68K_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v50");
+#[cfg(feature = "native")]
 const MACHO_EARLY_STACK_FAILURE_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v30");
+#[cfg(feature = "native")]
 /// PE x64 with language handlers identified by kind (sweep profile v92).
 const PE_HANDLER_KIND_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v31");
+#[cfg(feature = "native")]
 /// PE x64 with witnessed nonreturning FH4 rethrows (sweep profile v112).
 const PE_FH4_RETHROW_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v44");
+#[cfg(feature = "native")]
 /// PE ARM64 graphs with A64 literal loads and, in an ARM64X image, the
 /// code map's instruction set per range (sweep profile v121). The x64
 /// functions of an ARM64X image are saved as PE x86-64 graphs.
 const PE_AARCH64_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v49");
+#[cfg(feature = "native")]
 /// PE i386 with 32-bit import slots and callee stack evidence (sweeps
 /// v120 and v128, `AnalysisProfile::I386Abi`).
 const PE_I386_ABI_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-i386-abi-v1");
+#[cfg(feature = "native")]
 /// PE i386 with return cleanup inferred across opaque calls (sweep v187).
 const PE_I386_RET_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-i386-abi-v2");
+#[cfg(feature = "native")]
 /// PE i386 with caller cleanup and bounded return inference (sweep v188
 /// and one-function commands). The evidence is saved in graph warnings.
 const PE_I386_CALLER_CLEANUP_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-i386-abi-v3");
+#[cfg(feature = "native")]
 /// PE x64 under `AnalysisProfile::PrePeAnySizeDirectory` (sweep profile
 /// v124; one-function commands before v138): v112's rules, with unwind
 /// records also read from read-only code where no loader write reaches
@@ -167,6 +270,7 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-pe-unwind-in-code-v1"
 );
+#[cfg(feature = "native")]
 /// PE x64 under `AnalysisProfile::PrePeTolerantDirectory` (sweep profile
 /// v138, and one-function commands before v139): the rules of
 /// `PE_UNWIND_IN_CODE_ANALYZER`, with the jump tables of unoptimized code
@@ -177,6 +281,7 @@ const PE_DISPATCH_FORMS_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-pe-dispatch-forms-v1"
 );
+#[cfg(feature = "native")]
 /// PE x64 under `AnalysisProfile::PreShiftedDispatch` (sweep profile v139,
 /// and one-function commands before v144): the exception directory is read
 /// whatever its size, a row whose end is not after its start left out
@@ -187,6 +292,7 @@ const PE_TOLERANT_DIRECTORY_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-pe-tolerant-directory-v1"
 );
+#[cfg(feature = "native")]
 /// PE x64 under `AnalysisProfile::PreSignedDispatch` (sweep v144):
 /// the rules of `PE_TOLERANT_DIRECTORY_ANALYZER`,
 /// with calls that do not return settled over the image's direct-call graph
@@ -198,6 +304,7 @@ const PE_NORETURN_CLOSURE_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-pe-noreturn-closure-v1"
 );
+#[cfg(feature = "native")]
 /// ELF x86-64 under `AnalysisProfile::PreSignedDispatch` (sweep v145):
 /// the rules of
 /// `ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER`, with the guarded tables whose
@@ -207,16 +314,19 @@ const ELF_X64_SHIFTED_DISPATCH_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-elf-shifted-dispatch-v1"
 );
+#[cfg(feature = "native")]
 /// From sweeps v185 and v186, shifted dispatches sign-extend short
 /// comparison bounds and masks to the operand width.
 const PE_X64_SIGNED_DISPATCH_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-pe-signed-dispatch-v1"
 );
+#[cfg(feature = "native")]
 const ELF_X64_SIGNED_DISPATCH_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-elf-signed-dispatch-v1"
 );
+#[cfg(feature = "native")]
 /// ELF x86-64 under `AnalysisProfile::Current` (sweep v191 and one-function
 /// commands): the rules of `ELF_X64_SIGNED_DISPATCH_ANALYZER` (sweep v186,
 /// `AnalysisProfile::PreUnguardedTables`), with the tables no guard but a
@@ -225,6 +335,7 @@ const ELF_X64_UNGUARDED_TABLES_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-elf-unguarded-tables-v1"
 );
+#[cfg(feature = "native")]
 /// Linked ARM32 ELF under `AnalysisProfile::Current` (sweep profile v134
 /// and one-function commands): the function-bounds rules, with the
 /// Thumb-only core an ELF declares in its own metadata as observed mode
@@ -234,6 +345,7 @@ const ARM32_ELF_CORE_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-arm32-elf-core-v1"
 );
+#[cfg(feature = "native")]
 /// Linked ARM32 ELF under `AnalysisProfile::Current` itself (one-function
 /// commands, and sweep v134 keys with semantic layer bit 97): the rules of
 /// `ARM32_ELF_CORE_ANALYZER`, with the frame loads of the ARM Procedure
@@ -247,6 +359,7 @@ const ARM32_ELF_APCS_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-arm32-elf-apcs-v1"
 );
+#[cfg(feature = "native")]
 /// Linked ARM32 ELF, and raw ARM32 views, under `AnalysisProfile::Current`
 /// itself from 0.2.5 on (one-function commands, and sweep keys with semantic
 /// layer bit 60): the rules of `ARM32_ELF_APCS_ANALYZER` for ELF and of
@@ -259,6 +372,7 @@ const ARM32_EXTRA_LOADS_ANALYZER: &str = concat!(
     "+reachable-disassembly-arm32-extra-loads-v1"
 );
 
+#[cfg(feature = "native")]
 /// ELF x86-64 and AArch64, PE x64 and Mach-O arm64 under
 /// `AnalysisProfile::Current` itself from 0.2.5 on (one-function commands,
 /// and sweep keys with semantic layer bit 60): the rules each had before,
@@ -268,6 +382,15 @@ const ARM32_EXTRA_LOADS_ANALYZER: &str = concat!(
 const CALL_CYCLES_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-call-cycles-v1");
 
+#[cfg(feature = "native")]
+/// New ELF AArch64 graphs can follow relative tables set up before their
+/// bounds guard. Older plans and explicit pins retain the previous analyzer.
+const ELF_A64_HOISTED_TABLES_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-a64-selected-hoisted-tables-v1"
+);
+
+#[cfg(feature = "native")]
 /// `AnalysisProfile::Current` from 0.2.5 on, for the images named in
 /// [`analyzer_version`] whose graphs 0.2.5 changes: one name for the changes
 /// of the release, as semantic bit 60 is one bit for its text.
@@ -292,6 +415,7 @@ const CALL_CYCLES_ANALYZER: &str =
 const OUTPUTS_025_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-outputs-025-v1");
 
+#[cfg(feature = "native")]
 /// `AnalysisProfile::Current` from 0.2.6 on, for the images whose graphs the
 /// release changes (`analysis::takes_outputs_026`): again one name for all its
 /// changes, as semantic bit 89 is one bit for its text and its plans. Plans of
@@ -299,7 +423,35 @@ const OUTPUTS_025_ANALYZER: &str =
 const OUTPUTS_026_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-outputs-026-v1");
 
-/// `AnalysisProfile::Current` for a thin Intel Mac executable whose loader data
+#[cfg(feature = "native")]
+const PE_X64_PREFIX_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-pe-x64-relative-prefix-v1"
+);
+
+#[cfg(feature = "native")]
+/// AArch64 dispatches with an index selected from a finite set of constants.
+/// This also versions the graphs of callers that use callee answers.
+const SELECTED_TABLES_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-aarch64-selected-v1"
+);
+
+#[cfg(feature = "native")]
+/// x86-64 ELF and Mach-O. Retain a separate name for graphs on which
+/// the loader supplies a stack-failure proof. Old names remain readable.
+const X64_SELECTED_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-x64-selected-v1"
+);
+#[cfg(feature = "native")]
+const X64_SELECTED_STACK_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-x64-selected-stack-failure-v1"
+);
+
+#[cfg(feature = "native")]
+/// The 0.2.6 analyzer for a thin Intel Mac executable whose loader data
 /// proves where `___stack_chk_fail` is bound (`Image::macho_stack_failure_slots`).
 /// Every graph of such a program ends a path at the call as soon as it meets
 /// it. Before 0.2.6 was released, the graphs of one-function commands went on
@@ -314,6 +466,7 @@ const MACHO_STACK_FAILURE_ANALYZER: &str = concat!(
 // ---- Issue #24: the analyzer id of the no-return closure. Keep this id,
 // the sweep profiles v130 and v131 (`sweep.rs`) and the rule's switch
 // (`analysis::noreturn_closure_applies`) together when renumbering. ----
+#[cfg(feature = "native")]
 /// ELF x86-64 and AArch64 under `AnalysisProfile::Current` (sweep profiles
 /// v130 and v131, and one-function commands): calls that do not return are
 /// settled over the image's direct-call graph, and a path ends, with the
@@ -329,6 +482,7 @@ pub(crate) const ELF_NORETURN_CLOSURE_ANALYZER: &str = concat!(
 // ---- Issue #25: the analyzer id of the PLT export evidence. Keep this id
 // and the sweep profiles v132 and v133 (`sweep.rs`) together when
 // renumbering. ----
+#[cfg(feature = "native")]
 /// ELF x86-64 and AArch64 under `AnalysisProfile::Current` (sweep profiles
 /// v132 and v133, and one-function commands): the closure analyzer's
 /// graphs, with the evidence that names a PLT stub of one of the image's
@@ -339,6 +493,7 @@ pub(crate) const ELF_PLT_EXPORTS_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-elf-plt-exports-v1"
 );
+#[cfg(feature = "native")]
 /// Little-endian ELF AArch64 under `AnalysisProfile::Current` itself
 /// (sweep profile v180, and one-function commands): the PLT export
 /// analyzer's rules, with a system call (`svc #0`) continuing at the next
@@ -351,6 +506,7 @@ pub(crate) const ELF_AARCH64_LINUX_SYSCALLS_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-linux-syscalls-v1"
 );
 
+#[cfg(feature = "native")]
 /// PE x64 under `AnalysisProfile::PeAnySizeDirectory` (sweep profile v129,
 /// and one-function commands on an image whose exception directory is
 /// larger than the readers of sweep v124 read in full): the directory is
@@ -362,6 +518,7 @@ const PE_ANY_SIZE_DIRECTORY_ANALYZER: &str = concat!(
     "+reachable-disassembly-pe-any-size-directory-v1"
 );
 
+#[cfg(feature = "native")]
 /// Sweep v138's profile (`PrePeTolerantDirectory`, which was `Current`
 /// before v139) is two analyzers for PE x64: an image whose exception
 /// directory is larger than the readers of sweep v124 read in full is
@@ -374,8 +531,9 @@ const PE_ANY_SIZE_DIRECTORY_ANALYZER: &str = concat!(
 /// store, which is what the analyzer reads it from. A binary this store
 /// holds no snapshot of keeps its profile.
 ///
-/// `Current` is two analyzers for Mach-O x86-64 in the same way
-/// ([`MACHO_STACK_FAILURE_ANALYZER`]).
+/// Both generations of Intel Mach-O plans distinguish binaries which
+/// prove a no-return stack check. Even a large v206 plan, prepared before
+/// selected tables, resolved that proof when reading and saving a graph.
 fn resolved_profile(root: &Path, binary_id: &str, profile: AnalysisProfile) -> AnalysisProfile {
     match profile {
         AnalysisProfile::PrePeTolerantDirectory
@@ -384,12 +542,16 @@ fn resolved_profile(root: &Path, binary_id: &str, profile: AnalysisProfile) -> A
             AnalysisProfile::PeAnySizeDirectory
         }
         AnalysisProfile::Current if proves_stack_failure(root, binary_id) => {
+            AnalysisProfile::SelectedMachoStackFailure
+        }
+        AnalysisProfile::PreSelectedX64 if proves_stack_failure(root, binary_id) => {
             AnalysisProfile::MachoStackFailure
         }
         profile => profile,
     }
 }
 
+#[cfg(feature = "native")]
 /// What is known of the loader data of a stored binary: whether it proves where
 /// `___stack_chk_fail` is bound.
 #[derive(Clone, Copy, PartialEq)]
@@ -400,10 +562,13 @@ enum StackFailure {
     No,
 }
 
+#[cfg(feature = "native")]
 type KnownStackFailures = std::collections::HashMap<String, StackFailure>;
+#[cfg(feature = "native")]
 static KNOWN_STACK_FAILURES: std::sync::Mutex<Option<KnownStackFailures>> =
     std::sync::Mutex::new(None);
 
+#[cfg(feature = "native")]
 fn remember_stack_failure(binary_id: &str, found: StackFailure) {
     const MAX_KNOWN: usize = 4096;
     if let Ok(mut known) = KNOWN_STACK_FAILURES.lock() {
@@ -415,6 +580,7 @@ fn remember_stack_failure(binary_id: &str, found: StackFailure) {
     }
 }
 
+#[cfg(feature = "native")]
 /// Remembered per process, as `large_pe_x64_exception_directory` is, once it was
 /// read. `None` for a binary this store holds no readable snapshot of.
 fn stack_failure(root: &Path, binary_id: &str) -> Option<StackFailure> {
@@ -432,6 +598,7 @@ fn stack_failure(root: &Path, binary_id: &str) -> Option<StackFailure> {
     Some(found)
 }
 
+#[cfg(feature = "native")]
 fn proves_stack_failure(root: &Path, binary_id: &str) -> bool {
     match stack_failure(root, binary_id) {
         Some(StackFailure::Admitted) => {}
@@ -451,6 +618,7 @@ fn proves_stack_failure(root: &Path, binary_id: &str) -> bool {
     proven
 }
 
+#[cfg(feature = "native")]
 /// Remember what `image`, which the graphs of `binary_id` are read from, says of
 /// `___stack_chk_fail`: the store then opens the file no second time to name one.
 pub(crate) fn note_stack_failure(binary_id: &str, image: &Image) {
@@ -464,13 +632,12 @@ pub(crate) fn note_stack_failure(binary_id: &str, image: &Image) {
     }
 }
 
+#[cfg(feature = "native")]
 /// Whether the snapshot of `binary_id` is a PE32+ x64 file whose headers
 /// declare more exception rows than `image::PE_X64_LEGACY_EXCEPTION_ROWS`.
 ///
-/// The snapshot is not hashed here. Its ID is the digest of its bytes, so
-/// the answer is a property of the ID and is remembered per process; and
-/// either answer names a graph that an analysis of the verified input made,
-/// so a damaged snapshot can cost a cached graph but cannot change one.
+/// Read the verified snapshot once and remember the answer by digest.
+/// An unverified input cannot establish which graph profile is current.
 fn large_pe_x64_exception_directory(root: &Path, binary_id: &str) -> bool {
     type Known = std::collections::HashMap<String, bool>;
     static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
@@ -494,6 +661,7 @@ fn large_pe_x64_exception_directory(root: &Path, binary_id: &str) -> bool {
     large
 }
 
+#[cfg(feature = "native")]
 /// Whether the import tables of the snapshot of `binary_id` are larger than
 /// releases up to 0.2.4 read (`pe_metadata::exceeds_earlier_bounds`), which
 /// left every import of such an image without a name. What is stored about
@@ -509,41 +677,24 @@ pub(crate) fn large_pe_imports(root: &Path, binary_id: &str) -> bool {
     known_large_pe_imports(root, binary_id).unwrap_or(false)
 }
 
-type KnownLargeImports = std::collections::HashMap<String, bool>;
-static KNOWN_LARGE_PE_IMPORTS: std::sync::Mutex<Option<KnownLargeImports>> =
-    std::sync::Mutex::new(None);
-
-/// As a new process does, know nothing of what the images of this one were.
+#[cfg(feature = "native")]
 #[cfg(test)]
 pub(crate) fn forget_large_pe_imports() {
-    *KNOWN_LARGE_PE_IMPORTS.lock().unwrap() = None;
+    input_policy::forget_large_pe_imports();
 }
 
-/// [`large_pe_imports`], or `None` when the store holds no readable snapshot
-/// of the binary, as after its input was removed.
+#[cfg(feature = "native")]
+/// Whether the readable input needs large PE import tables.
 pub(crate) fn known_large_pe_imports(root: &Path, binary_id: &str) -> Option<bool> {
-    const MAX_KNOWN: usize = 4096;
-    if let Ok(known) = KNOWN_LARGE_PE_IMPORTS.lock()
-        && let Some(large) = known.as_ref().and_then(|known| known.get(binary_id))
-    {
-        return Some(*large);
-    }
-    let Some(Ok(large)) = read_stored_input(root, binary_id, |file| {
-        file.try_clone()
-            .map(|file| crate::pe_metadata::exceeds_earlier_bounds(file.into()))
-    }) else {
-        return None;
-    };
-    if let Ok(mut known) = KNOWN_LARGE_PE_IMPORTS.lock() {
-        let known = known.get_or_insert_with(Default::default);
-        if known.len() >= MAX_KNOWN {
-            known.clear();
-        }
-        known.insert(binary_id.to_owned(), large);
-    }
-    Some(large)
+    known_input_policy(root, binary_id).map(|p| p == InputPolicy::LargePeImports)
 }
 
+#[cfg(feature = "native")]
+pub(crate) fn known_macho_runtime(root: &Path, binary_id: &str) -> Option<bool> {
+    known_input_policy(root, binary_id).map(|p| p == InputPolicy::MachoRuntime)
+}
+
+#[cfg(feature = "native")]
 /// Whether the earlier PE x64 readers read the exception directory of the
 /// snapshot of `binary_id` as `Current` does
 /// (`image::pe_x64_exception_directory_reads_alike`), so a graph of sweep
@@ -574,6 +725,7 @@ fn pe_x64_directory_reads_alike(root: &Path, binary_id: &str) -> bool {
     alike
 }
 
+#[cfg(feature = "native")]
 /// The exception row count in the headers of the stored input of
 /// `binary_id`: `None` when the store holds no readable input file for it,
 /// `Some(None)` when the input is not a PE32+ x64 file.
@@ -583,30 +735,23 @@ fn snapshot_exception_rows(root: &Path, binary_id: &str) -> Option<Option<u64>> 
     })
 }
 
-/// `read` of the first readable stored input file of `binary_id`; `None`
-/// when the store holds none.
-fn read_stored_input<T>(root: &Path, binary_id: &str, read: impl Fn(&mut File) -> T) -> Option<T> {
-    validate_binary_id(binary_id).ok()?;
-    let dir = object_directory(root, binary_id, false).ok()?;
-    let mut candidates = Vec::from([dir.join("input.bin")]);
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten().take(128) {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("input-") && name.ends_with(".bin") {
-                candidates.push(entry.path());
-            }
-        }
-    }
-    candidates.into_iter().find_map(|path| {
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if is_redirect(&metadata) || !metadata.is_file() {
-            return None;
-        }
-        let mut file = File::open(&path).ok()?;
-        Some(read(&mut file))
-    })
+#[cfg(feature = "native")]
+/// Learn cache facts only from the verified input, including a repair
+/// slot. A corrupt canonical file must never determine the profile for
+/// this digest, here or in another store sharing the process cache.
+fn read_stored_input<T>(
+    root: &Path,
+    binary_id: &str,
+    read: impl FnOnce(&mut File) -> T,
+) -> Option<T> {
+    let (_, mut file) = open_snapshot_file(root, binary_id, None).ok()?;
+    let before = crate::snapshot_verify::stamp(&file).ok()?;
+    file.rewind().ok()?;
+    let value = read(&mut file);
+    (crate::snapshot_verify::stamp(&file).ok()? == before).then_some(value)
 }
+
+#[cfg(feature = "native")]
 /// ELF x86-64 under `AnalysisProfile::PreShiftedDispatch` (sweep v137, and
 /// one-function commands before v145):
 /// the PLT export analyzer's rules, with the jump tables of unoptimized
@@ -618,6 +763,7 @@ const ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER: &str = concat!(
     "+reachable-disassembly-unoptimized-dispatch-v1"
 );
 
+#[cfg(feature = "native")]
 /// Mach-O arm64 under `AnalysisProfile::PreDarwinSyscalls` (sweep
 /// profiles v148 and v149, and one-function commands before v150): the
 /// rules of `MACHO_CALLEE_WRITES_ANALYZER`, with the compact unwind index
@@ -629,6 +775,7 @@ const MACHO_UNWIND_ROWS_ANALYZER: &str = concat!(
     "+reachable-disassembly-macho-unwind-rows-v1"
 );
 
+#[cfg(feature = "native")]
 /// Mach-O arm64 under `AnalysisProfile::PreClampedTables` (sweep
 /// profiles v150 and v151, and one-function commands before v152): the
 /// rules of `MACHO_UNWIND_ROWS_ANALYZER`, with a Darwin system call
@@ -639,6 +786,7 @@ const MACHO_DARWIN_SYSCALLS_ANALYZER: &str = concat!(
     "+reachable-disassembly-darwin-syscalls-v1"
 );
 
+#[cfg(feature = "native")]
 /// Mach-O arm64 under `AnalysisProfile::PreMachoNoreturn` (sweep
 /// profiles v152 and v153, and one-function commands before v154): the
 /// rules of `MACHO_DARWIN_SYSCALLS_ANALYZER`, with the hardened jump tables
@@ -648,6 +796,7 @@ const MACHO_CLAMPED_TABLES_ANALYZER: &str = concat!(
     "+reachable-disassembly-clamped-tables-v1"
 );
 
+#[cfg(feature = "native")]
 /// Mach-O arm64 under `AnalysisProfile::PreTindexChanges` (sweep profiles
 /// v154 and v155, and one-function commands before v156): the rules of
 /// `MACHO_CLAMPED_TABLES_ANALYZER`, with calls that do not return settled
@@ -659,6 +808,7 @@ const MACHO_NORETURN_ANALYZER: &str = concat!(
     "+reachable-disassembly-macho-noreturn-v1"
 );
 
+#[cfg(feature = "native")]
 /// Mach-O arm64 under `AnalysisProfile::PreClosureLimits` (sweep profiles
 /// v156 and v157, and one-function commands before v158): the rules of
 /// `MACHO_NORETURN_ANALYZER`, with TCHANGEF and TCHANGEB decoded
@@ -669,6 +819,7 @@ const MACHO_TINDEX_CHANGES_ANALYZER: &str = concat!(
     "+reachable-disassembly-tindex-changes-v1"
 );
 
+#[cfg(feature = "native")]
 /// Mach-O arm64 under `AnalysisProfile::PreCalleeKeeps` (sweep profiles
 /// v158 to v161, and one-function commands before v162): the rules of
 /// `MACHO_TINDEX_CHANGES_ANALYZER`, with a callee whose first no-return
@@ -679,6 +830,7 @@ const MACHO_CLOSURE_LIMITS_ANALYZER: &str = concat!(
     "+reachable-disassembly-closure-limits-v1"
 );
 
+#[cfg(feature = "native")]
 /// Mach-O arm64 under `AnalysisProfile::PreSystemSummaries` (sweep
 /// profiles v162 and v163, and one-function commands before v164): the
 /// rules of `MACHO_CLOSURE_LIMITS_ANALYZER`, with each direct callee's
@@ -690,6 +842,7 @@ const MACHO_CALLEE_KEEPS_ANALYZER: &str = concat!(
     "+reachable-disassembly-callee-keeps-v1"
 );
 
+#[cfg(feature = "native")]
 /// Mach-O arm64 under `AnalysisProfile::PreAuthSlots` (sweep profiles
 /// v164 to v167, and one-function commands before v168): the rules of
 /// `MACHO_CALLEE_KEEPS_ANALYZER`, with each callee's code lifted for its
@@ -700,6 +853,7 @@ const MACHO_SYSTEM_SUMMARIES_ANALYZER: &str = concat!(
     "+reachable-disassembly-system-summaries-v1"
 );
 
+#[cfg(feature = "native")]
 /// Mach-O arm64 under `AnalysisProfile::PreDylinkerTables` (sweeps
 /// v168 to v177): the rules of
 /// `MACHO_SYSTEM_SUMMARIES_ANALYZER`, with a call through a pointer slot
@@ -709,6 +863,7 @@ const MACHO_SYSTEM_SUMMARIES_ANALYZER: &str = concat!(
 const MACHO_AUTH_SLOTS_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-auth-slots-v1");
 
+#[cfg(feature = "native")]
 /// Mach-O arm64 under `AnalysisProfile::PreBranchProofs` (sweeps
 /// v178, v179, v181 and v182): the rules of
 /// `MACHO_AUTH_SLOTS_ANALYZER`, with the dispatch tables of a dynamic
@@ -719,6 +874,7 @@ const MACHO_DYLINKER_TABLES_ANALYZER: &str = concat!(
     "+reachable-disassembly-dylinker-tables-v1"
 );
 
+#[cfg(feature = "native")]
 /// Mach-O arm64 under `Current` (sweeps from v183 and v184, and one-function
 /// commands). A constant register branch must be proved within its
 /// function, and the proof must still hold in the published graph.
@@ -727,13 +883,37 @@ const MACHO_BRANCH_PROOFS_ANALYZER: &str = concat!(
     "+reachable-disassembly-branch-proofs-v1"
 );
 
+#[cfg(feature = "native")]
 fn analyzer_version(
     profile: AnalysisProfile,
     format: &str,
     architecture: &str,
     arm_mode: Option<crate::arm32::ArmMode>,
 ) -> &'static str {
+    if profile == AnalysisProfile::Current && (format, architecture) == ("pe", "x86_64") {
+        return PE_X64_PREFIX_ANALYZER;
+    }
+    if profile == AnalysisProfile::Current && (format, architecture) == ("elf", "aarch64") {
+        return ELF_A64_HOISTED_TABLES_ANALYZER;
+    }
+    if matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::SelectedTables
+    ) && crate::analysis::takes_selected_tables(format, architecture)
+    {
+        return if architecture == "x86_64" {
+            X64_SELECTED_ANALYZER
+        } else {
+            SELECTED_TABLES_ANALYZER
+        };
+    }
     let profile = match profile {
+        AnalysisProfile::SelectedMachoStackFailure
+            if (format, architecture) == ("macho", "x86_64") =>
+        {
+            return X64_SELECTED_STACK_ANALYZER;
+        }
+        AnalysisProfile::PreSelectedX64 => AnalysisProfile::Current,
         AnalysisProfile::MachoStackFailure if (format, architecture) == ("macho", "x86_64") => {
             return MACHO_STACK_FAILURE_ANALYZER;
         }
@@ -753,7 +933,9 @@ fn analyzer_version(
         return OUTPUTS_026_ANALYZER;
     }
     let profile = match profile {
-        AnalysisProfile::PreOutputs026 => AnalysisProfile::Current,
+        AnalysisProfile::PreOutputs026 | AnalysisProfile::SelectedTables => {
+            AnalysisProfile::Current
+        }
         profile => profile,
     };
     // Only `Current` itself settles call cycles to the end; every profile
@@ -1591,6 +1773,7 @@ impl ImportRootAnchor {
         self.resolve(requested, true, true, None)
     }
 
+    #[cfg(any(test, feature = "native"))]
     pub(crate) fn resolve_source_directory(
         &self,
         requested: &Path,
@@ -1660,7 +1843,7 @@ pub(crate) fn open_import_root_file(root: &Path, admitted: &Path) -> Result<File
 }
 
 fn copy_input(
-    input: File,
+    input: impl Read,
     output: &mut File,
     max_bytes: u64,
     mut capture: Option<&mut Vec<u8>>,
@@ -1670,7 +1853,10 @@ fn copy_input(
     let mut copied = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
-        let count = reader.read(&mut buffer)?;
+        let count = match reader.read(&mut buffer) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if count == 0 {
             break;
         }
@@ -1710,6 +1896,16 @@ pub struct TransientInput {
 }
 
 impl TransientInput {
+    /// Content ID of the copied bytes.
+    pub fn id(&self) -> &str {
+        &self.binary_id
+    }
+
+    /// Number of bytes actually copied.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -1721,6 +1917,7 @@ impl Drop for TransientInput {
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn transient_input(
     source: &Path,
     root: &Path,
@@ -1892,6 +2089,7 @@ pub(crate) fn snapshot_input_from_file(
     snapshot_input_inner_from_file(source, input, root, max_bytes, None, None)
 }
 
+#[cfg(feature = "native")]
 /// Return whether this copy published a new stored file. A matching verified
 /// object may be reused after the copy is hashed, without a second prehash.
 pub(crate) fn snapshot_input_from_file_with_status(
@@ -1918,12 +2116,14 @@ pub fn snapshot_input_under_root(
     snapshot_input_from_file_reusing_verified(source, input, root, max_bytes)
 }
 
+#[cfg(feature = "native")]
 /// Bytes carried directly from the bounded writer that assigned the binary ID.
 pub(crate) struct CapturedDraftSnapshot {
     snapshot: Snapshot,
     bytes: Arc<[u8]>,
 }
 
+#[cfg(feature = "native")]
 impl CapturedDraftSnapshot {
     pub(crate) fn snapshot(&self) -> &Snapshot {
         &self.snapshot
@@ -1938,6 +2138,7 @@ impl CapturedDraftSnapshot {
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn snapshot_input_with_capture(
     source: &Path,
     root: &Path,
@@ -1984,6 +2185,32 @@ fn snapshot_input_inner_from_file(
 ) -> Result<Snapshot> {
     validate_bounded_input(&input, max_bytes)?;
     input.seek(SeekFrom::Start(0))?;
+    publish_input(source, input, root, max_bytes, capture, published_out)
+}
+
+/// Capture a byte stream starting at its current position. This uses the same
+/// bounded staging, hashing and atomic publication as a regular file. At most
+/// one byte beyond the limit is requested to distinguish EOF from overflow.
+/// The reader is never treated as a pathname.
+pub fn snapshot_reader(input: impl Read, root: &Path, max_bytes: u64) -> Result<Snapshot> {
+    publish_input(
+        Path::new("<stream>"),
+        input.take(max_bytes.saturating_add(1)),
+        root,
+        max_bytes,
+        None,
+        None,
+    )
+}
+
+fn publish_input(
+    source: &Path,
+    input: impl Read,
+    root: &Path,
+    max_bytes: u64,
+    capture: Option<&mut Vec<u8>>,
+    published_out: Option<&mut bool>,
+) -> Result<Snapshot> {
     let staging = store_directory(root, &["staging"], true)?;
     #[cfg(target_os = "macos")]
     let _staging_guard = mac_private_container(&staging)?;
@@ -2002,7 +2229,7 @@ fn snapshot_input_inner_from_file(
     // not racy and any later write is visible (see snapshot_verify).
     let result = copy_input(input, &mut output, max_bytes, capture).and_then(|copied| {
         let sealed = crate::snapshot_verify::seal_private(&output).ok();
-        if !crate::capsule::omit_draft_sync(&temporary) {
+        if !may_skip_sync(&temporary) {
             output.sync_all()?;
         }
         Ok((copied, sealed))
@@ -2072,7 +2299,7 @@ fn snapshot_input_inner_from_file(
     if let Some(proven) = proven {
         crate::snapshot_verify::record_verified(&path, &binary_id, proven);
     }
-    if !crate::capsule::omit_draft_sync(&dir)
+    if !may_skip_sync(&dir)
         && let Ok(directory) = File::open(&dir)
     {
         let _ = directory.sync_all();
@@ -2225,6 +2452,51 @@ pub fn adopt_materialized(
     bail!("all materialized snapshot repair slots are occupied by invalid inputs")
 }
 
+#[cfg(feature = "archive")]
+/// Adopt the exact materialized ZIP bytes and optionally pin their source
+/// coordinates. Selection and search share the same origin schema.
+pub fn adopt_zip_child(
+    root: &Path,
+    staging: Materialization,
+    child: &crate::artifact::MaterializedEntry,
+    container_id: Option<&str>,
+) -> Result<(Snapshot, Option<String>)> {
+    let snapshot = adopt_materialized(staging, &child.sha256, child.size)?;
+    pin_zip_child(root, snapshot, child, container_id)
+}
+
+#[cfg(feature = "archive")]
+fn pin_zip_child(
+    root: &Path,
+    snapshot: Snapshot,
+    child: &crate::artifact::MaterializedEntry,
+    container_id: Option<&str>,
+) -> Result<(Snapshot, Option<String>)> {
+    ensure!(
+        snapshot.binary_id.eq_ignore_ascii_case(&child.sha256) && snapshot.size == child.size,
+        "ZIP snapshot differs from decoded member"
+    );
+    let origin_id = container_id
+        .map(|parent| {
+            save_child_origin(
+                root,
+                &serde_json::json!({
+                    "schema_version": 1,
+                    "status": "complete",
+                    "binary_id": snapshot.binary_id,
+                    "parent_binary_id": parent,
+                    "index": child.entry_index,
+                    "kind": child.kind,
+                    "size": snapshot.size,
+                    "selection": "zip_member",
+                    "zip_member": {"name": child.entry_name, "source": child.source},
+                }),
+            )
+        })
+        .transpose()?;
+    Ok((snapshot, origin_id))
+}
+
 /// Persist the source record of a materialization after the child was adopted.
 pub fn save_child_origin(root: &Path, origin: &serde_json::Value) -> Result<String> {
     let bytes = serde_json::to_vec(origin)?;
@@ -2233,7 +2505,11 @@ pub fn save_child_origin(root: &Path, origin: &serde_json::Value) -> Result<Stri
     }
     let id = format!("{:x}", Sha256::digest(&bytes));
     let directory = store_directory(root, &["origins", &id[..2]], true)?;
-    replace_record_file(&directory, &format!("{id}.json"), &bytes)?;
+    // Identical selections are immutable. Check the record by its content
+    // ID before reusing it. Missing or damaged records still get repaired.
+    if read_child_origin(root, &id).is_err() {
+        replace_record_file(&directory, &format!("{id}.json"), &bytes)?;
+    }
     #[cfg(unix)]
     File::open(directory)?.sync_all()?;
     Ok(id)
@@ -2262,15 +2538,24 @@ pub fn read_child_origin(root: &Path, id: &str) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-const ANDROID_JNI_BINDING_SCHEMA: u32 = 1;
+// v2 carries the checked class initializer prototype. Pinned v1 records
+// remain readable by digest. A selected binding is always computed anew.
+#[cfg(feature = "full")]
+const ANDROID_JNI_BINDING_SCHEMA: u32 = 2;
+#[cfg(feature = "full")]
 const MAX_JNI_APK_BYTES: u64 = 1024 * 1024 * 1024;
+#[cfg(feature = "full")]
 const MAX_JNI_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(feature = "full")]
 const MAX_JNI_ARCHIVE_ENTRIES: usize = 16_384;
+#[cfg(feature = "full")]
 const MAX_JNI_MEMBER_NAME_BYTES: usize = 4_096;
+#[cfg(feature = "full")]
 const MAX_JNI_BINDING_BYTES: u64 = 64 * 1024;
 
+#[cfg(feature = "full")]
 /// A verified archive member's original coordinates and content identity.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AndroidJniBindingMember {
     pub index: usize,
@@ -2286,15 +2571,16 @@ pub struct AndroidJniBindingMember {
     pub compression_method: u16,
 }
 
+#[cfg(feature = "full")]
 impl AndroidJniBindingMember {
-    fn validate(&self, parent_size: u64) -> Result<()> {
+    fn validate(&self, parent_size: u64, limit: u64) -> Result<()> {
         validate_binary_id(&self.binary_id)?;
         ensure!(
             self.index < MAX_JNI_ARCHIVE_ENTRIES
                 && !self.name.is_empty()
                 && self.name.len() <= MAX_JNI_MEMBER_NAME_BYTES
-                && self.size <= MAX_JNI_MEMBER_BYTES
-                && self.compressed_size <= MAX_JNI_MEMBER_BYTES
+                && self.size <= limit
+                && self.compressed_size <= limit
                 && self.local_header_offset.saturating_add(30) <= self.stored_offset
                 && self.stored_offset.saturating_add(self.compressed_size)
                     <= self.central_directory_offset
@@ -2305,6 +2591,7 @@ impl AndroidJniBindingMember {
     }
 }
 
+#[cfg(feature = "full")]
 /// Observed ZIP member origins and a selected static JNI candidate.
 /// Only complete static evidence receives an ID. Runtime resolution remains unknown.
 #[derive(Debug, Serialize, Deserialize)]
@@ -2322,15 +2609,18 @@ pub struct AndroidJniBinding {
     pub evidence: BindingEvidence,
 }
 
+#[cfg(feature = "full")]
 impl AndroidJniBinding {
     fn validate_complete(&self) -> Result<()> {
         ensure!(
-            self.schema_version == ANDROID_JNI_BINDING_SCHEMA,
+            matches!(self.schema_version, 1 | ANDROID_JNI_BINDING_SCHEMA),
             "unsupported APK JNI binding schema"
         );
         validate_binary_id(&self.parent_binary_id)?;
-        self.dex_member.validate(self.parent_size)?;
-        self.elf_member.validate(self.parent_size)?;
+        self.dex_member
+            .validate(self.parent_size, crate::dex::FORMAT_BYTES)?;
+        self.elf_member
+            .validate(self.parent_size, MAX_JNI_MEMBER_BYTES)?;
         ensure!(
             self.parent_size <= MAX_JNI_APK_BYTES
                 && self.binding_id.is_none()
@@ -2351,6 +2641,24 @@ impl AndroidJniBinding {
         ) else {
             bail!("APK JNI binding lacks static evidence");
         };
+        if self.schema_version == ANDROID_JNI_BINDING_SCHEMA {
+            ensure!(
+                loader.initializer.as_ref().is_some_and(|init| {
+                    init.index == loader.method_index
+                        && init.dex_header_offset == declaration.method.method.dex_header_offset
+                        && init.class_descriptor == declaration.method.method.class_descriptor
+                        && init.name.value == "<clinit>"
+                        && !init.name.truncated
+                        && !init.name.lossy
+                        && init.parameter_count == 0
+                        && init.return_descriptor.value == "V"
+                        && init.shorty.value == "V"
+                        && !init.shorty.truncated
+                        && !init.shorty.lossy
+                }),
+                "APK JNI initializer prototype conflicts with its declaration"
+            );
+        }
         ensure!(
             self.evidence.status == BindingStatus::Complete
                 && self.evidence.diagnostic.is_none()
@@ -2370,12 +2678,28 @@ impl AndroidJniBinding {
     }
 }
 
+#[cfg(feature = "full")]
 fn read_jni_member(
     parent: &mut File,
     parent_size: u64,
     index: usize,
     entry: zip::read::ZipFileEntry<'_>,
+    limit: u64,
 ) -> Result<(AndroidJniBindingMember, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    let member = copy_jni_member(parent, parent_size, index, entry, limit, &mut bytes)?;
+    Ok((member, bytes))
+}
+
+#[cfg(feature = "full")]
+fn copy_jni_member(
+    parent: &mut File,
+    parent_size: u64,
+    index: usize,
+    entry: zip::read::ZipFileEntry<'_>,
+    limit: u64,
+    mut output: impl Write,
+) -> Result<AndroidJniBindingMember> {
     ensure!(!entry.is_dir(), "APK JNI member is a directory");
     let size = entry.size();
     let mut member = AndroidJniBindingMember {
@@ -2393,24 +2717,38 @@ fn read_jni_member(
         compression_method: entry.compression().to_u16(),
     };
     ensure!(
-        size <= MAX_JNI_MEMBER_BYTES && member.compressed_size <= MAX_JNI_MEMBER_BYTES,
-        "APK JNI member exceeds the 64 MiB byte limit"
+        size <= limit && member.compressed_size <= limit,
+        "APK JNI member exceeds the {limit}-byte input limit"
     );
     let reader = entry.with_reader(parent, zip::ZipReadOptions::default())?;
     member.stored_offset = reader
         .data_start()
         .context("APK JNI member has no data offset")?;
-    let mut bytes = Vec::with_capacity(size as usize);
-    reader.take(size + 1).read_to_end(&mut bytes)?;
+    let mut remaining = reader.take(size + 1);
+    let mut digest = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = remaining.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ensure!(
+            remaining.limit() != 0,
+            "APK JNI member exceeds its decoded size"
+        );
+        output.write_all(&buf[..n])?;
+        digest.update(&buf[..n]);
+    }
     ensure!(
-        bytes.len() as u64 == size,
+        remaining.limit() == 1,
         "APK JNI member has a different decoded size"
     );
-    member.binary_id = format!("{:x}", Sha256::digest(&bytes));
-    member.validate(parent_size)?;
-    Ok((member, bytes))
+    member.binary_id = format!("{:x}", digest.finalize());
+    member.validate(parent_size, limit)?;
+    Ok(member)
 }
 
+#[cfg(feature = "full")]
 fn selected_jni_members(
     parent: &mut File,
     dex_index: usize,
@@ -2473,6 +2811,38 @@ fn selected_jni_members(
     Ok([dex, elf])
 }
 
+#[cfg(feature = "full")]
+fn verified_apk(snapshot: &Path, parent_binary_id: &str) -> Result<(File, fs::Metadata)> {
+    verified_container(snapshot, parent_binary_id, MAX_JNI_APK_BYTES)
+}
+
+#[cfg(feature = "full")]
+fn verified_container(
+    snapshot: &Path,
+    parent_binary_id: &str,
+    max_bytes: u64,
+) -> Result<(File, fs::Metadata)> {
+    let mut parent = File::open(snapshot)?;
+    let starting = parent.metadata()?;
+    let parent_size = starting.len();
+    ensure!(
+        parent_size <= max_bytes,
+        "container exceeds the {max_bytes}-byte input limit"
+    );
+    // Authenticate the exact open descriptor that will supply the ZIP bytes.
+    let mut digest = Sha256::new();
+    let hashed = std::io::copy(
+        &mut (&mut parent).take(parent_size.saturating_add(1)),
+        &mut digest,
+    )?;
+    ensure!(
+        hashed == parent_size && format!("{:x}", digest.finalize()) == parent_binary_id,
+        "container parent failed SHA-256 verification"
+    );
+    Ok((parent, starting))
+}
+
+#[cfg(feature = "full")]
 /// Resolve a static JNI binding from two exact indexes in one verified APK.
 /// The call does not publish child snapshots or independent origins.
 pub fn resolve_android_jni_binding_from_apk(
@@ -2487,23 +2857,33 @@ pub fn resolve_android_jni_binding_from_apk(
     let parent_binary_id = parent_binary_id.to_ascii_lowercase();
     let snapshot = open_snapshot_with_max_bytes(root, &parent_binary_id, Some(MAX_JNI_APK_BYTES))
         .context("opening verified APK snapshot within the 1 GiB byte limit")?;
-    let mut parent = File::open(snapshot)?;
-    let starting = parent.metadata()?;
+    let (mut parent, starting) = verified_apk(&snapshot, &parent_binary_id)?;
     let parent_size = starting.len();
-    ensure!(
-        parent_size <= MAX_JNI_APK_BYTES,
-        "APK exceeds the 1 GiB byte limit"
-    );
-    // Authenticate the exact open descriptor that will supply the ZIP bytes.
-    let mut digest = Sha256::new();
-    let hashed = std::io::copy(&mut (&mut parent).take(parent_size + 1), &mut digest)?;
-    ensure!(
-        hashed == parent_size && format!("{:x}", digest.finalize()) == parent_binary_id,
-        "APK JNI parent failed SHA-256 verification"
-    );
     let [dex, elf] = selected_jni_members(&mut parent, dex_member_index, elf_member_index)?;
-    let (dex_member, dex) = read_jni_member(&mut parent, parent_size, dex_member_index, dex)?;
-    let (elf_member, elf) = read_jni_member(&mut parent, parent_size, elf_member_index, elf)?;
+    // Use the same file-backed parser as the sweep. The temporary is
+    // private to this call, and never becomes a published child snapshot.
+    let staging = Materialization::new(root)?;
+    let mut dex_file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(staging.directory().join("selected.dex"))?;
+    let dex_member = copy_jni_member(
+        &mut parent,
+        parent_size,
+        dex_member_index,
+        dex,
+        crate::dex::FORMAT_BYTES,
+        &mut dex_file,
+    )?;
+    let dex = crate::dex::DexFile::verified(dex_file, dex_member.size, &dex_member.binary_id)?;
+    let (elf_member, library) = read_jni_member(
+        &mut parent,
+        parent_size,
+        elf_member_index,
+        elf,
+        MAX_JNI_MEMBER_BYTES,
+    )?;
     let ending = parent.metadata()?;
     ensure!(
         ending.len() == parent_size && ending.modified()? == starting.modified()?,
@@ -2511,7 +2891,7 @@ pub fn resolve_android_jni_binding_from_apk(
     );
     let evidence = android_jni::build(
         &dex,
-        &elf,
+        &library,
         BindingInput {
             dex_member: &dex_member.name,
             elf_member: &elf_member.name,
@@ -2519,23 +2899,32 @@ pub fn resolve_android_jni_binding_from_apk(
             method_index,
         },
     );
-    let mut binding = AndroidJniBinding {
-        schema_version: ANDROID_JNI_BINDING_SCHEMA,
-        binding_id: None,
-        parent_binary_id,
-        parent_size,
-        dex_member,
-        elf_member,
-        class_index,
-        method_index,
-        evidence,
-    };
+    dex.check()?;
+    publish_jni_evidence(
+        root,
+        AndroidJniBinding {
+            schema_version: ANDROID_JNI_BINDING_SCHEMA,
+            binding_id: None,
+            parent_binary_id,
+            parent_size,
+            dex_member,
+            elf_member,
+            class_index,
+            method_index,
+            evidence,
+        },
+    )
+}
+
+#[cfg(feature = "full")]
+fn publish_jni_evidence(root: &Path, mut binding: AndroidJniBinding) -> Result<AndroidJniBinding> {
     if binding.evidence.status == BindingStatus::Complete {
         binding.binding_id = Some(save_android_jni_binding(root, &binding)?);
     }
     Ok(binding)
 }
 
+#[cfg(feature = "full")]
 fn save_android_jni_binding(root: &Path, binding: &AndroidJniBinding) -> Result<String> {
     binding.validate_complete()?;
     let bytes = serde_json::to_vec(binding)?;
@@ -2571,6 +2960,7 @@ fn save_android_jni_binding(root: &Path, binding: &AndroidJniBinding) -> Result<
     Ok(id)
 }
 
+#[cfg(feature = "full")]
 /// Verify a saved binding without opening the original APK or either member.
 /// This does not modify the store.
 pub fn read_android_jni_binding(root: &Path, binding_id: &str) -> Result<AndroidJniBinding> {
@@ -2612,9 +3002,17 @@ pub(crate) fn snapshot_matches(
     digest: &str,
     expected_size: Option<u64>,
 ) -> Result<bool> {
+    Ok(open_matching_snapshot(path, digest, expected_size)?.is_some())
+}
+
+fn open_matching_snapshot(
+    path: &Path,
+    digest: &str,
+    expected_size: Option<u64>,
+) -> Result<Option<File>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let size = metadata.len();
@@ -2622,7 +3020,7 @@ pub(crate) fn snapshot_matches(
         || !metadata.is_file()
         || expected_size.is_some_and(|expected| expected != size)
     {
-        return Ok(false);
+        return Ok(None);
     }
     #[cfg(target_os = "macos")]
     let opened = mac_private_existing_file(path)?;
@@ -2636,7 +3034,7 @@ pub(crate) fn snapshot_matches(
         );
     }
     // A full SHA-256 once, then a cheap verification record (see snapshot_verify).
-    let matches = crate::snapshot_verify::matches(path, &metadata, digest)?;
+    let matches = crate::snapshot_verify::open_matching(path, &metadata, digest)?;
     #[cfg(target_os = "macos")]
     mac_same_file(&opened, path)?;
     Ok(matches)
@@ -2701,6 +3099,7 @@ fn rename_new(_staged: &Path, _path: &Path) -> std::io::Result<()> {
     Err(ErrorKind::Unsupported.into())
 }
 
+#[cfg(zword_analyzer)]
 /// Whether an entry of a directory is a regular file. Some containers turn a
 /// hard link into a symbolic one behind the program's back (PRoot's
 /// `--link2symlink`): the listing then calls a published file a symbolic
@@ -2711,6 +3110,7 @@ pub(crate) fn entry_is_file(entry: &fs::DirEntry) -> std::io::Result<bool> {
     listed_is_file(kind.is_file(), kind.is_symlink(), &entry.path())
 }
 
+#[cfg(zword_analyzer)]
 fn listed_is_file(file: bool, symlink: bool, path: &Path) -> std::io::Result<bool> {
     if cfg!(windows) || !symlink {
         return Ok(file);
@@ -2729,6 +3129,7 @@ pub(crate) fn is_redirect(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+#[cfg(zword_analyzer)]
 #[cfg(test)]
 thread_local! {
     /// The directories whose sync was requested on this thread while a test
@@ -2742,6 +3143,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(zword_analyzer)]
 #[cfg(test)]
 fn injected_directory_sync_failure(path: &Path) -> Result<()> {
     FAILING_DIRECTORY_SYNCS.with(|failing| match failing.borrow_mut().as_mut() {
@@ -2754,6 +3156,7 @@ fn injected_directory_sync_failure(path: &Path) -> Result<()> {
     })
 }
 
+#[cfg(zword_analyzer)]
 #[cfg(test)]
 fn record_directory_sync(path: &Path) {
     SYNCED_DIRECTORIES.with(|recorded| {
@@ -2763,8 +3166,9 @@ fn record_directory_sync(path: &Path) {
     });
 }
 
+#[cfg(zword_analyzer)]
 pub(crate) fn sync_directory(path: &Path) -> Result<()> {
-    if crate::capsule::omit_draft_sync(path) {
+    if may_skip_sync(path) {
         return Ok(());
     }
     #[cfg(test)]
@@ -2786,6 +3190,7 @@ pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 fn valid_macho_lsda_evidence(
     manifest: &Manifest,
     cleanup: &crate::analysis::ExceptionCleanupEvidence,
@@ -2812,6 +3217,7 @@ fn valid_macho_lsda_evidence(
             | MACHO_DYLINKER_TABLES_ANALYZER
             | MACHO_BRANCH_PROOFS_ANALYZER
             | CALL_CYCLES_ANALYZER
+            | SELECTED_TABLES_ANALYZER
     );
     manifest.format == "macho"
         && manifest.architecture == "aarch64"
@@ -2857,6 +3263,7 @@ fn valid_macho_lsda_evidence(
         })
 }
 
+#[cfg(feature = "native")]
 /// Sync the directories through which the stored packs of one function are
 /// reached: its function directory and the binary's batch containers, each
 /// when present. A pack an earlier writer published may be visible although
@@ -2867,6 +3274,7 @@ pub(crate) fn sync_function_names(root: &Path, binary_id: &str, address: u64) ->
     batch_pack::sync_published(root, binary_id, false).map(drop)
 }
 
+#[cfg(feature = "native")]
 /// Sync the function directory of one function, when it has one. The part
 /// of [`sync_function_names`] that belongs to this function alone: the
 /// batch containers are shared by every function of the binary, and a
@@ -2880,6 +3288,7 @@ pub(crate) fn sync_function_files(root: &Path, binary_id: &str, address: u64) ->
     }
 }
 
+#[cfg(feature = "native")]
 /// Sync a directory and each directory entry that leads to it within the store.
 pub(crate) fn sync_store_path(root: &Path, leaf: &Path) -> Result<()> {
     // On Unix each directory of the path is recorded as it is synced.
@@ -2912,6 +3321,7 @@ pub(crate) fn sync_store_path(root: &Path, leaf: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 /// Sync the resolved store root's entry in its immediate parent directory.
 /// The caller supplies a durable hierarchy above that parent.
 pub(crate) fn sync_store_root_parent(root: &Path) -> Result<()> {
@@ -2989,6 +3399,7 @@ pub(crate) fn create_private_directory_all(path: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(any(test, not(windows), feature = "jvm", feature = "native"))]
 /// Options that create a new file of a store, never an existing name and
 /// never through a link in the last component, readable and writable by the
 /// user only on Unix (0600). See [`private_directory_builder`] for Windows.
@@ -3125,7 +3536,7 @@ fn checked_directory(path: &Path, create: bool) -> Result<()> {
 pub(crate) fn store_directory(root: &Path, names: &[&str], create: bool) -> Result<PathBuf> {
     if create {
         trust::prepare_store_root(root)?;
-        crate::capsule::ensure_native_write_root(root)?;
+        ensure_native_write_root(root)?;
     }
     let mut path = root.to_owned();
     for name in names {
@@ -3135,12 +3546,15 @@ pub(crate) fn store_directory(root: &Path, names: &[&str], create: bool) -> Resu
     Ok(path)
 }
 
+#[cfg(feature = "native")]
 /// Directories below a store root that this process already walked from the
 /// root and found to be real directories.
 static CHECKED_DIRECTORIES: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
     std::sync::Mutex::new(None);
+#[cfg(feature = "native")]
 const MAX_CHECKED_DIRECTORIES: usize = 4096;
 
+#[cfg(feature = "native")]
 /// Create the directory `leaf` below `root` for a writer, with every missing
 /// directory on the way, and refuse to pass through a symbolic link, a
 /// junction or any other reparse point, or a non-directory, at any level
@@ -3183,7 +3597,7 @@ pub(crate) fn ensure_store_directory(root: &Path, leaf: &Path) -> Result<()> {
         .is_ok_and(|checked| checked.as_ref().is_some_and(|set| set.contains(parent)));
     if !known {
         trust::prepare_store_root(root)?;
-        crate::capsule::ensure_native_write_root(root)?;
+        ensure_native_write_root(root)?;
         let mut path = root.to_owned();
         for component in relative.components().take(depth - 1) {
             path.push(component);
@@ -3200,6 +3614,7 @@ pub(crate) fn ensure_store_directory(root: &Path, leaf: &Path) -> Result<()> {
     checked_directory(leaf, true)
 }
 
+#[cfg(feature = "native")]
 /// The store root above a function directory
 /// (`<root>/objects/<aa>/<id>/functions/<address>`), when `dir` has that shape.
 fn function_dir_root(dir: &Path) -> Option<&Path> {
@@ -3218,12 +3633,14 @@ fn function_dir_root(dir: &Path) -> Option<&Path> {
         .then_some(root)
 }
 
+#[cfg(feature = "native")]
 #[cfg(windows)]
 fn function_cache_root(path: &Path) -> Option<&Path> {
     let parent = path.parent()?;
     function_dir_root(parent).or_else(|| function_dir_root(parent.parent()?))
 }
 
+#[cfg(feature = "native")]
 #[cfg(windows)]
 fn admit_function_cached_file(path: &Path, opened: &File) -> Result<()> {
     if let Some(root) = function_cache_root(path) {
@@ -3232,6 +3649,7 @@ fn admit_function_cached_file(path: &Path, opened: &File) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 /// [`ensure_store_directory`] for a function directory or a directory in it.
 pub(crate) fn ensure_function_directory(dir: &Path, leaf: &Path) -> Result<()> {
     let relative = leaf
@@ -3333,6 +3751,14 @@ pub fn open_snapshot_with_max_bytes(
     binary_id: &str,
     max_bytes: Option<u64>,
 ) -> Result<PathBuf> {
+    Ok(open_snapshot_file(root, binary_id, max_bytes)?.0)
+}
+
+fn open_snapshot_file(
+    root: &Path,
+    binary_id: &str,
+    max_bytes: Option<u64>,
+) -> Result<(PathBuf, File)> {
     validate_binary_id(binary_id)?;
     let dir = object_directory(root, binary_id, false)?;
     #[cfg(target_os = "macos")]
@@ -3378,10 +3804,10 @@ pub fn open_snapshot_with_max_bytes(
                 "store input changed during reuse"
             );
         }
-        if crate::snapshot_verify::vouched(&path, &metadata, binary_id) {
+        if let Some(file) = crate::snapshot_verify::open_vouched(&path, &metadata, binary_id) {
             #[cfg(target_os = "macos")]
             mac_same_file(&opened, &path)?;
-            return Ok(path);
+            return Ok((path, file));
         }
         regular.push((path, metadata));
     }
@@ -3393,7 +3819,7 @@ fn verify_snapshot_candidates(
     max_bytes: Option<u64>,
     regular: Vec<(PathBuf, fs::Metadata)>,
     oversized: usize,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, File)> {
     // What is left is hashed in full. A file that failed is not hashed
     // again by this process while its size and times stay as they were:
     // without that, every request for the ID would hash every such file.
@@ -3407,8 +3833,8 @@ fn verify_snapshot_candidates(
         // A bounded candidate may have grown or been replaced while the
         // other paths were checked. Recheck its admitted size before hashing.
         let expected_size = max_bytes.map(|_| stamp.size);
-        if snapshot_matches(&path, binary_id, expected_size)? {
-            return Ok(path);
+        if let Some(file) = open_matching_snapshot(&path, binary_id, expected_size)? {
+            return Ok((path, file));
         }
         // A changed size was rejected without hashing the admitted file.
         // Do not mark that file as a mismatch if it later reappears.
@@ -3476,6 +3902,7 @@ fn unique_suffix() -> Result<String> {
     Ok(format!("{}-{now}-{sequence}", std::process::id()))
 }
 
+#[cfg(feature = "native")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BlockLocation {
     start: u64,
@@ -3484,6 +3911,7 @@ struct BlockLocation {
     sha256: String,
 }
 
+#[cfg(feature = "native")]
 #[derive(Debug, Serialize, Deserialize)]
 struct Manifest {
     store_version: u32,
@@ -3509,6 +3937,13 @@ struct Manifest {
     /// names, and no path of it ends at an import that does not return.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     large_pe_imports: bool,
+    /// The graph and its dependent callee names use bounded runtime
+    /// evidence and respect protected Mach-O ranges.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    macho_runtime: bool,
+    /// Earlier ELF graphs skipped this image's Go call and extent evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    large_go_pcln: bool,
     entry: u64,
     status: serde_json::Value,
     boundary_confidence: serde_json::Value,
@@ -3524,6 +3959,7 @@ struct Manifest {
     exception_cleanup: Option<crate::analysis::ExceptionCleanupEvidence>,
 }
 
+#[cfg(feature = "native")]
 pub(crate) struct StoredGraph {
     manifest: Arc<Manifest>,
     /// The graph's own manifest or pack file, or the batch container that
@@ -3533,6 +3969,7 @@ pub(crate) struct StoredGraph {
     packed: Option<(GraphPayload, u64)>,
 }
 
+#[cfg(feature = "native")]
 enum GraphPayload {
     Bytes(PackSource),
     Indexed(Box<indexed_graph::BlockSource>),
@@ -3540,9 +3977,11 @@ enum GraphPayload {
 
 // Retain indexes used for pinned pagination. Directory scans and full graph
 // loads can touch many manifests once, so they leave the page cache alone.
+#[cfg(feature = "native")]
 static GRAPH_CACHE: semantic_pack::ManifestCache<Manifest> =
     semantic_pack::ManifestCache::new(2 * 1024 * 1024);
 
+#[cfg(feature = "native")]
 impl StoredGraph {
     pub(crate) fn arm_mode(&self) -> Option<crate::arm32::ArmMode> {
         self.manifest.arm_mode
@@ -3605,6 +4044,7 @@ impl StoredGraph {
     }
 }
 
+#[cfg(feature = "native")]
 #[derive(Serialize)]
 pub struct SavedFunction {
     pub binary_id: String,
@@ -3628,6 +4068,7 @@ pub struct SavedFunction {
     pub manifest_path: String,
 }
 
+#[cfg(feature = "native")]
 #[derive(Serialize)]
 pub struct FunctionPage {
     pub binary_id: String,
@@ -3733,6 +4174,7 @@ pub(crate) fn validate_binary_id(binary_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn function_dir(root: &Path, binary_id: &str, address: u64) -> Result<PathBuf> {
     validate_binary_id(binary_id)?;
     // One buffer at its final size: the sweep asks for this path several
@@ -3775,12 +4217,14 @@ fn write_bytes_sync(path: &Path, value: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 fn open_graph(path: PathBuf, use_cache: bool) -> Result<StoredGraph> {
     let artifact_id = manifest_id(&path)?;
     let packed = is_graph_pack(&path);
     open_graph_as(path, artifact_id, packed, use_cache)
 }
 
+#[cfg(feature = "native")]
 fn open_graph_as(
     path: PathBuf,
     artifact_id: String,
@@ -3822,11 +4266,13 @@ fn open_graph_as(
     })
 }
 
+#[cfg(feature = "native")]
 /// The batch container directory of the binary that owns a function directory.
 fn batch_directory(function_dir: &Path) -> Option<PathBuf> {
     Some(batch_pack::directory_in(function_dir.parent()?.parent()?))
 }
 
+#[cfg(feature = "native")]
 fn open_batch_graph(located: batch_pack::Located, use_cache: bool) -> Result<StoredGraph> {
     #[cfg(windows)]
     located.admit()?;
@@ -3854,6 +4300,7 @@ fn open_batch_graph(located: batch_pack::Located, use_cache: bool) -> Result<Sto
     })
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn verify_capsule_graph(
     located: batch_pack::Located,
     binary_id: &str,
@@ -3871,6 +4318,7 @@ pub(crate) fn verify_capsule_graph(
     Ok(())
 }
 
+#[cfg(feature = "native")]
 /// The best current graph for this request among the batch containers.
 fn best_batch_manifest(
     dir: &Path,
@@ -3907,6 +4355,7 @@ fn best_batch_manifest(
     Ok(best)
 }
 
+#[cfg(feature = "native")]
 fn decode_manifest(
     encoded: &[u8],
     artifact_id: &str,
@@ -3920,9 +4369,16 @@ fn decode_manifest(
     Ok(manifest)
 }
 
+#[cfg(feature = "native")]
 fn validate_manifest(manifest: &Manifest, payload_bytes: Option<u64>) -> Result<()> {
     if manifest.store_version != STORE_VERSION {
         bail!("unsupported store version {}", manifest.store_version);
+    }
+    if manifest.macho_runtime && (manifest.format != "macho" || manifest.large_pe_imports) {
+        bail!("invalid Mach-O runtime marker on stored graph");
+    }
+    if manifest.large_go_pcln && (manifest.format != "elf" || manifest.large_pe_imports) {
+        bail!("invalid Go PCLN marker on stored graph");
     }
     if manifest.block_count != manifest.block_index.len() {
         bail!("stored block index is inconsistent");
@@ -3957,6 +4413,15 @@ fn validate_manifest(manifest: &Manifest, payload_bytes: Option<u64>) -> Result<
                         "c_scope" | "fh3_catch" | "gs_cookie_check" | "fh4"
                     )
                     || (pe.kind == "fh4") != pe.fh4.is_some()
+                    || !pe.fh3_unresolved_catches.is_empty()
+                        && (pe.kind != "fh3_catch"
+                            || !cleanup.call_sites.is_empty()
+                            || pe.fh3_unresolved_catches.len() > 120
+                            || pe.fh3_unresolved_catches.contains(&0)
+                            || !pe
+                                .fh3_unresolved_catches
+                                .windows(2)
+                                .all(|pair| pair[0] < pair[1]))
                     || pe.fh4.as_ref().is_some_and(|fh4| {
                         !valid_fh4_evidence(fh4, manifest.entry..cleanup.code_end)
                             || !cleanup.call_sites.is_empty()
@@ -4042,6 +4507,7 @@ fn validate_manifest(manifest: &Manifest, payload_bytes: Option<u64>) -> Result<
     Ok(())
 }
 
+#[cfg(feature = "native")]
 fn valid_go_panic_recovery(
     manifest: &Manifest,
     cleanup: &crate::analysis::ExceptionCleanupEvidence,
@@ -4082,6 +4548,7 @@ fn valid_go_panic_recovery(
         && cleanup.call_targets == [go.runtime_deferreturn.address]
 }
 
+#[cfg(feature = "native")]
 fn valid_fh4_evidence(fh4: &crate::analysis::PeFh4Evidence, owner: std::ops::Range<u64>) -> bool {
     let valid_record = |record: &crate::analysis::PeExceptionScopeWitness| {
         record.address != 0
@@ -4118,15 +4585,18 @@ fn valid_fh4_evidence(fh4: &crate::analysis::PeFh4Evidence, owner: std::ops::Ran
         })
 }
 
+#[cfg(feature = "native")]
 fn graph_pack_path(dir: &Path, artifact_id: &str) -> PathBuf {
     dir.join(format!("manifest-{artifact_id}.pack"))
 }
 
+#[cfg(feature = "native")]
 fn is_graph_pack(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension == "pack")
 }
 
+#[cfg(feature = "native")]
 fn pinned_graph_path(dir: &Path, artifact_id: &str) -> Result<PathBuf> {
     validate_binary_id(artifact_id)?;
     let pack = graph_pack_path(dir, artifact_id);
@@ -4140,6 +4610,7 @@ fn pinned_graph_path(dir: &Path, artifact_id: &str) -> Result<PathBuf> {
     }
 }
 
+#[cfg(feature = "native")]
 fn manifest_id(path: &Path) -> Result<String> {
     let filename = path
         .file_name()
@@ -4156,6 +4627,7 @@ fn manifest_id(path: &Path) -> Result<String> {
     Ok(digest.to_owned())
 }
 
+#[cfg(feature = "native")]
 fn quality_values(
     stage: &str,
     status: &serde_json::Value,
@@ -4172,8 +4644,10 @@ fn quality_values(
     (stage, status, instruction_count, block_count)
 }
 
+#[cfg(feature = "native")]
 type Quality = (u8, u8, usize, usize, u8);
 
+#[cfg(feature = "native")]
 fn quality(manifest: &Manifest) -> Quality {
     let (stage, status, instructions, blocks) = quality_values(
         &manifest.stage,
@@ -4187,6 +4661,8 @@ fn quality(manifest: &Manifest) -> Quality {
         instructions,
         blocks,
         match manifest.analyzer_version.as_str() {
+            ELF_A64_HOISTED_TABLES_ANALYZER => 9,
+            SELECTED_TABLES_ANALYZER | X64_SELECTED_ANALYZER | X64_SELECTED_STACK_ANALYZER => 8,
             XBE_KERNEL_IMPORT_ANALYZER => 7,
             ARM32_PARALLEL_ANALYZER => 6,
             ARM32_TRANSFERS_ANALYZER => 5,
@@ -4199,6 +4675,7 @@ fn quality(manifest: &Manifest) -> Quality {
     )
 }
 
+#[cfg(feature = "native")]
 fn best_manifest(dir: &Path, binary_id: &str, address: u64) -> Result<Option<StoredGraph>> {
     best_manifest_with_limits(
         dir,
@@ -4207,20 +4684,22 @@ fn best_manifest(dir: &Path, binary_id: &str, address: u64) -> Result<Option<Sto
         None,
         None,
         GraphFilter {
-            large_pe_imports: function_dir_root(dir)
-                .and_then(|root| known_large_pe_imports(root, binary_id)),
+            input_policy: function_dir_root(dir)
+                .and_then(|root| known_input_policy(root, binary_id)),
             ..GraphFilter::default()
         },
         false,
     )
 }
 
+#[cfg(feature = "native")]
 #[derive(Serialize, Deserialize, PartialEq)]
 struct LookupStamp {
     generation: Option<String>,
     modified: SystemTime,
 }
 
+#[cfg(feature = "native")]
 #[derive(Serialize, Deserialize)]
 struct LookupRecord {
     stamp: LookupStamp,
@@ -4232,6 +4711,7 @@ struct LookupRecord {
     artifact_id: String,
 }
 
+#[cfg(feature = "native")]
 fn lock_lookup(dir: &Path) -> Result<(PathBuf, File)> {
     let lookup = dir.join(".lookup-v1");
     // A planted link in place of the function directory, of `.lookup-v1`
@@ -4262,6 +4742,7 @@ fn lock_lookup(dir: &Path) -> Result<(PathBuf, File)> {
     Ok((lookup, lock))
 }
 
+#[cfg(feature = "native")]
 fn lookup_stamp(dir: &Path, lookup: &Path) -> Result<LookupStamp> {
     let generation_path = lookup.join("generation");
     let generation = match File::open(&generation_path) {
@@ -4301,6 +4782,7 @@ pub(crate) fn replace_record_file(dir: &Path, name: &str, bytes: &[u8]) -> Resul
     result
 }
 
+#[cfg(feature = "native")]
 fn graph_stage(manifest: &Manifest) -> bool {
     matches!(
         manifest.stage.as_str(),
@@ -4308,6 +4790,7 @@ fn graph_stage(manifest: &Manifest) -> bool {
     )
 }
 
+#[cfg(feature = "native")]
 #[derive(Clone, Copy, Default)]
 struct GraphFilter {
     exact_limits: bool,
@@ -4315,25 +4798,33 @@ struct GraphFilter {
     /// Also accept a graph whose mode the function index alone gave
     /// (`Manifest::uniform_index_mode`).
     uniform_index_mode: bool,
-    /// The binary's `large_pe_imports`, which a graph must have been made
-    /// under. `None` when the store cannot tell, because it holds no input:
-    /// then a graph of either kind is accepted, and one made with the import
-    /// names of a large image is preferred ([`GraphFilter::rank`]).
-    large_pe_imports: Option<bool>,
+    /// The expected reader markers are unknown on a detached store.
+    input_policy: Option<InputPolicy>,
 }
 
+#[cfg(feature = "native")]
 impl GraphFilter {
-    fn accepts_imports(self, manifest: &Manifest) -> bool {
-        self.large_pe_imports
-            .is_none_or(|large| large == manifest.large_pe_imports)
+    fn accepts_policy(self, manifest: &Manifest) -> bool {
+        self.input_policy.is_none_or(|p| {
+            manifest.large_pe_imports == (p == InputPolicy::LargePeImports)
+                && manifest.macho_runtime == (p == InputPolicy::MachoRuntime)
+                && manifest.large_go_pcln == (p == InputPolicy::LargeGoPcln)
+        })
     }
 
-    /// Where the store cannot tell whether the image is a large one, a graph
-    /// marked as one of such an image settles it: an unmarked graph of the
-    /// same function is the older one.
-    fn rank(self, manifest: &Manifest) -> (bool, Quality) {
+    /// A marked graph in a detached store establishes that an unmarked
+    /// graph for the same input was written under the earlier policy.
+    fn rank(self, manifest: &Manifest) -> (bool, bool, Quality) {
+        // An older x86-64 analyzer could label an FS/GS-relative
+        // dispatch complete using the wrong base. Prefer a graph of
+        // the corrected analyzer even if it has fewer known edges.
         (
-            self.large_pe_imports.is_none() && manifest.large_pe_imports,
+            self.input_policy.is_none()
+                && (manifest.large_pe_imports || manifest.macho_runtime || manifest.large_go_pcln),
+            matches!(
+                manifest.analyzer_version.as_str(),
+                X64_SELECTED_ANALYZER | X64_SELECTED_STACK_ANALYZER
+            ),
             quality(manifest),
         )
     }
@@ -4344,7 +4835,7 @@ impl GraphFilter {
         self.arm_mode
             .is_none_or(|mode| manifest.arm_mode == Some(mode))
             && (self.uniform_index_mode || !manifest.uniform_index_mode)
-            && self.accepts_imports(manifest)
+            && self.accepts_policy(manifest)
             && requested.is_none_or(|limits| {
                 graph_stage(manifest)
                     && manifest.instruction_count <= limits.max_instructions
@@ -4355,6 +4846,28 @@ impl GraphFilter {
     }
 }
 
+#[cfg(feature = "native")]
+/// Only graphs that record the formerly omitted FH3 callbacks need a
+/// new analyzer name. Derive it from the stored evidence, also when
+/// rebuilding the digest of a compact graph from an older sweep.
+const FH3_GRAPH_SUFFIX: &str = "-fh3-callbacks-v1";
+
+#[cfg(feature = "native")]
+fn graph_analyzer_name(profile: AnalysisProfile, graph: &FunctionGraph) -> String {
+    let mut version =
+        analyzer_version(profile, &graph.format, &graph.architecture, graph.arm_mode).to_owned();
+    if graph
+        .exception_cleanup
+        .as_ref()
+        .and_then(|cleanup| cleanup.evidence.pe_scope_table.as_ref())
+        .is_some_and(|scope| !scope.fh3_unresolved_catches.is_empty())
+    {
+        version.push_str(FH3_GRAPH_SUFFIX);
+    }
+    version
+}
+
+#[cfg(feature = "native")]
 fn current_manifest(
     manifest: &Manifest,
     binary_id: &str,
@@ -4362,11 +4875,41 @@ fn current_manifest(
     profile: Option<AnalysisProfile>,
     directory_alike: bool,
 ) -> bool {
+    let mut analyzer = manifest.analyzer_version.as_str();
+    if let Some(scope) = manifest
+        .exception_cleanup
+        .as_ref()
+        .and_then(|cleanup| cleanup.pe_scope_table.as_ref())
+        .filter(|scope| scope.kind == "fh3_catch")
+    {
+        let recorded = !scope.fh3_unresolved_catches.is_empty();
+        let amended = crate::decompile::callee_reads::revision_1_graphs();
+        if recorded {
+            let Some(base) = analyzer.strip_suffix(FH3_GRAPH_SUFFIX) else {
+                return false;
+            };
+            if profile.is_some() && !amended {
+                return false;
+            }
+            analyzer = base;
+        } else if profile.is_some()
+            && amended
+            && (manifest.warnings_truncated
+                || manifest
+                    .warnings
+                    .iter()
+                    .any(|warning| warning == "Windows FH3 catch continuations are not decoded"))
+        {
+            // An explicit pin can still read the previous result. For
+            // a current analysis, revisit this owner with the new reader.
+            return false;
+        }
+    }
     manifest.binary_id == binary_id
         && manifest.entry == address
         && profile.map_or(
             matches!(
-                manifest.analyzer_version.as_str(),
+                analyzer,
                 DIRECT_ANALYZER
                     | X86_TABLE_ANALYZER
                     | AARCH64_TABLE_ANALYZER
@@ -4404,6 +4947,10 @@ fn current_manifest(
                     | RISCV_ANALYZER
                     | OUTPUTS_025_ANALYZER
                     | OUTPUTS_026_ANALYZER
+                    | PE_X64_PREFIX_ANALYZER
+                    | SELECTED_TABLES_ANALYZER
+                    | X64_SELECTED_ANALYZER
+                    | X64_SELECTED_STACK_ANALYZER
                     | MACHO_STACK_FAILURE_ANALYZER
                     | POWER_ANALYZER
                     | MIPS_ANALYZER
@@ -4434,6 +4981,7 @@ fn current_manifest(
                     | ELF_NORETURN_CLOSURE_ANALYZER
                     | ELF_PLT_EXPORTS_ANALYZER
                     | ELF_AARCH64_LINUX_SYSCALLS_ANALYZER
+                    | ELF_A64_HOISTED_TABLES_ANALYZER
                     | PE_ANY_SIZE_DIRECTORY_ANALYZER
                     | ARM32_ELF_CORE_ANALYZER
                     | ARM32_ELF_APCS_ANALYZER
@@ -4444,7 +4992,7 @@ fn current_manifest(
                     | PE_DISPATCH_REENTRY_ANALYZER
             ),
             |profile| {
-                manifest.analyzer_version
+                analyzer
                     == analyzer_version(
                         profile,
                         &manifest.format,
@@ -4457,6 +5005,7 @@ fn current_manifest(
         && manifest.loader_profile == executable_loader_profile(&manifest.format)
 }
 
+#[cfg(feature = "native")]
 /// Whether a graph of an earlier analyzer is also the graph `profile`
 /// makes, so one-function commands reuse a swept function's graph and its
 /// pins as before. For `PreOutputs025` (sweeps v185 and v191 without
@@ -4520,6 +5069,7 @@ fn reusable_for(profile: AnalysisProfile, manifest: &Manifest, directory_alike: 
     }
 }
 
+#[cfg(feature = "native")]
 fn read_lookup(path: &Path) -> Result<LookupRecord> {
     let mut encoded = Vec::new();
     let opened = File::open(path)?;
@@ -4538,6 +5088,7 @@ fn read_lookup(path: &Path) -> Result<LookupRecord> {
     Ok(serde_json::from_slice(payload)?)
 }
 
+#[cfg(feature = "native")]
 fn write_lookup(dir: &Path, name: &str, record: &LookupRecord) -> Result<()> {
     let payload = serde_json::to_vec(record)?;
     let mut encoded = Sha256::digest(&payload).to_vec();
@@ -4545,6 +5096,7 @@ fn write_lookup(dir: &Path, name: &str, record: &LookupRecord) -> Result<()> {
     replace_record_file(dir, name, &encoded)
 }
 
+#[cfg(feature = "native")]
 fn best_manifest_with_limits(
     dir: &Path,
     binary_id: &str,
@@ -4584,6 +5136,7 @@ fn best_manifest_with_limits(
     })
 }
 
+#[cfg(feature = "native")]
 /// The best current graph among the per-function files of one address.
 fn best_function_dir_manifest(
     dir: &Path,
@@ -4621,6 +5174,7 @@ fn best_function_dir_manifest(
         Some(AnalysisProfile::PreMachoCleanup) => EXTENDED_DISPATCH_ANALYZER,
         Some(AnalysisProfile::MachoEarlyStackFailure) => MACHO_EARLY_STACK_FAILURE_ANALYZER,
         Some(AnalysisProfile::MachoStackFailure) => MACHO_STACK_FAILURE_ANALYZER,
+        Some(AnalysisProfile::SelectedMachoStackFailure) => X64_SELECTED_STACK_ANALYZER,
         Some(AnalysisProfile::PreAarch64CalleeWrites) => MACHO_ACTION_PAD_ANALYZER,
         Some(AnalysisProfile::PrePeFh4Rethrows) => PE_HANDLER_KIND_ANALYZER,
         Some(AnalysisProfile::I386Abi) => PE_I386_ABI_ANALYZER,
@@ -4651,6 +5205,8 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreArm32ApcsFrames
             | AnalysisProfile::PreOutputs025
             | AnalysisProfile::PreOutputs026
+            | AnalysisProfile::PreSelectedX64
+            | AnalysisProfile::SelectedTables
             | AnalysisProfile::PreMachoUnwindRows
             | AnalysisProfile::PreDarwinSyscalls
             | AnalysisProfile::PreClampedTables
@@ -4665,7 +5221,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreMachoStackFailure
             | AnalysisProfile::Current,
         ) => MACHO_CLEANUP_ANALYZER,
-        None => concat!(identity_version!(), "+reachable-disassembly-unpinned-v17"),
+        None => concat!(identity_version!(), "+reachable-disassembly-unpinned-v18"),
     };
     // Readers of legacy or read-only stores can still verify manifests directly.
     let lookup = lock_lookup(dir).ok();
@@ -4717,9 +5273,11 @@ fn best_function_dir_manifest(
                 && filter.accepts(&saved.manifest, requested)
                 // Without the input, the graph a hint names may be the older
                 // of two: look at them all.
-                && (filter.large_pe_imports.is_some()
-                    || saved.manifest.format != "pe"
-                    || saved.manifest.large_pe_imports)
+                && (filter.input_policy.is_some()
+                    || !matches!(saved.manifest.format.as_str(), "pe" | "macho" | "elf")
+                    || saved.manifest.large_pe_imports
+                    || saved.manifest.macho_runtime
+                    || saved.manifest.large_go_pcln)
                 && saved.contains_blocks(dir)
             {
                 return Ok(Some(saved));
@@ -4767,7 +5325,7 @@ fn best_function_dir_manifest(
         let rank = filter.rank(manifest);
         if graph_stage(manifest)
             && !manifest.uniform_index_mode
-            && filter.accepts_imports(manifest)
+            && filter.accepts_policy(manifest)
             && preferred_graph.as_ref().is_none_or(|(old, _)| rank > *old)
         {
             preferred_graph = Some((rank, artifact_id));
@@ -4815,6 +5373,7 @@ fn best_function_dir_manifest(
     Ok(best)
 }
 
+#[cfg(feature = "native")]
 /// Return a persisted graph that satisfies the requested analysis budget.
 /// A complete reachable traversal can satisfy a budget that contains its
 /// actual result. Partial traversals require the same limits to avoid
@@ -4828,6 +5387,7 @@ pub fn cached_function(
     cached_function_in_mode(root, binary_id, address, limits, None, false)
 }
 
+#[cfg(feature = "native")]
 /// [`cached_function`] of one ARM32 mode when `arm_mode` is set. A graph
 /// whose mode the function index alone gave an assumed entry is reused
 /// only when `uniform_index_mode` asks for it.
@@ -4843,7 +5403,7 @@ pub(crate) fn cached_function_in_mode(
         exact_limits: false,
         arm_mode,
         uniform_index_mode,
-        large_pe_imports: None, // `cached_graph` asks the binary.
+        input_policy: None, // `cached_graph` asks the binary.
     };
     cached_graph(
         root,
@@ -4857,6 +5417,7 @@ pub(crate) fn cached_function_in_mode(
     .transpose()
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn cached_graph_with_profile(
     root: &Path,
     binary_id: &str,
@@ -4874,6 +5435,7 @@ pub(crate) fn cached_graph_with_profile(
     )
 }
 
+#[cfg(feature = "native")]
 fn cached_graph(
     root: &Path,
     binary_id: &str,
@@ -4883,7 +5445,7 @@ fn cached_graph(
     filter: GraphFilter,
 ) -> Result<Option<StoredGraph>> {
     let filter = GraphFilter {
-        large_pe_imports: known_large_pe_imports(root, binary_id),
+        input_policy: known_input_policy(root, binary_id),
         ..filter
     };
     Ok(
@@ -4892,6 +5454,7 @@ fn cached_graph(
     )
 }
 
+#[cfg(feature = "native")]
 /// The best saved graph that the analyzer `profile` stands for would make of
 /// this binary ([`resolved_profile`]).
 fn best_graph_under(
@@ -4922,13 +5485,14 @@ fn best_graph_under(
     // A graph that is named for it settles that, and where there is no graph
     // at all nobody needs to know.
     if stack_failure(root, binary_id) != Some(StackFailure::No)
-        && let Some(found) = find(AnalysisProfile::MachoStackFailure)?
+        && let Some(found) = find(AnalysisProfile::SelectedMachoStackFailure)?
     {
         return Ok(Some(found));
     }
     Ok(find(profile)?.filter(|_| !proves_stack_failure(root, binary_id)))
 }
 
+#[cfg(feature = "native")]
 /// Whether `address` has no directory of per-function files: the
 /// directory, or one above it, does not exist. Nothing can then be read
 /// from a path inside it: no graph or decompilation pack, and no lookup
@@ -4940,12 +5504,14 @@ pub(crate) fn function_dir_missing(root: &Path, binary_id: &str, address: u64) -
     Ok(fs::metadata(&dir).is_err_and(|error| error.kind() == ErrorKind::NotFound))
 }
 
+#[cfg(feature = "native")]
 /// `pe_x64_directory_reads_alike` where it can matter: for `Current`.
 fn directory_alike(root: &Path, binary_id: &str, profile: AnalysisProfile) -> bool {
     matches!(profile, AnalysisProfile::PreShiftedDispatch)
         && pe_x64_directory_reads_alike(root, binary_id)
 }
 
+#[cfg(feature = "native")]
 /// Look up a graph whose persisted provenance includes the exact requested
 /// limits, even if a complete graph from a different budget also fits.
 pub(crate) fn cached_graph_with_exact_limits(
@@ -4962,7 +5528,7 @@ pub(crate) fn cached_graph_with_exact_limits(
         exact_limits: true,
         arm_mode: None,
         uniform_index_mode: false,
-        large_pe_imports: known_large_pe_imports(root, binary_id),
+        input_policy: known_input_policy(root, binary_id),
     };
     Ok(
         best_graph_under(root, binary_id, address, limits, profile, filter)?
@@ -4970,6 +5536,7 @@ pub(crate) fn cached_graph_with_exact_limits(
     )
 }
 
+#[cfg(feature = "native")]
 fn saved_from_manifest(
     manifest: &Manifest,
     artifact_id: &str,
@@ -5003,20 +5570,24 @@ fn saved_from_manifest(
     })
 }
 
+#[cfg(feature = "native")]
 struct StagedGraph(PathBuf);
 
+#[cfg(feature = "native")]
 impl Drop for StagedGraph {
     fn drop(&mut self) {
         let _ = io_stats::timed(Op::Remove, || fs::remove_file(&self.0));
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) struct UnflushedFunction {
     // Close the file before the staging guard removes an abandoned pack.
     file: File,
     staged: StagedFunction,
 }
 
+#[cfg(feature = "native")]
 impl UnflushedFunction {
     pub(crate) fn artifact_id(&self) -> &str {
         self.staged.artifact_id()
@@ -5056,6 +5627,7 @@ impl UnflushedFunction {
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) struct StagedFunction {
     directory: PathBuf,
     temporary: StagedGraph,
@@ -5064,6 +5636,7 @@ pub(crate) struct StagedFunction {
     block_digest: String,
 }
 
+#[cfg(feature = "native")]
 impl StagedFunction {
     pub(crate) fn artifact_id(&self) -> &str {
         &self.manifest_digest
@@ -5136,6 +5709,7 @@ impl StagedFunction {
     }
 }
 
+#[cfg(feature = "native")]
 fn invalidate_lookup_hints(lookup: &Path) -> Result<()> {
     for entry in fs::read_dir(lookup)? {
         let entry = entry?;
@@ -5152,10 +5726,12 @@ fn invalidate_lookup_hints(lookup: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 pub fn save_function(root: &Path, binary_id: &str, graph: &FunctionGraph) -> Result<SavedFunction> {
     stage_function(root, binary_id, graph, AnalysisProfile::Current)?.publish()
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn stage_function(
     root: &Path,
     binary_id: &str,
@@ -5165,6 +5741,7 @@ pub(crate) fn stage_function(
     stage_function_unflushed(root, binary_id, graph, profile)?.sync()
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn stage_function_unflushed(
     root: &Path,
     binary_id: &str,
@@ -5174,6 +5751,7 @@ pub(crate) fn stage_function_unflushed(
     stage_function_unflushed_with(root, binary_id, graph, profile, false)
 }
 
+#[cfg(feature = "native")]
 /// [`stage_function_unflushed`] that records, with `uniform_index_mode`,
 /// that the graph's ARM32 mode came from the function index alone
 /// (`Manifest::uniform_index_mode`): a distinct artifact that only a lookup
@@ -5204,7 +5782,7 @@ pub(crate) fn stage_function_unflushed_with(
     let mut writer = BufWriter::new(file);
     let origin = GraphOrigin {
         uniform_index_mode,
-        large_pe_imports: large_pe_imports(root, binary_id),
+        input_policy: known_input_policy(root, binary_id).unwrap_or_default(),
     };
     let encoded = encode_graph_with(&mut writer, binary_id, graph, profile, origin)?;
     // This process computed the graph, so its ID authenticates the pack.
@@ -5228,6 +5806,7 @@ pub(crate) fn stage_function_unflushed_with(
     })
 }
 
+#[cfg(feature = "native")]
 /// Encode a graph for a batch container instead of its own pack file. The
 /// manifest and payload bytes, and so the artifact ID, are those of
 /// [`stage_function_unflushed`]. Returns `None` for the staged pack when the
@@ -5242,6 +5821,7 @@ pub(crate) fn stage_function_batch(
     stage_function_in_batch(root, binary_id, graph, profile, Published::Files)
 }
 
+#[cfg(feature = "native")]
 /// Where an earlier writer may have published a graph about to be staged.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Published {
@@ -5253,6 +5833,7 @@ pub(crate) enum Published {
     Batches,
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn stage_function_in_batch(
     root: &Path,
     binary_id: &str,
@@ -5271,7 +5852,7 @@ pub(crate) fn stage_function_in_batch(
         profile.recovers_function_bounds() && graph.call_targets.len() <= MAX_GRAPH_CALL_TARGETS;
     let origin = GraphOrigin {
         uniform_index_mode: false,
-        large_pe_imports: large_pe_imports(root, binary_id),
+        input_policy: known_input_policy(root, binary_id).unwrap_or_default(),
     };
     let mut encoder = batch_pack::EntryEncoder::new();
     let encoded = if compact {
@@ -5319,6 +5900,7 @@ pub(crate) fn stage_function_in_batch(
     Ok((artifact_id, (!stored).then_some(staged)))
 }
 
+#[cfg(feature = "native")]
 /// The container entry of a graph [`encode_graph_with`] encoded: in the
 /// compact encoding where `encoder` was left empty and it reproduces the
 /// graph, or else as its pack.
@@ -5353,6 +5935,7 @@ fn stage_encoded(
     Ok((encoded.manifest_digest, staged))
 }
 
+#[cfg(feature = "native")]
 fn verify_existing_graph(path: PathBuf, block_digest: &str) -> Result<()> {
     let mut existing = open_graph(path, false)?;
     let (mut file, length) = existing.open_blocks()?;
@@ -5365,6 +5948,7 @@ fn verify_existing_graph(path: PathBuf, block_digest: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 /// Decoded compact graphs must already satisfy the on-disk bounds.
 fn validate_graph_metadata(graph: &FunctionGraph) -> Result<()> {
     if graph.call_targets.len() > MAX_GRAPH_CALL_TARGETS {
@@ -5373,6 +5957,7 @@ fn validate_graph_metadata(graph: &FunctionGraph) -> Result<()> {
     validate_analysis_metadata(graph)
 }
 
+#[cfg(feature = "native")]
 fn validate_analysis_metadata(graph: &FunctionGraph) -> Result<()> {
     if let Some(cleanup) = &graph.exception_cleanup
         && cleanup.evidence.ordinary_block_count != graph.blocks.len()
@@ -5390,10 +5975,12 @@ fn validate_analysis_metadata(graph: &FunctionGraph) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 fn call_target_limit_reason() -> String {
     format!("call targets truncated at the store limit of {MAX_GRAPH_CALL_TARGETS}")
 }
 
+#[cfg(feature = "native")]
 /// Mark both fresh analyses and independently supplied graphs the same
 /// way. Return whether adding the warning displaced an existing warning.
 pub(crate) fn note_call_target_limit(
@@ -5411,6 +5998,7 @@ pub(crate) fn note_call_target_limit(
     truncated
 }
 
+#[cfg(feature = "native")]
 struct EncodedGraph {
     manifest: Manifest,
     encoded_manifest: Vec<u8>,
@@ -5421,6 +6009,7 @@ struct EncodedGraph {
     payload_bytes: u64,
 }
 
+#[cfg(feature = "native")]
 impl EncodedGraph {
     /// Encode a changed manifest again, and return its digest.
     fn reseal(&mut self) -> Result<&str> {
@@ -5431,14 +6020,16 @@ impl EncodedGraph {
     }
 }
 
+#[cfg(feature = "native")]
 /// What a graph's manifest records of how it was made and its analysis
 /// result does not say.
 #[derive(Clone, Copy, Default)]
 struct GraphOrigin {
     uniform_index_mode: bool,
-    large_pe_imports: bool,
+    input_policy: InputPolicy,
 }
 
+#[cfg(feature = "native")]
 /// Write the block payload to `writer` and build the manifest that indexes it.
 fn encode_graph(
     writer: &mut impl Write,
@@ -5449,6 +6040,7 @@ fn encode_graph(
     encode_graph_with(writer, binary_id, graph, profile, GraphOrigin::default())
 }
 
+#[cfg(feature = "native")]
 fn encode_graph_with(
     writer: &mut impl Write,
     binary_id: &str,
@@ -5493,13 +6085,7 @@ fn encode_graph_with(
     let manifest = Manifest {
         store_version: STORE_VERSION,
         binary_id: binary_id.to_owned(),
-        analyzer_version: analyzer_version(
-            profile,
-            &graph.format,
-            &graph.architecture,
-            graph.arm_mode,
-        )
-        .to_owned(),
+        analyzer_version: graph_analyzer_name(profile, graph),
         loader_profile: executable_loader_profile(&graph.format).to_owned(),
         limits: graph.limits,
         schema_version: graph.schema_version,
@@ -5508,7 +6094,10 @@ fn encode_graph_with(
         architecture: graph.architecture.clone(),
         arm_mode: graph.arm_mode,
         uniform_index_mode: origin.uniform_index_mode,
-        large_pe_imports: origin.large_pe_imports && graph.format == "pe",
+        large_pe_imports: origin.input_policy == InputPolicy::LargePeImports
+            && graph.format == "pe",
+        macho_runtime: origin.input_policy == InputPolicy::MachoRuntime && graph.format == "macho",
+        large_go_pcln: origin.input_policy == InputPolicy::LargeGoPcln && graph.format == "elf",
         entry: graph.entry,
         status: serde_json::to_value(status)?,
         boundary_confidence: serde_json::to_value(&graph.boundary_confidence)?,
@@ -5542,6 +6131,7 @@ fn encode_graph_with(
     })
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn pinned_graph_semantic_profile(
     root: &Path,
     binary_id: &str,
@@ -5554,6 +6144,7 @@ pub(crate) fn pinned_graph_semantic_profile(
     Ok(crate::decompile::pipeline::current_profile_for_pinned_graph(root, binary_id, &graph))
 }
 
+#[cfg(feature = "native")]
 fn requested_graph(
     dir: &Path,
     binary_id: &str,
@@ -5626,11 +6217,13 @@ fn requested_graph(
     Ok(saved)
 }
 
+#[cfg(feature = "native")]
 enum GraphBlockReader {
     Bytes(BlockReader),
     Indexed(Box<indexed_graph::BlockSource>),
 }
 
+#[cfg(feature = "native")]
 impl GraphBlockReader {
     fn read(&mut self, index: usize, location: &BlockLocation, record_end: u64) -> Result<Block> {
         match self {
@@ -5640,6 +6233,7 @@ impl GraphBlockReader {
     }
 }
 
+#[cfg(feature = "native")]
 struct BlockReader {
     file: BufReader<PackSource>,
     position: Option<u64>,
@@ -5651,6 +6245,7 @@ struct BlockReader {
     packed: bool,
 }
 
+#[cfg(feature = "native")]
 impl BlockReader {
     fn new(file: PackSource, multiple_blocks: bool, packed: bool) -> Self {
         Self {
@@ -5704,6 +6299,7 @@ impl BlockReader {
     }
 }
 
+#[cfg(feature = "native")]
 pub fn read_function_page(
     root: &Path,
     binary_id: &str,
@@ -5714,6 +6310,7 @@ pub fn read_function_page(
     read_function_page_artifact(root, binary_id, address, offset, limit, None)
 }
 
+#[cfg(feature = "native")]
 /// Read a page from one immutable manifest generation. Pass the returned
 /// `artifact_id` for every page after the first so a new analysis cannot mix
 /// blocks from different generations during pagination.
@@ -5728,6 +6325,7 @@ pub fn read_function_page_artifact(
     read_function_page_at_offsets(root, binary_id, address, offset, limit, 0, artifact_id)
 }
 
+#[cfg(feature = "native")]
 /// What a reader is told about a stored PE i386 graph that may be one from
 /// before the imports of a large image had names, when the store holds no
 /// input to tell: only for an unmarked graph with an unresolved transfer. An
@@ -5745,6 +6343,7 @@ fn import_names_unknown(root: &Path, manifest: &Manifest) -> Option<String> {
     .then(|| IMPORT_NAMES_UNKNOWN.to_owned())
 }
 
+#[cfg(feature = "native")]
 /// The warnings of the graph a decompilation was made from.
 pub(crate) fn graph_warnings(
     root: &Path,
@@ -5757,9 +6356,11 @@ pub(crate) fn graph_warnings(
     Ok(saved.manifest.warnings.clone())
 }
 
+#[cfg(feature = "native")]
 /// How the warning of a PE x64 graph starts whose imports were not read.
 const IMPORTS_SKIPPED: &str = "PE import attribution skipped";
 
+#[cfg(feature = "native")]
 /// What the graph a decompilation was made from says of its import names
 /// when the store holds no input, for a reply that does not list the
 /// graph's warnings.
@@ -5781,11 +6382,13 @@ pub fn import_names_note(
         .or_else(|| import_names_unknown(root, &saved.manifest))
 }
 
+#[cfg(feature = "native")]
 pub(crate) const IMPORT_NAMES_UNKNOWN: &str = "the store holds no input for this binary, so \
      Zword cannot tell whether this graph was made before releases read the imports of images \
      with more than 8,192 import slots: an unresolved call may be a call of an import. Import \
      the binary again to have it checked";
 
+#[cfg(feature = "native")]
 /// Read blocks and call targets from the same graph generation. The two
 /// cursors are independent, and either continuation requires the pin.
 pub fn read_function_page_at_offsets(
@@ -5885,6 +6488,7 @@ pub fn read_function_page_at_offsets(
     })
 }
 
+#[cfg(feature = "search")]
 /// A bounded snapshot of the compact graph bytes the search stream saw.
 /// The digest can identify an earlier verified decode, but does not verify
 /// the pin itself. On a miss, load() verifies exactly these bytes.
@@ -5896,6 +6500,7 @@ pub(crate) struct CompactSearchGraph<'a> {
     payload: Vec<u8>,
 }
 
+#[cfg(feature = "search")]
 impl<'a> CompactSearchGraph<'a> {
     /// Only handle unambiguous compact sweep records. All other layouts,
     /// including standalone packs which take precedence over a container,
@@ -5979,6 +6584,30 @@ impl<'a> CompactSearchGraph<'a> {
     }
 }
 
+#[cfg(feature = "native")]
+/// Load a graph under the same semantic limits as a freshly staged graph.
+/// Explicit public caller limits on load_function_graph remain absolute.
+pub(crate) fn load_graph_for_text(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    artifact_id: &str,
+) -> Result<FunctionGraph> {
+    let dir = function_dir(root, binary_id, address)?;
+    let saved = requested_graph(&dir, binary_id, address, Some(artifact_id), false)?;
+    let m = &saved.manifest;
+    let limits = crate::lookup::semantic_load_limits(
+        &m.format,
+        &m.architecture,
+        m.instruction_count,
+        m.block_count,
+    );
+    saved
+        .load(limits.max_instructions, limits.max_blocks)
+        .map(|(g, _)| g)
+}
+
+#[cfg(feature = "native")]
 /// Load a pinned graph for deeper semantic analysis. Explicit caller caps keep
 /// whole-function work from materializing an unbounded artifact in memory.
 pub fn load_function_graph(
@@ -5997,6 +6626,7 @@ pub fn load_function_graph(
     saved.load(max_instructions, max_blocks)
 }
 
+#[cfg(feature = "native")]
 impl StoredGraph {
     pub(crate) fn load(
         mut self,
@@ -6086,6 +6716,7 @@ impl StoredGraph {
     }
 }
 
+#[cfg(feature = "native")]
 /// Return a pinned graph as the bytes of its own pack file: the block
 /// payload, the manifest, and the footer. The result is the same for a graph
 /// stored in a pack file and for one stored in a batch container, so it can
@@ -6120,8 +6751,10 @@ pub fn export_function_pack(
     Ok(pack)
 }
 
+#[cfg(feature = "native")]
 pub use crate::batch_pack::{PruneReport, prune_staging};
 
+#[cfg(feature = "native")]
 /// One graph or decompilation pack held by a store.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct StoredPack {
@@ -6133,6 +6766,7 @@ pub struct StoredPack {
     pub container: bool,
 }
 
+#[cfg(feature = "native")]
 /// List the graph and decompilation packs of one binary in both layouts:
 /// the pack files in function directories and the entries of batch
 /// containers. Read a listed pack with [`export_function_pack`] or
@@ -6214,6 +6848,7 @@ pub fn stored_packs(root: &Path, binary_id: &str, max: usize) -> Result<Vec<Stor
     Ok(packs)
 }
 
+#[cfg(feature = "native")]
 /// Count the function addresses of one binary that have a saved graph, in
 /// function directories and in batch containers. The count stops at `max`;
 /// the flag is set when it stopped there or when a container was unreadable,
@@ -6259,6 +6894,7 @@ pub fn saved_function_count(root: &Path, binary_id: &str, max: usize) -> Result<
     Ok((addresses.len().min(max), truncated))
 }
 
+#[cfg(feature = "native")]
 /// Graphs a sweep of profile v46 or later publishes are stored in the
 /// compact encoding of [`crate::graph_codec`]. A batch container keeps the
 /// graph's artifact ID, a header with the stream lengths, and the streams.
@@ -6286,6 +6922,7 @@ pub struct ArtifactFromOtherVersion {
     pub address: u64,
 }
 
+#[cfg(feature = "native")]
 impl std::fmt::Display for ArtifactFromOtherVersion {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -6302,8 +6939,10 @@ impl std::fmt::Display for ArtifactFromOtherVersion {
     }
 }
 
+#[cfg(feature = "native")]
 impl std::error::Error for ArtifactFromOtherVersion {}
 
+#[cfg(feature = "native")]
 /// The artifact of an earlier release an error reports, if it reports one.
 pub fn other_version_artifact(error: &anyhow::Error) -> Option<&ArtifactFromOtherVersion> {
     error
@@ -6311,6 +6950,7 @@ pub fn other_version_artifact(error: &anyhow::Error) -> Option<&ArtifactFromOthe
         .find_map(|cause| cause.downcast_ref::<ArtifactFromOtherVersion>())
 }
 
+#[cfg(feature = "native")]
 /// The major, minor and patch numbers of a package version.
 pub(crate) fn release_number(version: &str) -> Option<(u64, u64, u64)> {
     let core = version.split('-').next()?;
@@ -6319,6 +6959,7 @@ pub(crate) fn release_number(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(number)
 }
 
+#[cfg(feature = "native")]
 /// Every release number below this build's, with at most 64 minor and 64
 /// patch releases under each major and minor one, newest first.
 fn earlier_releases() -> Vec<String> {
@@ -6342,6 +6983,7 @@ fn earlier_releases() -> Vec<String> {
     releases
 }
 
+#[cfg(feature = "native")]
 /// The earlier release under whose name for one of the `tried` analyzers
 /// `manifest` has the digest `artifact_id`.
 fn earlier_release_of(
@@ -6364,6 +7006,7 @@ fn earlier_release_of(
     Ok(None)
 }
 
+#[cfg(feature = "native")]
 mod derived {
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -6525,13 +7168,22 @@ mod derived {
         // Compact graphs store the block payload independently of the analyzer
         // name. Only an exact manifest digest can select an alternate profile.
         if encoded.manifest_digest != artifact_id {
-            let alternatives: &[AnalysisProfile] = match encoded.manifest.analyzer_version.as_str()
+            let analyzer = encoded.manifest.analyzer_version.as_str();
+            let alternatives: &[AnalysisProfile] = match analyzer.strip_suffix(FH3_GRAPH_SUFFIX).unwrap_or(analyzer)
             {
                 // `Current` names a Mach-O x86-64 graph with the 0.2.6
                 // analyzer; that of a plan without semantic bit 89 keeps the
                 // name of 0.2.5 (`PreOutputs026`), and that of one without bit
                 // 60 the function-bounds name (`PreOutputs025`). A program
                 // that proves its stack failure has the name for that.
+                X64_SELECTED_ANALYZER if graph.format == "macho" => &[
+                    AnalysisProfile::SelectedMachoStackFailure,
+                    AnalysisProfile::PreSelectedX64,
+                    AnalysisProfile::MachoStackFailure,
+                    AnalysisProfile::PreOutputs026,
+                    AnalysisProfile::MachoEarlyStackFailure,
+                    AnalysisProfile::PreOutputs025,
+                ],
                 OUTPUTS_026_ANALYZER => &[
                     AnalysisProfile::MachoStackFailure,
                     AnalysisProfile::PreOutputs026,
@@ -6576,6 +7228,7 @@ mod derived {
                 // plan without semantic bit 60 keep the name of their format
                 // (`PreOutputs025`).
                 | CALL_CYCLES_ANALYZER
+                | PE_X64_PREFIX_ANALYZER
                 | XBE_KERNEL_IMPORT_ANALYZER
                 | MIPS_O32_ANALYZER
                 | PE_EXCEPTION_ANALYZER
@@ -6613,6 +7266,7 @@ mod derived {
                 // Linux-syscalls analyzer; a graph of sweep v133 keeps the
                 // PLT export analyzer's name (`PreLinuxSyscalls`).
                 | ELF_AARCH64_LINUX_SYSCALLS_ANALYZER
+                | ELF_A64_HOISTED_TABLES_ANALYZER
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
                 | PE_DISPATCH_REENTRY_ANALYZER
@@ -6633,7 +7287,15 @@ mod derived {
                 // On PE i386 that is v188's. Reproduce v187 with
                 // `I386Returns`, v120 and v128 with `I386Abi`, and v70 with
                 // the bounds name.
+                | SELECTED_TABLES_ANALYZER
+                | X64_SELECTED_ANALYZER
                 | PE_I386_CALLER_CLEANUP_ANALYZER => &[
+                    AnalysisProfile::PreSelectedX64,
+                    // A marked R1 plan may still name the pre-hoisting analyzer.
+                    AnalysisProfile::SelectedTables,
+                    // On AArch64 the 0.2.5 and 0.2.6 graph rules were
+                    // identical. Old compact pins still name that analyzer.
+                    AnalysisProfile::PreOutputs026,
                     AnalysisProfile::PreOutputs025,
                     AnalysisProfile::PreArm32ApcsFrames,
                     AnalysisProfile::PreLinuxSyscalls,
@@ -6680,32 +7342,32 @@ mod derived {
             };
             let current = encoded.manifest.analyzer_version.clone();
             let mut tried = vec![current.clone()];
-            // The entry does not say whether the graph is one of a PE image
-            // with large import tables either (`Manifest::large_pe_imports`).
-            let large: &[bool] = match graph.format.as_str() {
-                "pe" => &[true, false],
-                _ => &[false],
+            // A compact batch entry stores the graph and its exact pin.
+            // Reconstruct the corresponding version of the manifest even
+            // when the input has been moved out of the store.
+            let markers: &[InputPolicy] = match graph.format.as_str() {
+                "pe" => &[InputPolicy::LargePeImports, InputPolicy::Original],
+                "macho" => &[InputPolicy::MachoRuntime, InputPolicy::Original],
+                "elf" => &[InputPolicy::LargeGoPcln, InputPolicy::Original],
+                _ => &[InputPolicy::Original],
             };
-            'rules: for &large_pe_imports in large {
-                encoded.manifest.large_pe_imports = large_pe_imports;
+            'rules: for &marker in markers {
+                encoded.manifest.large_pe_imports = marker == InputPolicy::LargePeImports;
+                encoded.manifest.macho_runtime = marker == InputPolicy::MachoRuntime;
+                encoded.manifest.large_go_pcln = marker == InputPolicy::LargeGoPcln;
                 encoded.manifest.analyzer_version.clone_from(&current);
-                if large_pe_imports && encoded.reseal()? == artifact_id {
+                if marker != InputPolicy::Original && encoded.reseal()? == artifact_id {
                     break;
                 }
                 for &profile in alternatives {
-                    let version = analyzer_version(
-                        profile,
-                        &graph.format,
-                        &graph.architecture,
-                        graph.arm_mode,
-                    );
+                    let version = graph_analyzer_name(profile, &graph);
                     if encoded.manifest.analyzer_version == version {
                         continue;
                     }
-                    if !large_pe_imports {
+                    if marker == InputPolicy::Original {
                         tried.push(version.to_owned());
                     }
-                    encoded.manifest.analyzer_version = version.to_owned();
+                    encoded.manifest.analyzer_version = version;
                     if encoded.reseal()? == artifact_id {
                         break 'rules;
                     }
@@ -6811,8 +7473,10 @@ mod derived {
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) use derived::clear_cache as clear_derived_graphs;
 
+#[cfg(feature = "native")]
 #[cfg(test)]
 pub(crate) mod test_links {
     use std::path::Path;
@@ -6845,6 +7509,7 @@ pub(crate) mod test_links {
     }
 }
 
+#[cfg(feature = "native")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7157,6 +7822,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn apk_jni_binding_uses_exact_member_bytes_before_publishing() -> Result<()> {
         use crate::strings::fixtures::Scratch;
@@ -7989,7 +8655,12 @@ mod tests {
         };
         let mut rows = Vec::new();
         for (profile, version) in [
-            (AnalysisProfile::Current, OUTPUTS_026_ANALYZER),
+            (AnalysisProfile::Current, X64_SELECTED_ANALYZER),
+            (
+                AnalysisProfile::SelectedMachoStackFailure,
+                X64_SELECTED_STACK_ANALYZER,
+            ),
+            (AnalysisProfile::PreSelectedX64, OUTPUTS_026_ANALYZER),
             (
                 AnalysisProfile::MachoStackFailure,
                 MACHO_STACK_FAILURE_ANALYZER,
@@ -8167,7 +8838,27 @@ mod tests {
             ("elf", "ppc64", "outputs-025-v1", false),
         ] {
             let at = format!("{format} {architecture}");
-            let new = name(AnalysisProfile::Current, format, architecture);
+            let current = name(AnalysisProfile::Current, format, architecture);
+            let new = if architecture == "aarch64" {
+                let selected = name(AnalysisProfile::SelectedTables, format, architecture);
+                assert_eq!(selected, "aarch64-selected-v1", "{at}");
+                if format == "elf" {
+                    assert_eq!(current, "elf-a64-selected-hoisted-tables-v1");
+                } else {
+                    assert_eq!(current, selected, "{at}");
+                }
+                name(AnalysisProfile::PreOutputs026, format, architecture)
+            } else if architecture == "x86_64" {
+                let latest = if format == "pe" {
+                    "pe-x64-relative-prefix-v1"
+                } else {
+                    "x64-selected-v1"
+                };
+                assert_eq!(current, latest, "{at}");
+                name(AnalysisProfile::PreSelectedX64, format, architecture)
+            } else {
+                current
+            };
             assert_eq!(new == "outputs-026-v1", changed, "{at}");
             assert_eq!(
                 changed,
@@ -8265,7 +8956,27 @@ mod tests {
                 analyzer_version(AnalysisProfile::PreOutputs025, format, architecture, None);
             let cycles = matches!(architecture, "x86_64" | "aarch64");
             let tables = architecture == "i386";
-            assert_eq!(current == CALL_CYCLES_ANALYZER, cycles);
+            assert_eq!(
+                matches!(
+                    current,
+                    SELECTED_TABLES_ANALYZER | ELF_A64_HOISTED_TABLES_ANALYZER
+                ),
+                architecture == "aarch64"
+            );
+            assert_eq!(
+                current == X64_SELECTED_ANALYZER,
+                (format, architecture) == ("elf", "x86_64")
+            );
+            assert_eq!(
+                current == PE_X64_PREFIX_ANALYZER,
+                (format, architecture) == ("pe", "x86_64")
+            );
+            if architecture == "x86_64" {
+                assert_eq!(
+                    analyzer_version(AnalysisProfile::PreSelectedX64, format, architecture, None),
+                    CALL_CYCLES_ANALYZER
+                );
+            }
             assert_eq!(current == OUTPUTS_025_ANALYZER, tables);
             assert_eq!(current == earlier, !cycles && !tables);
             // Only an ARM32 ELF image has an analysis before the APCS
@@ -8368,6 +9079,10 @@ mod tests {
         );
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "pe", "x86_64", None),
+            PE_X64_PREFIX_ANALYZER
+        );
+        assert_eq!(
+            analyzer_version(AnalysisProfile::PreSelectedX64, "pe", "x86_64", None),
             CALL_CYCLES_ANALYZER
         );
         assert_eq!(
@@ -8388,6 +9103,10 @@ mod tests {
         // PLT export analyzer.
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "elf", "x86_64", None),
+            X64_SELECTED_ANALYZER
+        );
+        assert_eq!(
+            analyzer_version(AnalysisProfile::PreSelectedX64, "elf", "x86_64", None),
             CALL_CYCLES_ANALYZER
         );
         assert_eq!(
@@ -8429,6 +9148,10 @@ mod tests {
         // v133 (`PreLinuxSyscalls`) keeps the PLT export analyzer.
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "elf", "aarch64", None),
+            ELF_A64_HOISTED_TABLES_ANALYZER
+        );
+        assert_eq!(
+            analyzer_version(AnalysisProfile::PreOutputs026, "elf", "aarch64", None),
             CALL_CYCLES_ANALYZER
         );
         assert_eq!(
@@ -8582,7 +9305,8 @@ mod tests {
         drop(image);
         let mut rows = Vec::new();
         for (profile, version) in [
-            (AnalysisProfile::Current, CALL_CYCLES_ANALYZER),
+            (AnalysisProfile::Current, PE_X64_PREFIX_ANALYZER),
+            (AnalysisProfile::PreSelectedX64, CALL_CYCLES_ANALYZER),
             (
                 AnalysisProfile::PreOutputs025,
                 PE_X64_SIGNED_DISPATCH_ANALYZER,
@@ -8657,7 +9381,8 @@ mod tests {
     #[test]
     fn macho_arm64_profiles_from_v148_have_their_own_analyzers() {
         let name = |profile| analyzer_version(profile, "macho", "aarch64", None);
-        assert_eq!(name(AnalysisProfile::Current), CALL_CYCLES_ANALYZER);
+        assert_eq!(name(AnalysisProfile::Current), SELECTED_TABLES_ANALYZER);
+        assert_eq!(name(AnalysisProfile::PreOutputs026), CALL_CYCLES_ANALYZER);
         assert_eq!(
             name(AnalysisProfile::PreOutputs025),
             MACHO_BRANCH_PROOFS_ANALYZER
@@ -8780,6 +9505,10 @@ mod tests {
         );
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "pe", "x86_64", None),
+            PE_X64_PREFIX_ANALYZER
+        );
+        assert_eq!(
+            analyzer_version(AnalysisProfile::PreSelectedX64, "pe", "x86_64", None),
             CALL_CYCLES_ANALYZER
         );
         assert_eq!(
@@ -8943,7 +9672,7 @@ mod tests {
         let saved = save_function(&root.0, &other_large, &graph)?;
         assert_eq!(
             cached(&other_large, AnalysisProfile::Current)?,
-            Some((saved.artifact_id.clone(), CALL_CYCLES_ANALYZER.to_owned()))
+            Some((saved.artifact_id.clone(), PE_X64_PREFIX_ANALYZER.to_owned()))
         );
         for profile in [
             AnalysisProfile::PeAnySizeDirectory,
@@ -8960,7 +9689,7 @@ mod tests {
         let saved = save_function(&root.0, &small, &graph)?;
         assert_eq!(
             cached(&small, AnalysisProfile::Current)?,
-            Some((saved.artifact_id.clone(), CALL_CYCLES_ANALYZER.to_owned()))
+            Some((saved.artifact_id.clone(), PE_X64_PREFIX_ANALYZER.to_owned()))
         );
         assert_eq!(
             cached(&small, AnalysisProfile::PrePeAnySizeDirectory)?,
@@ -9219,6 +9948,7 @@ mod tests {
                     handler_slot_address: None,
                     termination_callbacks: vec![],
                     witnesses: vec![witness(0x2008, 0x208, "00210000")],
+                    fh3_unresolved_catches: Vec::new(),
                     fh4: Some(PeFh4Evidence {
                         function_info_address: 0x2100,
                         unwind_actions: vec![PeFh4UnwindAction {
@@ -9358,8 +10088,10 @@ mod tests {
                 AnalysisProfile::PreOutputs025,
                 ELF_AARCH64_LINUX_SYSCALLS_ANALYZER,
             ),
-            // `Current`: call cycles are settled to the end.
-            (AnalysisProfile::Current, CALL_CYCLES_ANALYZER),
+            // Compact rows can come from all three generations of A64.
+            (AnalysisProfile::PreOutputs026, CALL_CYCLES_ANALYZER),
+            (AnalysisProfile::SelectedTables, SELECTED_TABLES_ANALYZER),
+            (AnalysisProfile::Current, ELF_A64_HOISTED_TABLES_ANALYZER),
         ] {
             let (pin, staged) = stage_function_batch(&scratch.0, &id, &graph, profile)?;
             let mut writer = batch_pack::BatchWriter::new(&scratch.0, &id)?;
@@ -10238,7 +10970,7 @@ mod tests {
         let id = hash_file(&candidate)?;
         let candidates = || vec![(candidate.clone(), admitted.clone())];
         assert_eq!(
-            verify_snapshot_candidates(&id, None, candidates(), 0)?,
+            verify_snapshot_candidates(&id, None, candidates(), 0)?.0,
             candidate
         );
         assert!(verify_snapshot_candidates(&id, Some(admitted.len()), candidates(), 0).is_err());

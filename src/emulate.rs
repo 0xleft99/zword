@@ -724,7 +724,7 @@ impl<'a> Code<'a> {
                 entry.insert(text);
             }
         }
-        let ir = crate::ir::lift_function_for_schema(&graph, self.schema);
+        let ir = crate::ir::lift_for_execution(&graph, self.schema);
         for block in ir.blocks {
             for instruction in block.instructions {
                 let address = instruction.address;
@@ -1200,11 +1200,9 @@ impl<'e, 'a> Run<'e, 'a> {
             memory,
             code: Code {
                 image,
-                // AArch64 code lifts with the newest A64 schema (system
-                // instructions, IR schema 47); x86-64 with the newest x86
-                // one (packed conversions, IR schema 48).
+                // Match the current x86-64 vector and independent carry semantics.
                 schema: if convention.x86() {
-                    crate::ir::X86_PACKED_CONVERT_IR_SCHEMA_VERSION
+                    crate::ir::X86_PACKED_IR_SCHEMA_VERSION
                 } else {
                     // Interleaved structures and signed register-offset
                     // loads (IR schema 60) over the system schema 47.
@@ -2238,7 +2236,8 @@ impl<'e, 'a> Run<'e, 'a> {
         if self.float {
             self.assumptions.push(
                 "Floating-point results are computed on the host's IEEE arithmetic with \
-                 round-to-nearest; NaN payloads may differ from the processor's."
+                 round-to-nearest. NaN payloads may differ from the processor's. \
+                 Floating-point exception flags are not fully simulated."
                     .to_owned(),
             );
         }

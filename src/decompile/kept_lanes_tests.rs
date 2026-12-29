@@ -148,7 +148,23 @@ fn what_is_read_stays_the_entry_value() {
         let code: Vec<&[u8]> = code.iter().copied().chain([RET]).collect();
         let [old, new] = texts(&x86("elf", &[(&code, &[])]));
         assert!(reads(&new, "xmm0"), "{code:x?} {new}");
-        assert_eq!(old, new, "{code:x?}");
+        // Only the inferred pointer declarations and matching accesses
+        // change. The upper-lane expression must still match exactly.
+        let mut expected = old;
+        for width in [64, 128] {
+            let cast = format!("*(uint{width}_t*)rsi");
+            if expected.contains(&cast) {
+                expected = expected
+                    .replace("uint64_t rsi", &format!("uint{width}_t *rsi"))
+                    .replace(&cast, "*rsi");
+            }
+        }
+        if expected.contains("*(uint32_t*)rdi") {
+            expected = expected
+                .replace("uint64_t rdi", "const uint32_t *rdi")
+                .replace("*(uint32_t*)rdi", "*rdi");
+        }
+        assert_eq!(expected, new, "{code:x?}");
     }
 }
 

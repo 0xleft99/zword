@@ -53,6 +53,12 @@ pub struct IndexRemapEvidence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SelectorProof {
+    /// Every value the constant arms can select. These are physical row
+    /// indices, so a hole must never be filled in by a consumer.
+    ConditionalSelection {
+        values: Vec<u32>,
+        definition_addresses: Vec<u64>,
+    },
     RegisterBound {
         compare_address: u64,
         bound_register: String,
@@ -196,7 +202,6 @@ pub(crate) fn infer_all(
     if !may_have_dispatch(graph) {
         return Vec::new();
     }
-    let unoptimized = forms.unoptimized;
     let prospero = allow_prospero && image.is_sectionless_prospero_elf();
     let pe_profile = if image.info.format == "pe" {
         pe_profile
@@ -207,6 +212,8 @@ pub(crate) fn infer_all(
     // The whole-function maps of the bounds proof, built once for every
     // guard candidate of this graph (P2-M7).
     let mut bounds_maps = None;
+    let mut callee_facts = None;
+    let mut probe = unguarded::pe_prefix::Probe::default();
     let mut found: Vec<Dispatch> = graph
         .blocks
         .iter()
@@ -226,22 +233,67 @@ pub(crate) fn infer_all(
                     true,
                 )
             {
-                return Some(dispatch);
+                // The fast reader has only the primary guard's register facts.
+                // If a second path enters the setup, meet the facts from both.
+                return Some(
+                    general::shared_pe_dispatch(image, graph, &dispatch, forms).unwrap_or(dispatch),
+                );
             }
             let facts = facts
                 .get_or_insert_with(|| general::Facts::compute(image, graph, prospero, pe_profile));
-            general::infer(
-                image,
-                graph,
-                facts,
-                block,
-                prospero,
-                pe_profile,
-                unoptimized,
-            )
-            .or_else(|| {
+            general::infer(image, graph, facts, block, prospero, pe_profile, forms).or_else(|| {
+                // In a loop the table address can reside in a temporary
+                // register across a call and be restored before the guard.
+                // Try the stricter whole-graph copy analysis only on a
+                // missing guarded dispatch. Keep existing proofs unchanged.
+                if forms.pe_x64_current
+                    && pe_profile == PeSwitchProfile::Bounds
+                    && branch.flow == "conditional_branch"
+                    && let Some(next) = branch.address.checked_add(u64::from(branch.size))
+                    && let Ok(slot) = graph.blocks.binary_search_by_key(&next, |b| b.start)
+                    && graph.blocks[slot]
+                        .instructions
+                        .last()
+                        .is_some_and(|r| r.flow == "indirect_branch")
+                {
+                    if let Some(table) = general::infer(
+                        image,
+                        graph,
+                        probe.copied_bases(graph),
+                        block,
+                        false,
+                        pe_profile,
+                        forms,
+                    ) {
+                        return Some(table);
+                    }
+                    // Only a single-entry guarded remap is eligible. Never
+                    // apply a callee proof to a prefix or unknown range.
+                    if graph.blocks[slot].instructions.iter().any(|r| {
+                        decode_any(r).is_some_and(|i| {
+                            i.code() == Code::Movzx_r32_rm8 && i.op1_kind() == OpKind::Memory
+                        })
+                    }) && let Some(facts) = callee_facts
+                        .get_or_insert_with(|| general::Facts::using_leaf_calls(image, graph))
+                        .as_ref()
+                        && let Some(table) =
+                            general::infer(image, graph, facts, block, false, pe_profile, forms)
+                        && table.evidence.index_remap.is_some()
+                        && table.evidence.alternate_guard_address.is_none()
+                        && table.evidence.selector_proof.is_none()
+                    {
+                        return Some(table);
+                    }
+                }
                 if pe_profile == PeSwitchProfile::Bounds {
-                    bounds::infer(image, graph, block, &mut bounds_maps, pe_unwind)
+                    bounds::infer(
+                        image,
+                        graph,
+                        block,
+                        &mut bounds_maps,
+                        pe_unwind,
+                        forms.pe_x64_current,
+                    )
                 } else {
                     None
                 }
@@ -284,16 +336,32 @@ pub(crate) fn infer_all(
             .collect();
         found.extend(shifted);
     }
+    if forms.pe_x64_current && image.info.format == "pe" {
+        for block in &graph.blocks {
+            if let Some(jump) = block.instructions.last()
+                && jump.flow == "indirect_branch"
+                && !found.iter().any(|known| known.jump_address == jump.address)
+                && let Some(dispatch) =
+                    unguarded::pe_prefix::infer(image, graph, block, pe_unwind, &mut probe)
+            {
+                found.push(dispatch);
+            }
+        }
+    }
     if forms.unguarded && matches!(image.info.format.as_str(), "elf" | "macho") && !prospero {
         // Last, so that a jump any other form resolves keeps the rows it
-        // proves.
+        // proves. Allocate the predecessor map only on a promising setup.
+        let mut choices = forms
+            .selected
+            .then(|| unguarded::selected::Prover::new(graph));
         for block in &graph.blocks {
             let Some(jump) = block.instructions.last() else {
                 continue;
             };
             if jump.flow == "indirect_branch"
                 && !found.iter().any(|known| known.jump_address == jump.address)
-                && let Some(dispatch) = unguarded::infer(image, graph, block, &mut facts)
+                && let Some(dispatch) =
+                    unguarded::infer(image, graph, block, &mut facts, choices.as_mut())
             {
                 found.push(dispatch);
             }
@@ -352,6 +420,14 @@ pub(crate) struct DispatchForms {
     /// `AnalysisProfile::Current` itself (one-function commands, sweeps
     /// v152 and v153).
     pub clamped: bool,
+    /// Finite choices for ARM64 and x86-64. Also require a static
+    /// segment base for masked x86-64 table loads in this profile.
+    pub selected: bool,
+    /// Current PE32+ x64 analysis, including shared remap guards and
+    /// individually verified relative rows without a proved index bound.
+    pub pe_x64_current: bool,
+    /// ELF A64 relative tables whose invariant address precedes the guard.
+    pub hoisted_a64: bool,
     /// A table with no guard before its jump whose selector a mask bounds,
     /// wherever the base of the table is set, every row the mask admits
     /// leading to a case of the function (`unguarded::infer`, a Rust
@@ -366,6 +442,7 @@ pub(crate) struct DispatchForms {
 
 #[path = "jump_table_bounds.rs"]
 mod bounds;
+pub(crate) use bounds::{ENCODING as PE_ROUNDED, check_shared as check_shared_rounded};
 #[path = "jump_table_constant.rs"]
 mod constant;
 #[path = "jump_table_general.rs"]
@@ -379,10 +456,17 @@ mod shifted;
 #[path = "jump_table_unguarded.rs"]
 mod unguarded;
 pub(crate) use general::{MAX_DISPATCH_INSTRUCTIONS, MAX_ENTRIES as MAX_GUARDED_ENTRIES};
+pub(crate) use general::{remap_call_bases, shared_entry, shared_pe_dispatch};
 pub use reentry::ReentryGuardEvidence;
 pub(crate) use remap::rows as remapped_rows;
+pub(crate) use unguarded::pe_prefix::{
+    ENCODING as PE_PREFIX, MAX as MAX_PE_PREFIX, OPEN as PE_PREFIX_OPEN, check as check_pe_prefix,
+    refreshed as refreshed_pe_prefix,
+};
 #[cfg(test)]
-pub(crate) use unguarded::tests::elf_fixture as unguarded_elf_fixture;
+pub(crate) use unguarded::tests::{
+    choice_fixture, choice_stores_fixture, elf_fixture as unguarded_elf_fixture, segmented_fixture,
+};
 
 #[cfg(test)]
 #[path = "../tests/fixtures/macho_fixups/builder.rs"]
@@ -390,6 +474,68 @@ mod macho_fixture_builder;
 #[cfg(test)]
 #[path = "jump_table_macho_tests.rs"]
 pub(crate) mod macho_tests;
+
+/// Raw API graphs may have no authenticating artifact. Match the cited
+/// definitions and original setup before lending the evidence to the HIR.
+/// The switch pass still checks the index, table bytes and every target.
+pub(crate) fn check_selections(
+    graph: &FunctionGraph,
+) -> impl FnMut(&crate::analysis::Block, &InstructionRecord, &JumpTableEvidence) -> bool {
+    let mut arm = crate::aarch64_jump_table::check_selections(graph);
+    let mut intel = unguarded::selected::Prover::new(graph);
+    let mut bases = None;
+    move |block, jump, evidence| {
+        if graph.format == "pe"
+            && graph.architecture == "x86_64"
+            && evidence.alternate_guard_address.is_some()
+        {
+            if evidence.encoding == bounds::ENCODING {
+                return bounds::check_shared(graph, block, jump, evidence).is_some();
+            }
+            return (evidence.index_remap.is_some()
+                || evidence.encoding == "x86_64_rip_relative_i32")
+                && shared_entry(graph, evidence).is_some_and(|(_, target)| target == block.start);
+        }
+        if evidence.encoding == PE_PREFIX {
+            return graph.format == "pe"
+                && unguarded::pe_prefix::check_with_bases(
+                    graph, block, jump, evidence, &mut bases,
+                );
+        }
+        let Some(SelectorProof::ConditionalSelection {
+            values,
+            definition_addresses,
+        }) = &evidence.selector_proof
+        else {
+            return true;
+        };
+        if !crate::analysis::takes_selected_tables(&graph.format, &graph.architecture)
+            || !(2..=64).contains(&values.len())
+            || values.len() != evidence.entries.len()
+            || definition_addresses.len() > 64
+            || definition_addresses.last() != Some(&evidence.guard_address)
+            || !evidence.assumptions.is_empty()
+        {
+            return false;
+        }
+        let checked = match graph.architecture.as_str() {
+            "aarch64" => arm(block, jump, evidence),
+            "x86_64" => intel.check(block, jump, evidence),
+            _ => false,
+        };
+        if !checked {
+            return false;
+        }
+        let mut destinations: Vec<_> = evidence
+            .entries
+            .iter()
+            .map(|row| row.target_address)
+            .collect();
+        destinations.sort_unstable();
+        destinations.dedup();
+        block.successors.as_slice() == destinations && jump.successors.as_slice() == destinations
+    }
+}
 
 /// The bytes of a guarded table. Compilers put the tables of Mach-O code into
 /// the code section, behind the function. They are read like those of a PE

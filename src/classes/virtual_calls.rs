@@ -3,7 +3,7 @@
 //! The decompiler's SSA values of the function are read (the same pipeline
 //! the data-flow tools run, in memory; nothing is stored). An indirect call
 //! is a virtual call when its target is `load(load(obj + o) + k)`: the
-//! object's vtable pointer at subobject offset `o`, slot `k / 8`. Frame
+//! object's vtable pointer at offset `o`, slot `k / sizeof(void*)`. Frame
 //! slots are followed from a load to the store that wrote them (unoptimised
 //! code keeps `this` on the stack), assuming, as the data-flow tools do,
 //! that a frame slot whose address is never taken is written only by the
@@ -609,10 +609,13 @@ impl<'a> Walk<'a> {
         let Op::Load { addr, mem } = self.op(table)? else {
             return None;
         };
-        if self.bits(table) != 64
+        let word = self.model.word() as i64;
+        let pointer = (8 * word) as u16;
+        if self.bits(table) != pointer
+            || self.bits(target) != pointer
             || slot < 0
-            || slot % 8 != 0
-            || slot >= 8 * super::MAX_SLOTS as i64
+            || slot % word != 0
+            || slot >= word * super::MAX_SLOTS as i64
         {
             return None;
         }
@@ -620,7 +623,7 @@ impl<'a> Walk<'a> {
         Some(VptrLoad {
             root,
             offset,
-            slot: (slot / 8) as usize,
+            slot: (slot / word) as usize,
             value: table,
             mem: *mem,
         })
@@ -642,7 +645,10 @@ impl<'a> Walk<'a> {
             match self.op(mem)? {
                 Op::Store { mem_in, addr, v } => {
                     let (root, offset) = self.object(*addr);
-                    if root == load.root && offset == load.offset && self.bits(*v) == 64 {
+                    if root == load.root
+                        && offset == load.offset
+                        && self.bits(*v) == self.bits(load.value)
+                    {
                         let table = *self.model.by_address.get(&self.constant(*v, 4)?)?;
                         return Some((
                             table,
@@ -827,7 +833,9 @@ impl<'a> Walk<'a> {
             if param == Some(1)
                 && let Some((class, this_offset)) = method_class
             {
-                found = Some((class, this_offset + offset, Basis::ThisOfMethod));
+                found = this_offset
+                    .checked_add(offset)
+                    .map(|at| (class, at, Basis::ThisOfMethod));
             }
             // 3b. `this` of a function that only a table without RTTI holds:
             // the call reads that same table.
@@ -853,15 +861,16 @@ impl<'a> Walk<'a> {
             if found.is_none()
                 && let (Some(index), Some(symbol)) = (param, symbol)
             {
-                let member = symbol
-                    .scope
-                    .as_deref()
-                    .is_some_and(|scope| self.model.class(scope).is_some());
-                let position = if member {
-                    index.checked_sub(2)
-                } else {
-                    index.checked_sub(1)
-                };
+                let position =
+                    if method_class.is_some() || symbol.is_const || symbol.structor.is_some() {
+                        index.checked_sub(2)
+                    } else if symbol.scope.is_some() {
+                        // A qualified non-const name alone cannot distinguish
+                        // a static or namespace function from an instance call.
+                        None
+                    } else {
+                        index.checked_sub(1)
+                    };
                 if let Some(spelled) = position.and_then(|p| symbol.params.get(p as usize))
                     && let Some(class) = pointee_class(spelled, self.model)
                 {
@@ -988,7 +997,7 @@ impl<'a> Walk<'a> {
     /// The class a method's `this` points into, and the subobject offset it
     /// points at: from the vtables that hold the function (the defining
     /// class is the one every other holder derives from), else from its
-    /// symbol's scope.
+    /// symbol's scope if the qualifiers independently establish membership.
     fn method_class(
         &self,
         entry: u64,
@@ -996,6 +1005,7 @@ impl<'a> Walk<'a> {
     ) -> Option<(usize, i64)> {
         if let Some(symbol) = symbol
             && symbol.structor.is_none()
+            && symbol.is_const
             && let Some(scope) = &symbol.scope
             && let Some(class) = self.model.class(scope)
         {

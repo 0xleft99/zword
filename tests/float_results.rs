@@ -532,17 +532,24 @@ fn a_number_read_behind_a_call_that_leaves_it_alone_is_no_result_of_that_call() 
         for (name, (answer, reasons)) in names.iter().zip(&answers) {
             let (_, context) = header(name, answer, reasons);
             let of_the_call = *name == "used_result";
-            let status = if of_the_call { "complete" } else { "partial" };
+            // On SysV x64, twice's value can be proven to survive count.
+            // The result must be captured *before* count, never from it.
+            let carried = *name == "used" && file == "over_a_call.x64";
+            let known = of_the_call || carried;
+            let status = if known { "complete" } else { "partial" };
             assert_eq!(answer["status"], status, "{file}: {context}");
             let unknown = |reason: &String| reason.ends_with("unknown values are read");
-            assert_eq!(
-                reasons.iter().any(unknown),
-                !of_the_call,
-                "{file}: {context}"
-            );
+            assert_eq!(reasons.iter().any(unknown), !known, "{file}: {context}");
             let named = context.contains("__result_");
-            assert_eq!(named, of_the_call, "{file}: {context}");
+            assert_eq!(named, known, "{file}: {context}");
             assert!(!named || context.contains(result), "{file}: {context}");
+            if carried {
+                let code = answer["pseudocode"].as_str().unwrap();
+                let saved = code.find(result).unwrap();
+                assert!(code.find("twice(").unwrap() < saved);
+                assert!(saved < code.find("count(").unwrap());
+                assert_eq!(code.matches("__result_").count(), 1);
+            }
         }
     }
 }

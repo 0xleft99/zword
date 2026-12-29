@@ -19,11 +19,12 @@
 //! - [`symbols`]: finding and matching a PE's PDB on local disk before a
 //!   decompile (symbol path, input directory; nothing is downloaded).
 //! - [`present`]: read-time application to `decompile`.
-//! - [`tools`], [`cli`]: the tools shared by the CLI and the MCP server.
+//! - [`tools`], `cli`: the tools shared by the CLI and the MCP server.
 
 pub mod builtin;
 pub mod c;
 pub(crate) mod call_arguments;
+#[cfg(zword_commands)]
 pub mod cli;
 pub mod debug;
 pub mod dwarf;

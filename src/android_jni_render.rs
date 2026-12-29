@@ -17,7 +17,10 @@ use crate::decompile::{
     origin::Basis,
     tokens::{EntityRef, Token, TokenKind},
 };
+use crate::ssa::SsaStatus;
 use crate::store::{self, AndroidJniBinding, FunctionPage};
+
+mod leaf;
 
 const MAX_LINES: usize = 128;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
@@ -50,6 +53,11 @@ pub enum JniLineOrigin {
     Native {
         native_line: usize,
     },
+    /// A checked scalar expression from a leaf, with DEX argument names and
+    /// casts that retain the original unsigned machine arithmetic.
+    TypedReturn {
+        native_line: usize,
+    },
     DiscardedReturnValue {
         native_line: usize,
     },
@@ -63,6 +71,8 @@ pub enum JniLineOrigin {
 pub struct JniLine {
     pub text: String,
     pub origin: JniLineOrigin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceSpan>,
     /// Original transfer instructions from the native line. This evidence
     /// applies to the calls, independently of how their arguments were inferred.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -93,6 +103,11 @@ pub struct AndroidJniRendering {
     pub runtime_resolution: RuntimeResolution,
     pub native_status: DecompilationStatus,
     pub native_ir_status: AnalysisStatus,
+    pub native_ssa_status: SsaStatus,
+    pub native_schema_version: u32,
+    pub native_unknown_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_issue: Option<crate::decompile::Unknown>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_confidence: Option<ConfidenceSummary>,
     pub type_source: JniTypeSource,
@@ -125,7 +140,7 @@ pub fn render(
     let (address, page) = read_bound_body(root, binary_id, candidate, native_artifact_id)?;
     let source = &declaration.method.method;
     let mut reply = AndroidJniRendering {
-        schema_version: 1,
+        schema_version: 2,
         status: AndroidJniRenderStatus::Unsupported,
         binding_id: binding
             .binding_id
@@ -138,6 +153,10 @@ pub fn render(
         runtime_resolution: binding.evidence.runtime_resolution,
         native_status: page.artifact.status,
         native_ir_status: page.artifact.ir_status,
+        native_ssa_status: page.artifact.ssa_status,
+        native_schema_version: page.artifact.schema_version,
+        native_unknown_count: page.artifact.unknown_count,
+        native_issue: None,
         native_confidence: page.artifact.confidence.clone(),
         type_source: JniTypeSource {
             dex_binary_id: binding.dex_member.binary_id.clone(),
@@ -171,24 +190,90 @@ pub fn render(
         );
         return Ok(reply);
     }
-    match rewrite(
-        &page.lines,
-        declaration,
-        candidate,
-        address,
-        &graph,
-        binding.evidence.android_ioctl.as_ref(),
-    ) {
+    // v11 predates call-site rows. The saved graph, not an empty list of
+    // rows in the text, must prove that none are needed.
+    let instructions = &graph.blocks[0].instructions;
+    if instructions.len() != page.artifact.coverage.recorded_instructions
+        || instructions.len() != page.artifact.coverage.rendered_instructions
+        || (page.artifact.schema_version
+            == crate::decompile::profile::NATIVE_DECOMPILATION_SCHEMA_VERSION
+            && (instructions.iter().any(|i| i.flow == "call")
+                || page.lines.iter().any(|line| !line.call_sites.is_empty())))
+    {
+        reply.diagnostic = Some("The native instruction coverage or call evidence is incomplete.");
+        return Ok(reply);
+    }
+    if page.artifact.status != DecompilationStatus::Complete || page.artifact.unknown_count != 0 {
+        // A single verified machine return has no floating-point expression
+        // to supply when the actual declaration is void. Keep the original
+        // issue and partial status visible to every reader.
+        if !bare_void_return(&graph, &page, declaration) {
+            reply.diagnostic = Some("The native body has unresolved diagnostics.");
+            return Ok(reply);
+        }
+        let mut issues = decomp_store::read_decompilation_diagnostics(
+            root,
+            binary_id,
+            address,
+            native_artifact_id,
+        )?;
+        if !matches!(issues.as_slice(), [issue] if issue.address == Some(address)
+            && issue.reason == crate::decompile::listing::issue_reason(
+                crate::decompile::hir::IssueKind::FloatReturnNotRendered))
+        {
+            reply.diagnostic = Some("The single return has a different native diagnostic.");
+            return Ok(reply);
+        }
+        reply.native_issue = issues.pop();
+    }
+    if declaration.return_type == "void"
+        && page.artifact.schema_version
+            == crate::decompile::profile::NATIVE_DECOMPILATION_SCHEMA_VERSION
+        && (instructions.len() != 1 || page.lines.len() != 2)
+    {
+        reply.diagnostic =
+            Some("This native schema supports only a bare return for void leaf functions.");
+        return Ok(reply);
+    }
+    let result = if declaration.return_type != "void"
+        || (page.lines.len() == 2 && matches!(candidate.abi.as_str(), "x86" | "armeabi-v7a"))
+    {
+        leaf::project(root, &page, declaration, candidate, address, &graph)?
+            .map(|lines| (lines, None))
+            .ok_or("The JNI leaf has an unsupported type, operand, return or ABI location.")
+    } else {
+        rewrite(
+            &page.lines,
+            declaration,
+            candidate,
+            address,
+            &graph,
+            binding.evidence.android_ioctl.as_ref(),
+        )
+    };
+    match result {
         Ok((lines, android_ioctl)) => {
             reply.android_ioctl = android_ioctl;
             let assumed = reply.native_confidence.as_ref().is_some_and(|confidence| {
                 confidence.abi_assumed_calls > 0
+                    || confidence.abi_result_assumptions > 0
                     || confidence.heuristic_arity_calls > 0
                     || confidence.alias_assumptions > 0
+                    || confidence.live_unknown_values > 0
+                    || confidence.unstructured_edges > 0
             });
-            reply.status = if reply.native_ir_status != AnalysisStatus::Complete || assumed {
+            reply.status = if binding.schema_version == 1 {
                 reply.diagnostic = Some(
-                    "The signature follows the DEX declaration. The body retains partial IR or native inference assumptions.",
+                    "Legacy binding without a checked initializer prototype. Resolve from the APK again before relying on the signature or inferred body.",
+                );
+                AndroidJniRenderStatus::Partial
+            } else if reply.native_status != DecompilationStatus::Complete
+                || reply.native_ir_status != AnalysisStatus::Complete
+                || reply.native_ssa_status != SsaStatus::Complete
+                || assumed
+            {
+                reply.diagnostic = Some(
+                    "The signature follows the DEX declaration. The body retains a native diagnostic, incomplete IR or SSA, or inference assumptions.",
                 );
                 AndroidJniRenderStatus::Partial
             } else {
@@ -233,25 +318,30 @@ fn supported_page(
 ) -> Result<(), &'static str> {
     let artifact = &page.artifact;
     if binding.evidence.status != BindingStatus::Complete
-        || declaration.return_type != "void"
-        || declaration.method.method.return_descriptor.value != "V"
+        || crate::android_jni::jni_type(&declaration.method.method.return_descriptor.value)
+            != Some(declaration.return_type.as_str())
     {
         return Err(
-            "Typed JNI rendering currently supports static declarations with a void return.",
+            "Typed JNI rendering requires a complete static match and an exact return descriptor.",
         );
     }
     if page.offset != 0 || page.next_offset.is_some() || page.lines.len() != artifact.line_count {
         return Err("The pinned native body exceeds the typed JNI rendering limit.");
     }
-    if artifact.status != DecompilationStatus::Complete
-        || artifact.unknown_count != 0
+    if !matches!(
+        artifact.status,
+        DecompilationStatus::Complete | DecompilationStatus::Partial
+    ) || artifact.unknown_count > 1
         || artifact.omitted_unknowns != 0
         || artifact.coverage.output_limited
         || artifact.coverage.rendered_opaque != 0
         || artifact.coverage.blocks != 1
         || artifact.coverage.recorded_instructions > MAX_INSTRUCTIONS
-        || artifact.schema_version
-            != crate::decompile::profile::CALL_SITE_DECOMPILATION_SCHEMA_VERSION
+        || !matches!(
+            artifact.schema_version,
+            crate::decompile::profile::NATIVE_DECOMPILATION_SCHEMA_VERSION
+                | crate::decompile::profile::CALL_SITE_DECOMPILATION_SCHEMA_VERSION
+        )
         || page.lines.iter().map(|line| line.text.len()).sum::<usize>() > MAX_TEXT_BYTES
     {
         return Err(
@@ -261,12 +351,90 @@ fn supported_page(
     Ok(())
 }
 
+fn bare_void_return(
+    graph: &FunctionPage,
+    page: &DecompilationPage,
+    declaration: &DeclaredSignature,
+) -> bool {
+    let [instruction] = graph.blocks[0].instructions.as_slice() else {
+        return false;
+    };
+    let [header, close] = page.lines.as_slice() else {
+        return false;
+    };
+    page.artifact.status == DecompilationStatus::Partial
+        && page.artifact.ir_status == AnalysisStatus::Complete
+        && page.artifact.ssa_status == SsaStatus::Partial
+        && page.artifact.unknown_count == 1
+        && declaration.return_type == "void"
+        && header.text.starts_with("void ")
+        && close.text == "}"
+        && close.source.as_ref().is_some_and(|source| {
+            source.address == instruction.address
+                && source.size == instruction.size
+                && source.bytes == instruction.bytes
+        })
+        && matches!(
+            (graph.architecture.as_str(), &*instruction.bytes.as_str()),
+            ("x86_64" | "i386", "c3") | ("aarch64", "c0035fd6") | ("arm", "7047" | "1eff2fe1")
+        )
+}
+
+fn verified_thumb(records: &[crate::analysis::InstructionRecord]) -> bool {
+    use crate::arm32::{self, ArmMode};
+    use crate::thumb_it::{ThumbItState, ThumbItStep};
+    use iced_x86::FlowControl;
+
+    let mut it = ThumbItState::default();
+    for (i, insn) in records.iter().enumerate() {
+        let bytes = insn.bytes.as_slice();
+        let decoded = arm32::decode_with_profile(
+            ArmMode::Thumb,
+            bytes,
+            insn.address,
+            arm32::DecodeProfile::Hints,
+        );
+        if decoded.len() != bytes.len() {
+            return false;
+        }
+        let ThumbItStep::Instruction {
+            slot,
+            flow,
+            it_start,
+        } = it.step(insn.address, bytes, decoded.flow())
+        else {
+            return false;
+        };
+        let expected = if i + 1 == records.len() {
+            Some(FlowControl::Return)
+        } else {
+            Some(FlowControl::Next)
+        };
+        if slot != insn.thumb_it || it_start != (insn.flow == "thumb_it") || flow != expected {
+            return false;
+        }
+    }
+    !it.active()
+}
+
 fn linear_export(graph: &FunctionPage, candidate: &NativeCandidate, address: u64) -> bool {
     let architecture = match candidate.abi.as_str() {
         "arm64-v8a" => "aarch64",
         "x86_64" => "x86_64",
+        "armeabi-v7a" => "arm",
+        "x86" => "i386",
         _ => return false,
     };
+    if architecture == "arm" {
+        let mode = match candidate.symbol_value.as_ref() {
+            Some(value) if value == &format!("0x{:x}", address | 1) => crate::arm32::ArmMode::Thumb,
+            None => crate::arm32::ArmMode::Arm,
+            _ => return false,
+        };
+        if graph.arm_mode != Some(mode) {
+            return false;
+        }
+    }
     let [block] = graph.blocks.as_slice() else {
         return false;
     };
@@ -286,7 +454,15 @@ fn linear_export(graph: &FunctionPage, candidate: &NativeCandidate, address: u64
         || !last.successors.is_empty()
         || earlier
             .iter()
-            .any(|instruction| !matches!(instruction.flow.as_str(), "next" | "call"))
+            .any(|instruction| !matches!(instruction.flow.as_str(), "next" | "call" | "thumb_it"))
+        || if graph.arm_mode == Some(crate::arm32::ArmMode::Thumb) {
+            !verified_thumb(&block.instructions)
+        } else {
+            block
+                .instructions
+                .iter()
+                .any(|i| i.flow == "thumb_it" || i.thumb_it.is_some())
+        }
         || candidate.entry_bytes.is_empty()
         || candidate.entry_bytes.len() > 16
     {
@@ -319,6 +495,27 @@ fn linear_export(graph: &FunctionPage, candidate: &NativeCandidate, address: u64
 fn token_text<'a>(line: &'a SourceLine, token: &Token) -> Option<&'a str> {
     let start = token.start as usize;
     line.text.get(start..start.checked_add(token.len as usize)?)
+}
+
+fn header_tokens<'a>(
+    header: &'a SourceLine,
+    candidate: &NativeCandidate,
+    address: u64,
+) -> Option<(&'a str, &'a [Token])> {
+    let [return_type, function, params @ ..] = header.tokens.as_slice() else {
+        return None;
+    };
+    if return_type.kind != TokenKind::Type
+        || return_type.start != 0
+        || function.kind != TokenKind::Function
+        || function.basis != Basis::Observed
+        || function.entity != Some(EntityRef::Address { address })
+        || token_text(header, function)? != candidate.symbol
+        || !header.call_sites.is_empty()
+    {
+        return None;
+    }
+    Some((token_text(header, return_type)?, params))
 }
 
 fn typed_header(
@@ -359,18 +556,8 @@ fn typed_header(
     if declaration.jni_signature != format!("void ({})", types.join(", ")) {
         return None;
     }
-    let [return_type, function, params @ ..] = header.tokens.as_slice() else {
-        return None;
-    };
-    let original_type = token_text(header, return_type)?;
-    if return_type.kind != TokenKind::Type
-        || !matches!(original_type, "uint64_t" | "void")
-        || function.kind != TokenKind::Function
-        || function.basis != Basis::Observed
-        || function.entity != Some(EntityRef::Address { address })
-        || token_text(header, function)? != candidate.symbol
-        || !header.call_sites.is_empty()
-    {
+    let (original_type, params) = header_tokens(header, candidate, address)?;
+    if !matches!(original_type, "uint64_t" | "void") {
         return None;
     }
     let original_params = generic_parameters(header, params, names)?;
@@ -701,6 +888,7 @@ fn rewrite(
         lines.push(JniLine {
             text,
             origin,
+            source: line.source.clone(),
             original_call_sites: line.call_sites.clone(),
         });
     }
@@ -894,6 +1082,31 @@ mod tests {
     }
 
     #[test]
+    fn a_thumb_leaf_must_reproduce_the_recorded_predicate_and_return() {
+        let mut rows: Vec<crate::analysis::InstructionRecord> =
+            serde_json::from_value(serde_json::json!([
+                {"address": 256, "size": 2, "bytes": "18bf", "text": "it ne",
+                    "flow": "thumb_it", "successors": [258]},
+                {"address": 258, "size": 2, "bytes": "0120", "text": "movs r0, 1",
+                    "flow": "next", "successors": [260],
+                    "thumb_it": {"origin": 256, "condition": 1, "last": true}},
+                {"address": 260, "size": 2, "bytes": "7047", "text": "bx lr",
+                    "flow": "return", "successors": []}
+            ]))
+            .unwrap();
+        assert!(verified_thumb(&rows));
+        assert!(!verified_thumb(&rows[1..]));
+        rows[1].thumb_it.as_mut().unwrap().condition = 0;
+        assert!(!verified_thumb(&rows));
+        rows[1].thumb_it.as_mut().unwrap().condition = 1;
+        rows[0].bytes = crate::analysis::RecordBytes::new(&[0x1c, 0xbf]);
+        assert!(
+            !verified_thumb(&rows),
+            "the return is now inside the predicate"
+        );
+    }
+
+    #[test]
     fn a_native_pin_cannot_be_selected_for_a_different_elf_or_entry() -> Result<()> {
         let scratch = fixtures::Scratch::new("jni-render-pin");
         let root = &scratch.0;
@@ -921,6 +1134,7 @@ mod tests {
         let mut candidate = NativeCandidate {
             abi: "x86_64".to_owned(),
             symbol: "main".to_owned(),
+            symbol_value: None,
             address: format!("0x{entry:x}"),
             size: 8,
             symbol_file_offset: 0,

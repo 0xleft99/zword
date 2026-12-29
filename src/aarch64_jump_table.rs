@@ -5,6 +5,15 @@ use crate::analysis::{Block, FunctionGraph, InstructionRecord};
 use crate::image::Image;
 use crate::jump_table::{Dispatch, JumpTableEntry, JumpTableEvidence};
 
+mod selected;
+pub(crate) use selected::{check_selections, infer_selected};
+mod hoisted;
+
+struct TableSources<'a> {
+    allow_frozen_absolute: bool,
+    hoisted: Option<hoisted::Bases<'a>>,
+}
+
 const MAX_ENTRIES: u32 = 128;
 const ABSOLUTE_ROW_BYTES: usize = 8;
 const NOP: u32 = 0xd503_201f;
@@ -81,6 +90,7 @@ pub(crate) fn infer_all(
     image: &Image,
     graph: &FunctionGraph,
     allow_frozen_absolute: bool,
+    allow_hoisted: bool,
 ) -> Vec<Dispatch> {
     if !matches!(image.info.format.as_str(), "elf" | "macho" | "pe")
         || image.info.architecture != "aarch64"
@@ -88,6 +98,10 @@ pub(crate) fn infer_all(
         return Vec::new();
     }
     let blocks = BlockLookup::new(&graph.blocks);
+    let sources = TableSources {
+        allow_frozen_absolute,
+        hoisted: (allow_hoisted && image.info.format == "elf").then(|| hoisted::Bases::new(graph)),
+    };
     graph
         .blocks
         .iter()
@@ -103,17 +117,7 @@ pub(crate) fn infer_all(
                 compare.address,
                 compare.address,
             )
-            .or_else(|| {
-                infer_general(
-                    image,
-                    graph,
-                    &blocks,
-                    before,
-                    compare,
-                    branch,
-                    allow_frozen_absolute,
-                )
-            })
+            .or_else(|| infer_general(image, graph, &blocks, before, compare, branch, &sources))
         })
         .collect()
 }
@@ -521,7 +525,7 @@ fn infer_general(
     before: &[InstructionRecord],
     compare_record: &InstructionRecord,
     branch_record: &InstructionRecord,
-    allow_frozen_absolute: bool,
+    sources: &TableSources<'_>,
 ) -> Option<Dispatch> {
     let compare_address = compare_record.address;
     let compare = word(compare_record, compare_address)?;
@@ -548,8 +552,170 @@ fn infer_general(
     if dispatch.instructions.len() > 12 {
         return None;
     }
+    let setup = decode_setup_with_bases(
+        &image.info.format,
+        &dispatch.instructions,
+        fallthrough,
+        selector,
+        wide || upper_half_is_zero(before, selector),
+        Some(limit),
+        sources.hoisted.as_ref(),
+    )?;
+    let Setup {
+        jump_address,
+        table_address,
+        row,
+        target_base,
+        width,
+        encoding_name,
+    } = setup;
+    let dispatch_end = jump_address.checked_add(4)?;
+    let valid_destination = |address: u64| {
+        address % 4 == 0
+            && !(compare_address..dispatch_end).contains(&address)
+            && image.is_executable_address(address)
+    };
+    if !valid_destination(default_address)
+        || target_base.is_some_and(|base| base % 4 != 0)
+        || table_address % width as u64 != 0
+    {
+        return None;
+    }
+    let size = count as usize * width;
+    let mut frozen_extent = None;
+    let (table_file_offset, bytes) = match image.read_static_dispatch_table(table_address, size) {
+        Ok(table) => table,
+        Err(_) if sources.allow_frozen_absolute && matches!(row, GeneralRow::Absolute) => {
+            let extent = verified_go_extent(image, graph.entry)?;
+            if compare_address < extent.start || dispatch_end > extent.end {
+                return None;
+            }
+            frozen_extent = Some(extent);
+            image
+                .read_verified_bounded_dispatch_table(table_address, size)
+                .ok()?
+        }
+        Err(_) => return None,
+    };
+    if bytes.len() != size {
+        return None;
+    }
+    let mut verified = BTreeSet::new();
+    if let Some(extent) = &frozen_extent {
+        verify_local_target(image, extent, &mut verified, default_address)?;
+    }
+    let mut entries = Vec::with_capacity(count as usize);
+    for (index, row) in bytes.chunks_exact(width).enumerate() {
+        let entry = setup.entry(table_file_offset, index, row)?;
+        let target_address = entry.target_address;
+        if !valid_destination(target_address) {
+            return None;
+        }
+        if let Some(extent) = &frozen_extent {
+            verify_local_target(image, extent, &mut verified, target_address)?;
+        }
+        entries.push(entry);
+    }
+    Some(Dispatch {
+        jump_address,
+        protected_start: compare_address.checked_add(4)?,
+        compare_address,
+        evidence: JumpTableEvidence {
+            encoding: encoding_name.to_owned(),
+            selector: format!("{}{selector}", if wide { "x" } else { "w" }),
+            guard_address,
+            alternate_guard_address: None,
+            index_remap: None,
+            selector_proof: None,
+            reentry_guards: Vec::new(),
+            default_address: Some(default_address),
+            table_address,
+            table_file_offset,
+            target_base,
+            entries,
+            assumptions: Vec::new(),
+        },
+    })
+}
+
+/// A single decoded table setup is shared by the bounds-check and
+/// conditional-selection readers. They prove the row domain independently.
+#[derive(Clone, Copy)]
+struct Setup {
+    jump_address: u64,
+    table_address: u64,
+    row: GeneralRow,
+    target_base: Option<u64>,
+    width: usize,
+    encoding_name: &'static str,
+}
+
+impl Setup {
+    fn entry(&self, table_file_offset: u64, index: usize, row: &[u8]) -> Option<JumpTableEntry> {
+        let target = match (row, self.target_base) {
+            ([low], Some(base)) => base.checked_add(u64::from(*low) * 4)?,
+            ([low, high], Some(base)) => {
+                base.checked_add(u64::from(u16::from_le_bytes([*low, *high])) * 4)?
+            }
+            ([a, b, c, d], Some(base)) => {
+                base.checked_add_signed(i64::from(i32::from_le_bytes([*a, *b, *c, *d])))?
+            }
+            (row, None) if row.len() == 8 => u64::from_le_bytes(row.try_into().ok()?),
+            _ => return None,
+        };
+        let row_offset = (index * self.width) as u64;
+        Some(JumpTableEntry {
+            index: index as u32,
+            entry_address: self.table_address.checked_add(row_offset)?,
+            file_offset: table_file_offset.checked_add(row_offset)?,
+            bytes: crate::analysis::hex(row),
+            target_address: target,
+        })
+    }
+}
+
+fn row_load(instruction: u32) -> Option<(GeneralRow, bool)> {
+    match instruction & 0xffe0_fc00 {
+        0x3860_4800 => Some((GeneralRow::Byte, true)), // LDRB Wt, [Xn, Wm, UXTW]
+        0x3860_6800 => Some((GeneralRow::Byte, false)), // LDRB Wt, [Xn, Xm]
+        0x7860_5800 => Some((GeneralRow::Half, true)), // LDRH Wt, [Xn, Wm, UXTW #1]
+        0x7860_7800 => Some((GeneralRow::Half, false)), // LDRH Wt, [Xn, Xm, LSL #1]
+        0xb8a0_7800 => Some((GeneralRow::Word, false)), // LDRSW Xt, [Xn, Xm, LSL #2]
+        0xf860_7800 => Some((GeneralRow::Absolute, false)), // LDR Xt, [Xn, Xm, LSL #3]
+        _ => None,
+    }
+}
+
+fn decode_setup(
+    format: &str,
+    records: &[InstructionRecord],
+    fallthrough: u64,
+    selector: usize,
+    selector64: bool,
+    clamp: Option<u32>,
+) -> Option<Setup> {
+    decode_setup_with_bases(
+        format,
+        records,
+        fallthrough,
+        selector,
+        selector64,
+        clamp,
+        None,
+    )
+}
+
+fn decode_setup_with_bases(
+    format: &str,
+    records: &[InstructionRecord],
+    fallthrough: u64,
+    selector: usize,
+    selector64: bool,
+    clamp: Option<u32>,
+    bases: Option<&hoisted::Bases<'_>>,
+) -> Option<Setup> {
     let mut registers = [Value::Unknown; 31];
-    registers[selector] = if wide || upper_half_is_zero(before, selector) {
+    registers[selector] = if selector64 {
         Value::Selector64
     } else {
         Value::Selector
@@ -560,7 +726,7 @@ fn infer_general(
     let mut loaded: Option<(u64, GeneralRow, usize)> = None;
     let mut computed: Option<(usize, u64)> = None;
     let mut jump = None;
-    let mut instructions = dispatch.instructions.iter().peekable();
+    let mut instructions = records.iter().peekable();
     while let Some(record) = instructions.next() {
         let instruction = word(record, address)?;
         let pc = address;
@@ -577,7 +743,9 @@ fn infer_general(
             continue;
         }
         // CMP Xs, #limit; CSEL Xs, Xs, XZR, LS clamps the selector.
-        if instruction == (0xf100_001f | (limit << 10) | ((selector as u32) << 5)) {
+        if let Some(limit) = clamp
+            && instruction == (0xf100_001f | (limit << 10) | ((selector as u32) << 5))
+        {
             let next = word(instructions.next()?, address)?;
             address = address.checked_add(4)?;
             let s = selector as u32;
@@ -587,7 +755,7 @@ fn infer_general(
             registers[selector] = Value::Selector64;
             continue;
         }
-        let relaxed_macho = image.info.format == "macho"
+        let relaxed_macho = format == "macho"
             && instruction & 0x9f00_0000 == 0x1000_0000
             && instructions.peek().and_then(|next| word(next, address)) == Some(NOP);
         if instruction & 0x9f00_0000 == 0x9000_0000 || instruction == NOP || relaxed_macho {
@@ -642,18 +810,15 @@ fn infer_general(
             registers[destination] = Value::ZeroExtendedSelector;
             continue;
         }
-        let row = match instruction & 0xffe0_fc00 {
-            0x3860_4800 => Some((GeneralRow::Byte, true)), // LDRB Wt, [Xn, Wm, UXTW]
-            0x3860_6800 => Some((GeneralRow::Byte, false)), // LDRB Wt, [Xn, Xm]
-            0x7860_5800 => Some((GeneralRow::Half, true)), // LDRH Wt, [Xn, Wm, UXTW #1]
-            0x7860_7800 => Some((GeneralRow::Half, false)), // LDRH Wt, [Xn, Xm, LSL #1]
-            0xb8a0_7800 => Some((GeneralRow::Word, false)), // LDRSW Xt, [Xn, Xm, LSL #2]
-            0xf860_7800 => Some((GeneralRow::Absolute, false)), // LDR Xt, [Xn, Xm, LSL #3]
-            _ => None,
-        };
+        let row = row_load(instruction);
         if let Some((row, uses_w)) = row {
-            let Value::Table(table_address) = registers[register(instruction >> 5)?] else {
-                return None;
+            let base = register(instruction >> 5)?;
+            let table_address = match registers[base] {
+                Value::Table(table) => table,
+                Value::Unknown if !table_setup && !matches!(row, GeneralRow::Absolute) => {
+                    bases?.at(pc, base)?
+                }
+                _ => return None,
             };
             let index = registers[register(instruction >> 16)?];
             let valid_index = if uses_w {
@@ -711,88 +876,13 @@ fn infer_general(
             (Some(base), width, name)
         }
     };
-    let dispatch_end = jump_address.checked_add(4)?;
-    let valid_destination = |address: u64| {
-        address % 4 == 0
-            && !(compare_address..dispatch_end).contains(&address)
-            && image.is_executable_address(address)
-    };
-    if !valid_destination(default_address)
-        || target_base.is_some_and(|base| base % 4 != 0)
-        || table_address % width as u64 != 0
-    {
-        return None;
-    }
-    let size = count as usize * width;
-    let mut frozen_extent = None;
-    let (table_file_offset, bytes) = match image.read_static_dispatch_table(table_address, size) {
-        Ok(table) => table,
-        Err(_) if allow_frozen_absolute && matches!(row, GeneralRow::Absolute) => {
-            let extent = verified_go_extent(image, graph.entry)?;
-            if compare_address < extent.start || dispatch_end > extent.end {
-                return None;
-            }
-            frozen_extent = Some(extent);
-            image
-                .read_verified_bounded_dispatch_table(table_address, size)
-                .ok()?
-        }
-        Err(_) => return None,
-    };
-    if bytes.len() != size {
-        return None;
-    }
-    let mut verified = BTreeSet::new();
-    if let Some(extent) = &frozen_extent {
-        verify_local_target(image, extent, &mut verified, default_address)?;
-    }
-    let mut entries = Vec::with_capacity(count as usize);
-    for (index, row) in bytes.chunks_exact(width).enumerate() {
-        let target_address = match (row, target_base) {
-            ([low], Some(base)) => base.checked_add(u64::from(*low) * 4)?,
-            ([low, high], Some(base)) => {
-                base.checked_add(u64::from(u16::from_le_bytes([*low, *high])) * 4)?
-            }
-            ([a, b, c, d], Some(base)) => {
-                base.checked_add_signed(i64::from(i32::from_le_bytes([*a, *b, *c, *d])))?
-            }
-            (row, None) if row.len() == 8 => u64::from_le_bytes(row.try_into().ok()?),
-            _ => return None,
-        };
-        if !valid_destination(target_address) {
-            return None;
-        }
-        if let Some(extent) = &frozen_extent {
-            verify_local_target(image, extent, &mut verified, target_address)?;
-        }
-        let row_offset = (index * width) as u64;
-        entries.push(JumpTableEntry {
-            index: index as u32,
-            entry_address: table_address.checked_add(row_offset)?,
-            file_offset: table_file_offset.checked_add(row_offset)?,
-            bytes: crate::analysis::hex(&row),
-            target_address,
-        });
-    }
-    Some(Dispatch {
+    Some(Setup {
         jump_address,
-        protected_start: compare_address.checked_add(4)?,
-        compare_address,
-        evidence: JumpTableEvidence {
-            encoding: encoding_name.to_owned(),
-            selector: format!("{}{selector}", if wide { "x" } else { "w" }),
-            guard_address,
-            alternate_guard_address: None,
-            index_remap: None,
-            selector_proof: None,
-            reentry_guards: Vec::new(),
-            default_address: Some(default_address),
-            table_address,
-            table_file_offset,
-            target_base,
-            entries,
-            assumptions: Vec::new(),
-        },
+        table_address,
+        row,
+        target_base,
+        width,
+        encoding_name,
     })
 }
 

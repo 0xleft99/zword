@@ -55,6 +55,38 @@ use super::origin::{Basis, InsnIx};
 use super::pipeline::GraphSideInfo;
 use crate::ir::CallConvention;
 
+/// With interprocedural register allocation an earlier result may reach a
+/// later call in XMM0, across a leaf which does not use it. Only restore
+/// the SSA edge for a proven, unchanged register. A declaration saying
+/// that the leaf takes or returns no floats is insufficient.
+pub(super) fn keep_xmm0_for_arguments(
+    ir: &mut crate::ir::FunctionIr,
+    sites: &super::xmm_results::Sites,
+    callees: &dyn CalleeSource,
+) {
+    if !sites
+        .declared
+        .values()
+        .chain(sites.needed.values())
+        .any(|mask| mask & 1 != 0)
+    {
+        return;
+    }
+    let convention = CallConvention::SysvAmd64;
+    let mut known = BTreeMap::new();
+    crate::callee_effects::keep_registers_across(ir, convention, &["xmm0"], |address| {
+        *known.entry(address).or_insert_with(|| {
+            callees
+                .vector_argument_reads(address, convention)
+                .is_some_and(|reads| {
+                    reads.kept
+                        && reads.result == FloatResult::No
+                        && (reads.read | reads.open) & 1 == 0
+                })
+        })
+    });
+}
+
 /// The integer registers after the first in which `convention` returns
 /// results, in order.
 ///

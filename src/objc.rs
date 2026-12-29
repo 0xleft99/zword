@@ -16,6 +16,7 @@
 //! inferred by discovery.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
@@ -33,7 +34,7 @@ pub const MAX_LIST_COUNT: u32 = 65_536;
 pub(crate) const MAX_LISTS_PER_LIST: u32 = 4096;
 /// Methods read in all.
 pub const MAX_TOTAL_METHODS: usize = 2_000_000;
-/// Ivar, property and protocol-list entries read across all records of one
+/// Ivar, property, protocol and method-group list entries across all records of one
 /// image. Each list is bounded (`MAX_LIST_COUNT`) and so is the number of
 /// records, but class records may share one `class_ro_t`, so 262,144
 /// records x 65,536 entries were read from a few megabytes. Only methods
@@ -41,6 +42,9 @@ pub const MAX_TOTAL_METHODS: usize = 2_000_000;
 /// frameworks hold tens of thousands of each. Entries past it are not
 /// read and the metadata is partial with a warning.
 pub const MAX_TOTAL_MEMBERS: usize = 2_000_000;
+/// Total work on expanded names, encodings, signatures and projected
+/// method labels. Shared string targets are charged on each use.
+pub const MAX_TOTAL_TEXT_BYTES: usize = 64 << 20;
 
 /// Totals for one [`parse_with_limits`] call.
 #[derive(Debug, Clone, Copy)]
@@ -286,6 +290,7 @@ struct Parser<'a> {
     pointers: &'a dyn PointerSource,
     total_methods: usize,
     total_members: usize,
+    text_left: Cell<Option<usize>>,
     limits: ParseLimits,
     class_names: HashMap<u64, Option<String>>,
     protocol_cache: HashMap<u64, Option<String>>,
@@ -330,6 +335,17 @@ pub fn method_name(
 }
 
 impl<'a> Parser<'a> {
+    fn keep_text(&self, bytes: usize) -> Option<()> {
+        let left = self.text_left.get()?.checked_sub(bytes.max(1));
+        self.text_left.set(left);
+        left.map(|_| ())
+    }
+
+    fn copy_text(&self, text: &str) -> Option<String> {
+        self.keep_text(text.len())?;
+        Some(text.to_owned())
+    }
+
     fn ptr(&self, address: u64) -> PtrRead {
         // Structures are read at fixed offsets from where they start, so a
         // slot or target in the top 64 KiB cannot hold one and would wrap.
@@ -344,6 +360,12 @@ impl<'a> Parser<'a> {
                     reason: format!("target {address:#x} is at the top of the address space"),
                 }
             }
+            PtrRead::Bind {
+                symbol: Some(ref name),
+                ..
+            } if self.keep_text(name.len()).is_none() => PtrRead::Failed {
+                reason: "Objective-C text byte limit reached".into(),
+            },
             other => other,
         }
     }
@@ -378,15 +400,24 @@ impl<'a> Parser<'a> {
 
     /// The string at `address`, in the image or in the shared cache around it.
     fn text(&self, address: u64) -> Option<String> {
+        self.text_left.get()?;
         match self.meta.c_string(address) {
-            Some(text) => Some(text.to_owned()),
-            None => self.pointers.string_outside(address),
+            Some(text) => self.copy_text(text),
+            None => self.outside_text(address),
         }
+    }
+
+    fn outside_text(&self, address: u64) -> Option<String> {
+        self.text_left.get()?;
+        let name = self.pointers.string_outside(address)?;
+        self.keep_text(name.len())?;
+        Some(name)
     }
 
     /// `length` bytes at `address`, in the image or in the shared cache around
     /// it.
     fn bytes(&self, address: u64, length: usize) -> Option<Cow<'a, [u8]>> {
+        address.checked_add(length as u64)?;
         match self.meta.bytes(address, length) {
             Some(bytes) => Some(Cow::Borrowed(bytes)),
             None => self.pointers.bytes_outside(address, length).map(Cow::Owned),
@@ -422,7 +453,7 @@ impl<'a> Parser<'a> {
             PtrRead::Bind { symbol, .. } => {
                 let symbol = symbol.unwrap_or_default();
                 ClassTarget::Imported {
-                    name: class_symbol_name(&symbol).map(str::to_owned),
+                    name: class_symbol_name(&symbol).and_then(|name| self.copy_text(name)),
                     symbol,
                 }
             }
@@ -442,7 +473,7 @@ impl<'a> Parser<'a> {
     /// The name of the class at `address`, read through its `class_ro_t`.
     fn class_name(&mut self, address: u64) -> Option<String> {
         if let Some(name) = self.class_names.get(&address) {
-            return name.clone();
+            return self.copy_text(name.as_deref()?);
         }
         let mut status = MetaStatus::Complete;
         let mut list = Vec::new();
@@ -501,7 +532,7 @@ impl<'a> Parser<'a> {
     fn method_list(
         &mut self,
         address: u64,
-        with_imps: bool,
+        owner_bytes: Option<usize>,
         problems: &mut Problems<'_>,
     ) -> (Vec<ObjcMethod>, bool) {
         let mut out = Vec::new();
@@ -546,8 +577,15 @@ impl<'a> Parser<'a> {
             return (out, relative);
         }
         for index in 0..u64::from(count) {
+            if self.text_left.get().is_none() {
+                problems.add("Objective-C method text byte limit reached".into());
+                break;
+            }
             if self.total_methods >= self.limits.total_methods {
                 self.warnings.insert("method limit reached".into());
+                problems.add(format!(
+                    "method list {address:#x} limited to {index} of {count} entries"
+                ));
                 break;
             }
             self.total_methods += 1;
@@ -572,7 +610,7 @@ impl<'a> Parser<'a> {
                         } else {
                             // Caches before direct selectors (iOS 14 and 15)
                             // reach the string itself.
-                            self.pointers.string_outside(target)
+                            self.outside_text(target)
                         }
                     })
                 };
@@ -581,7 +619,7 @@ impl<'a> Parser<'a> {
                     .and_then(|target| self.text(target));
                 let imp = self
                     .offset(entry + 8)
-                    .filter(|&offset| offset != 0 && with_imps)
+                    .filter(|&offset| offset != 0 && owner_bytes.is_some())
                     .and_then(|offset| (entry + 8).checked_add_signed(offset));
                 (selector, types, imp)
             } else {
@@ -591,7 +629,7 @@ impl<'a> Parser<'a> {
                     _ => None,
                 };
                 let imp = match self.ptr(entry + 16) {
-                    PtrRead::Target { address, .. } if with_imps => Some(address),
+                    PtrRead::Target { address, .. } if owner_bytes.is_some() => Some(address),
                     _ => None,
                 };
                 (selector, types, imp)
@@ -602,6 +640,16 @@ impl<'a> Parser<'a> {
                 ));
                 continue;
             };
+            // The index and callee lookup repeat the owner for every IMP.
+            // Charge here, before retaining the method, so exhaustion in a
+            // later list never drops an earlier, already accounted prefix.
+            if imp.is_some()
+                && let Some(len) = owner_bytes
+                && self.keep_text(len + 4).is_none()
+            {
+                problems.add("Objective-C method label text byte limit reached".into());
+                break;
+            }
             out.push(ObjcMethod {
                 selector,
                 types,
@@ -613,10 +661,14 @@ impl<'a> Parser<'a> {
         (out, relative)
     }
 
-    fn sign_methods(methods: &mut [ObjcMethod], class_method: bool) {
+    fn sign_methods(&self, methods: &mut [ObjcMethod], class_method: bool) {
         for method in methods {
             method.signature = method.types.as_deref().and_then(|types| {
-                objc_types::method_signature(class_method, &method.selector, types)
+                self.text_left.get()?;
+                let signature =
+                    objc_types::method_signature(class_method, &method.selector, types)?;
+                self.keep_text(signature.len())?;
+                Some(signature)
             });
         }
     }
@@ -624,15 +676,15 @@ impl<'a> Parser<'a> {
     fn methods_at(
         &mut self,
         slot: u64,
-        with_imps: bool,
+        owner_bytes: Option<usize>,
         class_method: bool,
         problems: &mut Problems<'_>,
     ) -> (Vec<ObjcMethod>, bool) {
         let Some(list) = self.local(slot, "method list", problems) else {
             return (Vec::new(), false);
         };
-        let (mut methods, relative) = self.method_list(list, with_imps, problems);
-        Self::sign_methods(&mut methods, class_method);
+        let (mut methods, relative) = self.method_list(list, owner_bytes, problems);
+        self.sign_methods(&mut methods, class_method);
         (methods, relative)
     }
 
@@ -647,6 +699,7 @@ impl<'a> Parser<'a> {
     fn class_methods_at(
         &mut self,
         slot: u64,
+        owner_bytes: usize,
         class_method: bool,
         others: &mut usize,
         problems: &mut Problems<'_>,
@@ -656,7 +709,7 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         let Some(lists) = lists else {
-            return self.methods_at(slot, true, class_method, problems);
+            return self.methods_at(slot, Some(owner_bytes), class_method, problems);
         };
         let (mut methods, mut relative) = (Vec::new(), false);
         for list in lists {
@@ -665,25 +718,38 @@ impl<'a> Parser<'a> {
                 continue;
             }
             // An empty one carries no entry size.
+            if list.checked_add(8).is_none() {
+                problems.add("method list header address overflows".into());
+                continue;
+            }
             if self.u32(list + 4) == Some(0) {
                 continue;
             }
-            let (own, is_relative) = self.method_list(list, true, problems);
+            let (own, is_relative) = self.method_list(list, Some(owner_bytes), problems);
             methods.extend(own);
             relative |= is_relative;
         }
-        Self::sign_methods(&mut methods, class_method);
+        self.sign_methods(&mut methods, class_method);
         (methods, relative)
     }
 
     /// The addresses in the list of lists at `address`: its entry size and
     /// count, then for each list the number of its image in the low 16 bits
     /// and its distance from the entry in the others.
-    fn lists_at(&self, address: u64) -> Option<Vec<u64>> {
+    fn lists_at(&mut self, address: u64) -> Option<Vec<u64>> {
         let (entsize, count) = (self.u32(address)?, self.u32(address + 4)?);
         if entsize != 8 || count > MAX_LISTS_PER_LIST {
             return None;
         }
+        // Repeated owners can share one list of lists even if every
+        // referenced list is empty. Bound that work independently of IMPs.
+        let remaining = self.limits.total_members.saturating_sub(self.total_members);
+        if count as usize > remaining {
+            self.warnings
+                .insert("Objective-C method list group entry limit reached".into());
+            return None;
+        }
+        self.total_members += count as usize;
         (0..u64::from(count))
             .map(|index| {
                 let entry = address + 8 + index * 8;
@@ -788,7 +854,7 @@ impl<'a> Parser<'a> {
 
     fn protocol_name(&mut self, address: u64) -> Option<String> {
         if let Some(name) = self.protocol_cache.get(&address) {
-            return name.clone();
+            return self.copy_text(name.as_deref()?);
         }
         let name = match self.ptr(address + 8) {
             PtrRead::Target { address, .. } => self.text(address),
@@ -883,8 +949,9 @@ impl<'a> Parser<'a> {
                 }
                 class.name = self.string_at(ro + 24, "class name", &mut problems);
                 let mut others = 0;
+                let owner = class.name.as_ref().map_or(1, String::len);
                 let (instance, relative) =
-                    self.class_methods_at(ro + 32, false, &mut others, &mut problems);
+                    self.class_methods_at(ro + 32, owner, false, &mut others, &mut problems);
                 class.methods.instance = instance;
                 class.relative_methods = relative;
                 class.protocols = self.protocol_list(ro + 40, &mut problems);
@@ -908,6 +975,7 @@ impl<'a> Parser<'a> {
                                 } else {
                                     let (methods, _) = self.class_methods_at(
                                         meta_ro + 32,
+                                        owner,
                                         true,
                                         &mut others,
                                         &mut problems,
@@ -964,9 +1032,14 @@ impl<'a> Parser<'a> {
             } else {
                 category.name = self.string_at(address, "category name", &mut problems);
                 category.class = self.class_target(address + 8);
-                category.methods.instance =
-                    self.methods_at(address + 16, true, false, &mut problems).0;
-                category.methods.class = self.methods_at(address + 24, true, true, &mut problems).0;
+                let owner = category.class.name().map_or(1, str::len)
+                    + category.name.as_ref().map_or(0, |n| n.len() + 2);
+                category.methods.instance = self
+                    .methods_at(address + 16, Some(owner), false, &mut problems)
+                    .0;
+                category.methods.class = self
+                    .methods_at(address + 24, Some(owner), true, &mut problems)
+                    .0;
                 category.protocols = self.protocol_list(address + 32, &mut problems);
                 category.properties = self.properties_at(address + 40, &mut problems);
                 if self.category_class_properties {
@@ -1007,13 +1080,13 @@ impl<'a> Parser<'a> {
                 protocol.name = self.string_at(address + 8, "protocol name", &mut problems);
                 protocol.protocols = self.protocol_list(address + 16, &mut problems);
                 protocol.required.instance =
-                    self.methods_at(address + 24, false, false, &mut problems).0;
+                    self.methods_at(address + 24, None, false, &mut problems).0;
                 protocol.required.class =
-                    self.methods_at(address + 32, false, true, &mut problems).0;
+                    self.methods_at(address + 32, None, true, &mut problems).0;
                 protocol.optional.instance =
-                    self.methods_at(address + 40, false, false, &mut problems).0;
+                    self.methods_at(address + 40, None, false, &mut problems).0;
                 protocol.optional.class =
-                    self.methods_at(address + 48, false, true, &mut problems).0;
+                    self.methods_at(address + 48, None, true, &mut problems).0;
                 protocol.properties = self.properties_at(address + 56, &mut problems);
                 protocol.flags = self.u32(address + 68).unwrap_or(0);
                 // objc4 protocol_t stores a pointer to an array of type
@@ -1078,7 +1151,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Slots of a pointer list section, bounded.
-    fn slots(&mut self, name: &str) -> Vec<u64> {
+    fn slots(&mut self, name: &str, limit: usize) -> Vec<u64> {
         let mut out = Vec::new();
         for section in self.meta.sections_named(name) {
             if section.data.is_none() {
@@ -1086,13 +1159,22 @@ impl<'a> Parser<'a> {
                     .insert(format!("{} was not read", section.name));
                 continue;
             }
+            if !section.size.is_multiple_of(8) {
+                self.warnings
+                    .insert(format!("{name} ends with an incomplete pointer"));
+            }
             let count = section.size / 8;
             for index in 0..count {
-                if out.len() >= MAX_LIST_ENTRIES.max(MAX_REFS) {
+                if out.len() >= limit {
                     self.warnings.insert(format!("{name} entry limit reached"));
                     return out;
                 }
-                out.push(section.address + index * 8);
+                let Some(slot) = section.address.checked_add(index * 8) else {
+                    self.warnings
+                        .insert(format!("{name} slot address overflows"));
+                    break;
+                };
+                out.push(slot);
             }
         }
         out
@@ -1100,7 +1182,7 @@ impl<'a> Parser<'a> {
 
     fn list_entries(&mut self, name: &str) -> Vec<u64> {
         let mut out = Vec::new();
-        for slot in self.slots(name) {
+        for slot in self.slots(name, MAX_REFS) {
             if out.len() >= MAX_LIST_ENTRIES {
                 self.warnings.insert(format!("{name} entry limit reached"));
                 break;
@@ -1108,11 +1190,12 @@ impl<'a> Parser<'a> {
             match self.ptr(slot) {
                 PtrRead::Target { address, .. } => out.push(address),
                 PtrRead::Null => {}
-                other => {
+                other if self.warnings.len() < 64 => {
                     self.warnings.insert(format!(
                         "{name} slot {slot:#x} is not an image pointer: {other:?}"
                     ));
                 }
+                _ => {}
             }
         }
         out
@@ -1180,23 +1263,30 @@ pub(crate) fn recognize_selector_thunk(
 /// the selector from a selector reference into the selector register
 /// (`adrp x1` + `ldr x1` on arm64, `mov rsi, [rip+disp]` on x86-64).
 pub fn decode_stubs(meta: &MachoMeta) -> Vec<(u64, u64)> {
+    decode_stubs_limited(meta, MAX_REFS).0
+}
+
+// Look one match past the cap to distinguish a full list from a cut one.
+// Do not copy all section words or collect the rest before truncation.
+fn decode_stubs_limited(meta: &MachoMeta, limit: usize) -> (Vec<(u64, u64)>, bool) {
     let mut out = Vec::new();
     for section in meta.sections_named("__objc_stubs") {
         let Some(data) = section.data.as_ref() else {
             continue;
         };
         if meta.is_arm64() {
-            let words: Vec<u32> = data
-                .chunks_exact(4)
-                .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4])))
-                .collect();
-            for index in 0..words.len().saturating_sub(1) {
-                let (adrp, ldr) = (words[index], words[index + 1]);
+            for (index, pair) in data.as_chunks::<4>().0.windows(2).enumerate() {
+                let (adrp, ldr) = (u32::from_le_bytes(pair[0]), u32::from_le_bytes(pair[1]));
                 // adrp x1, page ; ldr x1, [x1, #off]
                 if adrp & 0x9f00_001f != 0x9000_0001 || ldr & 0xffc0_03ff != 0xf940_0021 {
                     continue;
                 }
-                let pc = section.address + index as u64 * 4;
+                if out.len() == limit {
+                    return (out, true);
+                }
+                let Some(pc) = section.address.checked_add(index as u64 * 4) else {
+                    break;
+                };
                 let immlo = u64::from((adrp >> 29) & 3);
                 let immhi = u64::from((adrp >> 5) & 0x7_ffff);
                 let imm = ((((immhi << 2) | immlo) << 43) as i64) >> 43;
@@ -1210,20 +1300,21 @@ pub fn decode_stubs(meta: &MachoMeta) -> Vec<(u64, u64)> {
                 if data[at..at + 3] == [0x48, 0x8b, 0x35] {
                     let disp =
                         i32::from_le_bytes(data[at + 3..at + 7].try_into().unwrap_or([0; 4]));
-                    let pc = section.address + at as u64;
-                    out.push((pc, (pc + 7).wrapping_add_signed(i64::from(disp))));
+                    if out.len() == limit {
+                        return (out, true);
+                    }
+                    let Some(pc) = section.address.checked_add(at as u64) else {
+                        break;
+                    };
+                    out.push((pc, pc.wrapping_add(7).wrapping_add_signed(i64::from(disp))));
                     at += 7;
                 } else {
                     at += 1;
                 }
             }
         }
-        if out.len() > MAX_REFS {
-            out.truncate(MAX_REFS);
-            break;
-        }
     }
-    out
+    (out, false)
 }
 
 /// Read the Objective-C metadata of `meta` with `pointers`.
@@ -1253,32 +1344,58 @@ pub fn parse_with_limits(
         "__objc_classrefs",
         "__objc_superrefs",
     ] {
-        let declared: u64 = meta
-            .sections_named(name)
-            .map(|section| section.size / 8)
-            .sum();
-        if meta.section(name).is_some() {
-            out.declared.insert(name.to_owned(), declared);
+        for section in meta.sections_named(name) {
+            let total = out.declared.entry(name.to_owned()).or_default();
+            let count = section.size / 8;
+            match total.checked_add(count) {
+                Some(sum) => *total = sum,
+                None => {
+                    *total = u64::MAX;
+                    if out.warnings.len() < 16 {
+                        out.warnings
+                            .push(format!("{name} declared entry total overflows"));
+                    }
+                }
+            }
         }
     }
-    if let Some(info) = meta.section("__objc_imageinfo")
-        && let (Some(version), Some(flags)) = (meta.u32(info.address), meta.u32(info.address + 4))
-    {
-        out.image_info = Some(ImageInfo {
-            version,
-            flags,
-            swift_unstable_version: (flags >> 8) as u8,
-            swift_stable_version: (flags >> 16) as u8,
-        });
+    if let Some(info) = meta.section("__objc_imageinfo") {
+        if info.size >= 8
+            && let Some(bytes) = meta.bytes(info.address, 8)
+        {
+            let version = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            let flags = u32::from_le_bytes(bytes[4..].try_into().unwrap());
+            out.image_info = Some(ImageInfo {
+                version,
+                flags,
+                swift_unstable_version: (flags >> 8) as u8,
+                swift_stable_version: (flags >> 16) as u8,
+            });
+        } else {
+            out.warnings
+                .push("__objc_imageinfo is not readable in full".into());
+        }
     }
-    if out.declared.is_empty() && out.image_info.is_none() && meta.section("__objc_stubs").is_none()
+    if meta
+        .sections_named("__objc_stubs")
+        .any(|s| s.size != 0 && s.data.is_none())
+    {
+        out.warnings.push("__objc_stubs was not read".into());
+    }
+    if out.declared.is_empty()
+        && meta.section("__objc_imageinfo").is_none()
+        && meta.section("__objc_stubs").is_none()
     {
         out.status = None;
         return out;
     }
+    let (stubs, stubs_cut) = decode_stubs_limited(meta, MAX_REFS);
+    if stubs_cut {
+        out.warnings.push("__objc_stubs entry limit reached".into());
+    }
     if pointers.describe() == crate::macho_meta::CHAINED_FIXUPS_UNSUPPORTED {
         // Only the observed section facts and stub addresses are reported.
-        out.stubs = decode_stubs(meta)
+        out.stubs = stubs
             .into_iter()
             .map(|(address, selref)| ObjcStub {
                 address,
@@ -1286,7 +1403,9 @@ pub fn parse_with_limits(
                 selector: None,
             })
             .collect();
-        out.warnings = vec![crate::macho_meta::CHAINED_FIXUPS_UNSUPPORTED.to_owned()];
+        out.warnings
+            .push(crate::macho_meta::CHAINED_FIXUPS_UNSUPPORTED.to_owned());
+        out.warnings.extend(meta.warnings.iter().take(16).cloned());
         out.status = Some(MetaStatus::Unsupported);
         return out;
     }
@@ -1295,6 +1414,7 @@ pub fn parse_with_limits(
         pointers,
         total_methods: 0,
         total_members: 0,
+        text_left: Cell::new(Some(MAX_TOTAL_TEXT_BYTES)),
         limits,
         class_names: HashMap::new(),
         protocol_cache: HashMap::new(),
@@ -1332,7 +1452,7 @@ pub fn parse_with_limits(
             out.protocols.push(protocol);
         }
     }
-    for slot in parser.slots("__objc_selrefs") {
+    for slot in parser.slots("__objc_selrefs", MAX_REFS) {
         match parser.ptr(slot) {
             PtrRead::Target { address, .. } => match parser.text(address) {
                 Some(selector) => {
@@ -1345,16 +1465,22 @@ pub fn parse_with_limits(
                 }
             },
             PtrRead::Null => {}
-            other => {
+            other if parser.warnings.len() < 64 => {
                 parser
                     .warnings
                     .insert(format!("selector reference {slot:#x}: {other:?}"));
             }
+            _ => {}
         }
     }
     for (name, into) in [("__objc_classrefs", 0), ("__objc_superrefs", 1)] {
-        for slot in parser.slots(name).into_iter().take(limits.class_references) {
+        for slot in parser.slots(name, limits.class_references.min(MAX_REFS)) {
             let target = parser.class_target(slot);
+            if matches!(&target, ClassTarget::Unresolved { .. }) {
+                parser
+                    .warnings
+                    .insert(format!("{name} contains unresolved class pointers"));
+            }
             let row = ClassRef { slot, target };
             if into == 0 {
                 out.classrefs.push(row);
@@ -1363,21 +1489,29 @@ pub fn parse_with_limits(
             }
         }
     }
-    for (address, selref) in decode_stubs(meta) {
-        let selector = out.selrefs.get(&selref).cloned().or_else(|| {
-            parser
-                .ptr(selref)
-                .target()
-                .and_then(|target| parser.text(target))
-        });
+    for (address, selref) in stubs {
+        let selector = out
+            .selrefs
+            .get(&selref)
+            .and_then(|s| parser.copy_text(s))
+            .or_else(|| {
+                parser
+                    .ptr(selref)
+                    .target()
+                    .and_then(|target| parser.text(target))
+            });
         out.stubs.push(ObjcStub {
             address,
             selref,
             selector,
         });
     }
-    let declared_classes = out.declared.get("__objc_classlist").copied().unwrap_or(0)
-        + out.declared.get("__objc_nlclslist").copied().unwrap_or(0);
+    let declared_classes = out
+        .declared
+        .get("__objc_classlist")
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(out.declared.get("__objc_nlclslist").copied().unwrap_or(0));
     if (out.classes.len() as u64) < declared_classes.min(MAX_LIST_ENTRIES as u64) {
         // Duplicates in nlclslist are expected; missing classes are not.
         let distinct: BTreeSet<_> = out.classes.iter().map(|class| class.address).collect();
@@ -1385,13 +1519,17 @@ pub fn parse_with_limits(
             status = status.worst(MetaStatus::Partial);
         }
     }
-    if !parser.warnings.is_empty() {
+    if parser.text_left.get().is_none() {
+        out.warnings
+            .push("Objective-C text byte limit reached".into());
+    }
+    if !parser.warnings.is_empty() || !out.warnings.is_empty() {
         status = status.worst(MetaStatus::Partial);
     }
     if pointers.describe() == crate::macho_meta::CHAINED_FIXUPS_UNSUPPORTED {
         status = MetaStatus::Unsupported;
     }
-    out.warnings = parser.warnings.into_iter().take(64).collect();
+    out.warnings.extend(parser.warnings.into_iter().take(64));
     out.warnings.extend(meta.warnings.iter().take(16).cloned());
     out.status = Some(status);
     out

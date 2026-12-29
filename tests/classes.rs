@@ -310,6 +310,63 @@ fn declaration(store: &Path, path: &str, name: &str) -> (String, Value) {
     (header.to_owned(), answer["classes"]["signature"].clone())
 }
 
+/// Vary only the symbol spellings in copies of our own fixtures. The
+/// vtables, relocations, addresses and instructions remain unchanged.
+#[test]
+fn nonconst_methods_need_a_slot_before_their_object_is_typed() {
+    let scratch = fixtures::Scratch::new("classes-nonconst");
+    let store = scratch.0.join("store");
+    for (file, prefix, receiver, arg) in [
+        ("hier-gcc-O2", "", "rdi", "rsi"),
+        ("hier-macho-O2.dylib", "_", "x0", "x1"),
+    ] {
+        let mut data = std::fs::read(fixture(file)).unwrap();
+        for (old, new) in [
+            ("_ZNK6Animal8describeEi", "_ZN6Animal9describe2Ei"),
+            ("_Z16make_and_use_dogi", "_ZN6Animal8from_intEi"),
+            ("_Z10use_animalPK6Animal", "_ZN6Animal9not_a_vfnEv\0"),
+        ] {
+            assert_eq!(old.len(), new.len());
+            let mut count = 0;
+            while let Some(at) = data.windows(old.len()).position(|s| s == old.as_bytes()) {
+                data[at..at + old.len()].copy_from_slice(new.as_bytes());
+                count += 1;
+            }
+            assert!(count > 0, "{old}");
+        }
+        let path = scratch.0.join(file);
+        std::fs::write(&path, data).unwrap();
+        let path = path.to_str().unwrap();
+        let name = format!("{prefix}_ZN6Animal9describe2Ei");
+        let (header, signature) = declaration(&store, path, &name);
+        assert_eq!(
+            header,
+            format!("uint32_t Animal::describe2(Animal* {receiver}, int {arg}) {{")
+        );
+        let first = &signature["parameters"][0];
+        assert_eq!(first["implicit_object"], true, "{signature}");
+        let evidence = &first["object_evidence"];
+        assert_eq!(evidence["kind"], "vtable_slot");
+        assert!(
+            evidence["address_point"]
+                .as_str()
+                .unwrap()
+                .starts_with("0x")
+        );
+        assert_eq!(evidence["slot"], 5, "{signature}");
+        assert_eq!(declaration(&store, path, &name), (header, signature));
+        let plain = zword(&store, &["decompile", path, &name, "--no-classes"]);
+        assert!(!plain["pseudocode"].as_str().unwrap().contains("Animal*"));
+        for other in ["_ZN6Animal8from_intEi", "_ZN6Animal9not_a_vfnEv"] {
+            let (text, signature) = declaration(&store, path, &format!("{prefix}{other}"));
+            assert!(
+                signature.is_null() && !text.contains("Animal*"),
+                "{text} {signature}"
+            );
+        }
+    }
+}
+
 /// Declarations against the authored source `tests/fixtures/classes/hier.cpp`.
 /// The symbol gives parameter types; a result is narrowed only where every
 /// return shows a zero-extended 32-bit value, and is never given a sign.
@@ -350,12 +407,12 @@ fn declarations_take_parameter_types_from_the_own_symbol() {
             "uint32_t Animal::describe(Animal const* rdi, int rsi) {",
             "uint32_t Animal::describe(Animal const* x0, int x1) {",
         ),
-        // void *operator new(zw_size n). An ELF x86-64 function prints its
-        // decoded name (profile bit 98); other images keep the table's.
+        // void *operator new(zw_size n). Both formats use the full
+        // decoded name. The ABI still determines the register.
         (
             "_Znwm",
             "uint64_t operator_new(unsigned long rdi) {",
-            "uint64_t _Znwm(unsigned long x0) {",
+            "uint64_t operator_new(unsigned long x0) {",
         ),
     ];
     for (fixture_name, column) in [("hier-gcc-O2", 0), ("hier-macho-O2.dylib", 1)] {

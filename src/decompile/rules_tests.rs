@@ -56,6 +56,7 @@ impl Sketch {
                 function_ends: Vec::new(),
                 memory_orders: Vec::new(),
                 explicit_returns: false,
+                copied_unknown_returns: false,
                 upper_part_dropped: false,
                 explicit_entry_returns: false,
                 shared_result: false,
@@ -65,6 +66,8 @@ impl Sketch {
                 result_declared: false,
                 integer_left: None,
                 float_result_jump: None,
+                aapcs64_integer_use: None,
+                aapcs64_loop_v0: None,
                 float_result_left: None,
                 narrow_result: None,
                 late_float_results: false,
@@ -73,6 +76,7 @@ impl Sketch {
                 float_result_calls: None,
                 result_of_pointer: None,
                 pair_high_first: false,
+                observed_rdx: None,
                 float_leftover: None,
                 integer_beside: false,
                 result_in_d0: None,
@@ -80,8 +84,11 @@ impl Sketch {
                 float_tails: Vec::new(),
                 float_handed: Vec::new(),
                 joined_lanes: false,
+                packed_v0_return: false,
+                packed_xmm0_return: false,
                 void_leftovers: Vec::new(),
                 device_memory: false,
+                mcs51_memory: false,
                 leftovers: None,
                 made_room: Vec::new(),
             },
@@ -1487,6 +1494,57 @@ fn flag_cases() -> Vec<Case> {
             }
         }
     }
+    for (rule, op, codes) in [
+        (
+            FlagRule::X86Add,
+            BinaryOp::Add,
+            &[
+                X86Cc::O,
+                X86Cc::No,
+                X86Cc::L,
+                X86Cc::Le,
+                X86Cc::Ge,
+                X86Cc::G,
+            ][..],
+        ),
+        (
+            FlagRule::X86Subtract,
+            BinaryOp::Subtract,
+            &[X86Cc::O, X86Cc::No][..],
+        ),
+    ] {
+        for code in codes.iter().copied().map(Some).chain([None]) {
+            for left in [false, true] {
+                let rule_id = if code.is_some() {
+                    COND_X64_BOUNDARY
+                } else {
+                    FLAG_X64_OVERFLOW
+                };
+                cases.push(case(
+                    rule_id,
+                    format!("{rule:?} {code:?} constant on left {left}"),
+                    1,
+                    move |s, bits, constants| {
+                        let x = s.int(bits);
+                        let k = s.k(constants[0], bits);
+                        let (a, b) = if left { (k, x) } else { (x, k) };
+                        let flags = s.flag_tuple(rule, op, a, b, None, bits);
+                        let read = match code {
+                            Some(cc) => Op::Cond {
+                                cc: CondCode::X86(cc),
+                                flags,
+                            },
+                            None => Op::FlagBit {
+                                which: Flag::Overflow,
+                                flags,
+                            },
+                        };
+                        Some(s.op(read, 1))
+                    },
+                ));
+            }
+        }
+    }
     for code in 10..=13 {
         for constant_first in [false, true] {
             cases.push(case(
@@ -2003,6 +2061,7 @@ fn exhaustive(case: &Case, bits: u16, constants: &[u128]) -> Option<u64> {
     let root = (case.build)(&mut sketch, bits, constants)?;
     let options = Options {
         aarch64_signed_add: case.rule == COND_AARCH64_SIGNED_ADD,
+        x64_boundaries: matches!(case.rule, COND_X64_BOUNDARY | FLAG_X64_OVERFLOW),
         mba_add: case.rule == MBA_ADD,
         mba_carry_add: case.rule == MBA_CARRY_ADD,
         arm_predicated_selects: matches!(
@@ -2114,6 +2173,7 @@ fn random(
     let root = (case.build)(&mut sketch, bits, constants)?;
     let options = Options {
         aarch64_signed_add: case.rule == COND_AARCH64_SIGNED_ADD,
+        x64_boundaries: matches!(case.rule, COND_X64_BOUNDARY | FLAG_X64_OVERFLOW),
         mba_add: case.rule == MBA_ADD,
         mba_carry_add: case.rule == MBA_CARRY_ADD,
         arm_predicated_selects: matches!(

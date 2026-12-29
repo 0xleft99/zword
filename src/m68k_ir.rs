@@ -546,6 +546,7 @@ impl Cx {
             match value {
                 Value::Constant { .. } => {}
                 Value::Read { location } => match location.as_ref() {
+                    Location::ComputedByte { .. } => return,
                     Location::Register { slice } => {
                         let Some(root) = DATA
                             .iter()

@@ -37,12 +37,13 @@ const CLASS_DATA_MASK: u64 = 0x0000_7fff_ffff_fff8;
 /// so only the high (TBI/PAC) bits are dropped.
 const ADDRESS_MASK: u64 = 0x0000_7fff_ffff_ffff;
 
-/// Method lists and method entries [`method_names`] examines for one image
+/// Class and category records, method lists and entries [`method_names`] examines for one image
 /// when the caller keeps at most `max` names.
 ///
 /// The name limit alone does not bound the work: an entry with no
 /// implementation, an unreadable selector or an implementation in another
-/// image is examined and not kept, and class records may share one
+/// image is examined and not kept. Classes with bad slots or missing
+/// methods cost a step as well, and class records may share one
 /// 65,536-entry list through 4,096-entry lists of lists (2^18 classes x 2 x
 /// 4,096 x 65,536 entries). Entries examined exceed names kept in real
 /// caches only by the categories other images add to this image's classes,
@@ -330,6 +331,7 @@ pub fn selector_references(
     offset: usize,
     limit: usize,
 ) -> Result<(Vec<SelectorReference>, usize)> {
+    let reads = CacheReads::new(files, layout);
     let table = files.selector_table().ok().flatten();
     let word = if layout.is_64 { 8 } else { 4 };
     // The total is arithmetic on the declared section sizes and only the
@@ -353,11 +355,11 @@ pub fn selector_references(
                 .checked_mul(word)
                 .and_then(|offset| section.address.checked_add(offset))
                 .context("selector reference address overflows")?;
-            let target = files.resolved_pointer(slot)?;
+            let target = reads.pointer(slot)?;
             out.push(SelectorReference {
                 slot,
                 target,
-                selector: files.read_cstring(target).ok().flatten(),
+                selector: reads.read_cstring(target).ok().flatten(),
                 in_shared_table: table.as_ref().map(|table| table.contains(target)),
             });
         }
@@ -391,17 +393,21 @@ fn method_lists(reads: &CacheReads, pointer: u64) -> Result<Vec<u64>> {
         "method list of lists has entry size {entsize} and count {count}"
     );
     let bytes = reads.read_vm_vec(address + 8, count as usize * 8)?;
-    Ok(bytes
+    bytes
         .chunks_exact(8)
         .enumerate()
         .map(|(index, raw)| {
             let raw = i64::from_le_bytes(raw.try_into().unwrap());
-            (address + 8 + index as u64 * 8).wrapping_add_signed(raw >> 16)
+            (address + 8 + index as u64 * 8)
+                .checked_add_signed(raw >> 16)
+                .context("relative method list address overflows")
         })
-        .collect())
+        .collect()
 }
 
 fn class_ro(reads: &CacheReads, class: u64, is_64: bool) -> Result<u64> {
+    // Validate the entire class record before accepting its data pointer.
+    reads.check(class, if is_64 { 40 } else { 20 })?;
     let bits = reads.pointer(class + if is_64 { 32 } else { 16 })?;
     let ro = bits & if is_64 { CLASS_DATA_MASK } else { 0xffff_fffc };
     ensure!(ro != 0, "class 0x{class:x} has no data pointer");
@@ -414,19 +420,20 @@ const BLOCK_BYTES: u64 = 64 * 1024;
 /// Reads of a cache, which can note what they take from outside of one image.
 pub(crate) struct CacheReads<'a> {
     files: &'a DyldFiles,
-    outside: Option<Outside<'a>>,
+    layout: &'a ImageLayout,
+    outside: Option<Outside>,
 }
 
-struct Outside<'a> {
-    layout: &'a ImageLayout,
+struct Outside {
     /// Mappings by index, and blocks counted from the start of the mapping.
     blocks: RefCell<BTreeSet<(usize, u64)>>,
 }
 
 impl<'a> CacheReads<'a> {
-    pub(crate) fn new(files: &'a DyldFiles) -> Self {
+    pub(crate) fn new(files: &'a DyldFiles, layout: &'a ImageLayout) -> Self {
         Self {
             files,
+            layout,
             outside: None,
         }
     }
@@ -436,8 +443,8 @@ impl<'a> CacheReads<'a> {
     pub(crate) fn noting(files: &'a DyldFiles, layout: &'a ImageLayout) -> Self {
         let reads = Self {
             files,
+            layout,
             outside: Some(Outside {
-                layout,
                 blocks: RefCell::default(),
             }),
         };
@@ -458,7 +465,7 @@ impl<'a> CacheReads<'a> {
         let Some(outside) = &self.outside else {
             return;
         };
-        if length == 0 || outside.layout.contains(address) {
+        if length == 0 || self.layout.contains(address) {
             return;
         }
         let Some((index, mapping)) = self.files.mapping(address) else {
@@ -489,24 +496,48 @@ impl<'a> CacheReads<'a> {
             .collect()
     }
 
+    // A shared-cache pointer can lead back to a range deliberately omitted
+    // from the ordinary section reader. Check the VM interval again here.
+    fn check(&self, address: u64, length: u64) -> Result<()> {
+        ensure!(
+            address.checked_add(length).is_some(),
+            "runtime address overflows"
+        );
+        ensure!(
+            crate::macho_meta::clear_prefix(&self.layout.protected_ranges, address) >= length,
+            "runtime record at 0x{address:x} overlaps encrypted bytes"
+        );
+        Ok(())
+    }
+
     pub(crate) fn read_vm_vec(&self, address: u64, length: usize) -> Result<Vec<u8>> {
+        self.check(address, length as u64)?;
         let bytes = self.files.read_vm_vec(address, length)?;
         self.note(address, length as u64);
         Ok(bytes)
     }
 
     pub(crate) fn read_cstring(&self, address: u64) -> Result<Option<String>> {
-        let text = self.files.read_cstring(address)?;
+        let clear = crate::macho_meta::clear_prefix(&self.layout.protected_ranges, address);
+        let limit = clear.min(MAX_CSTRING as u64);
+        ensure!(
+            limit != 0,
+            "string at 0x{address:x} overlaps encrypted bytes"
+        );
+        let text = self.files.read_cstring_limit(address, limit)?;
         if text.is_some() {
-            // The reader takes this much at once.
-            self.note(address, MAX_CSTRING as u64);
+            self.note(address, limit);
+        } else if limit < MAX_CSTRING as u64 {
+            bail!("no complete string before the runtime read boundary at 0x{address:x}");
         }
         Ok(text)
     }
 
     pub(crate) fn pointer_at(&self, address: u64) -> Result<PointerRead> {
+        let size = self.files.pointer_size() as u64;
+        self.check(address, size)?;
         let read = self.files.pointer_at(address)?;
-        self.note(address, 8);
+        self.note(address, size);
         Ok(read)
     }
 
@@ -530,6 +561,56 @@ impl Unread {
     }
 }
 
+/// Reserve exactly the expanded label once. A compact cache can refer to
+/// the same selector or long class name thousands of times. Waiting for
+/// the symbol table to deduplicate these leaves the staging vector unbounded.
+struct MethodNames {
+    entries: Vec<(u64, String)>,
+    limit: usize,
+    bytes_left: usize,
+    byte_limit_hit: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Owner<'a> {
+    prefix: char,
+    class: &'a str,
+    category: Option<&'a str>,
+}
+
+impl MethodNames {
+    fn full(&self) -> bool {
+        self.byte_limit_hit || self.entries.len() >= self.limit
+    }
+
+    fn add(&mut self, owner: Owner<'_>, imp: u64, selector: &str) -> bool {
+        let size = 4
+            + owner.class.len()
+            + selector.len()
+            + owner.category.map_or(0, |name| name.len() + 2);
+        let Some(left) = self.bytes_left.checked_sub(size) else {
+            self.byte_limit_hit = true;
+            return false;
+        };
+        self.bytes_left = left;
+        let mut label = String::with_capacity(size);
+        label.push(owner.prefix);
+        label.push('[');
+        label.push_str(owner.class);
+        if let Some(category) = owner.category {
+            label.push('(');
+            label.push_str(category);
+            label.push(')');
+        }
+        label.push(' ');
+        label.push_str(selector);
+        label.push(']');
+        debug_assert_eq!(size, label.len());
+        self.entries.push((imp, label));
+        true
+    }
+}
+
 /// Read the method lists a `baseMethods` pointer names. A list of lists also
 /// carries those of categories in other images. They name nothing here, so one
 /// that no available file holds is passed over, and none is noted.
@@ -540,16 +621,26 @@ fn all_methods(
     layout: &ImageLayout,
     relative_base: Option<u64>,
     selrefs: &[std::ops::Range<u64>],
-    out: &mut Vec<(u64, String)>,
-    max: usize,
+    out: &mut MethodNames,
+    owner: Owner<'_>,
     steps: &mut u64,
     unread: &mut Unread,
 ) -> Result<bool> {
     let mut complete = true;
+    if lists & ADDRESS_MASK & !1 == 0 {
+        return Ok(true);
+    }
+    if *steps == 0 || out.full() {
+        return Ok(false);
+    }
     for list in method_lists(reads, lists)? {
+        if *steps == 0 || out.full() {
+            return Ok(false);
+        }
         if !layout.contains(list)
             && (reads.outside.is_some() || reads.files.mapping(list).is_none())
         {
+            *steps -= 1;
             continue;
         }
         complete &= method_list(
@@ -559,7 +650,7 @@ fn all_methods(
             relative_base,
             selrefs,
             out,
-            max,
+            owner,
             steps,
             unread,
         )?;
@@ -576,8 +667,8 @@ fn method_list(
     is_64: bool,
     relative_base: Option<u64>,
     selrefs: &[std::ops::Range<u64>],
-    out: &mut Vec<(u64, String)>,
-    max: usize,
+    out: &mut MethodNames,
+    owner: Owner<'_>,
     steps: &mut u64,
     unread: &mut Unread,
 ) -> Result<bool> {
@@ -613,11 +704,14 @@ fn method_list(
         "method list 0x{list:x} entry size {entsize} (count {count}) is too small"
     );
     for index in 0..u64::from(count) {
-        if out.len() >= max || *steps == 0 {
+        if out.full() || *steps == 0 {
             return Ok(false);
         }
         *steps -= 1;
-        let entry = list + 8 + index * entsize;
+        let entry = list
+            .checked_add(8 + index * entsize)
+            .context("method entry address overflows")?;
+        reads.check(entry, if small { 12 } else { 3 * word })?;
         let (selector, imp) = if small {
             let bytes = reads.read_vm_vec(entry, 12)?;
             let name = i64::from(le_u32(&bytes, 0).unwrap_or(0) as i32);
@@ -625,28 +719,45 @@ fn method_list(
             let selector = if flags & DIRECT_SELECTORS != 0 {
                 relative_base
                     .context("direct selectors need the relative method selector base")?
-                    .wrapping_add_signed(name)
+                    .checked_add_signed(name)
+                    .context("relative selector address overflows")?
             } else {
                 // objc4 `method_t::name()`: outside the cache a small
                 // method names a selector reference; in caches before
                 // direct selectors (iOS 14 and 15) the entry-relative
                 // offset reaches the selector string itself.
-                let target = entry.wrapping_add_signed(name);
+                let target = entry
+                    .checked_add_signed(name)
+                    .context("indirect selector address overflows")?;
                 if selrefs.iter().any(|range| range.contains(&target)) {
                     reads.pointer(target)?
                 } else {
                     target
                 }
             };
-            (selector, (entry + 8).wrapping_add_signed(imp))
+            (
+                selector,
+                (entry + 8)
+                    .checked_add_signed(imp)
+                    .context("relative method address overflows")?,
+            )
         } else {
             (reads.pointer(entry)?, reads.pointer(entry + 2 * word)?)
         };
         if imp == 0 {
             continue;
         }
+        let imp = imp & ADDRESS_MASK;
+        // Categories may extend a class in a different image.
+        if owner.category.is_none() && !reads.layout.contains(imp) {
+            continue;
+        }
         match reads.read_cstring(selector & ADDRESS_MASK) {
-            Ok(Some(name)) => out.push((imp & ADDRESS_MASK, name)),
+            Ok(Some(name)) => {
+                if !out.add(owner, imp, &name) {
+                    return Ok(false);
+                }
+            }
             Ok(None) => {}
             Err(error) => unread.add(error.context("selector")),
         }
@@ -671,7 +782,7 @@ pub fn method_names_with_budget(
     max: usize,
     budget: u64,
 ) -> Result<(Vec<(u64, String)>, Option<String>)> {
-    method_names_from(&CacheReads::new(files), layout, max, budget)
+    method_names_from(&CacheReads::new(files, layout), layout, max, budget)
 }
 
 /// [`method_names`] through `reads`.
@@ -715,21 +826,31 @@ fn method_names_from(
         .filter(|section| section.name == "__objc_selrefs")
         .map(|section| section.range())
         .collect();
-    let mut names = Vec::new();
+    let mut names = MethodNames {
+        entries: Vec::new(),
+        limit: max,
+        bytes_left: crate::objc::MAX_TOTAL_TEXT_BYTES,
+        byte_limit_hit: false,
+    };
     let mut complete = true;
     let mut unread = Unread::default();
-    let mut methods = Vec::new();
     let mut steps = budget;
     for section in classes {
         let count = (section.size / word).min(MAX_CLASSES);
         complete &= count == section.size / word;
         for index in 0..count {
-            if steps == 0 {
+            if steps == 0 || names.full() {
                 complete = false;
                 break;
             }
+            steps -= 1;
             let result = (|| -> Result<()> {
-                let class = reads.pointer(section.address + index * word)?;
+                let class = reads.pointer(
+                    section
+                        .address
+                        .checked_add(index * word)
+                        .context("runtime list address overflows")?,
+                )?;
                 let name = match class_name(reads, class, layout.is_64) {
                     Ok(name) => name,
                     Err(error) => {
@@ -742,24 +863,21 @@ fn method_names_from(
                     let target = if meta { reads.pointer(class)? } else { class };
                     let ro = class_ro(reads, target, layout.is_64)?;
                     let list = reads.pointer(ro + if layout.is_64 { 32 } else { 20 })?;
-                    methods.clear();
                     complete &= all_methods(
                         reads,
                         list,
                         layout,
                         relative_base,
                         &selrefs,
-                        &mut methods,
-                        max.saturating_sub(names.len()),
+                        &mut names,
+                        Owner {
+                            prefix,
+                            class: &name,
+                            category: None,
+                        },
                         &mut steps,
                         &mut unread,
                     )?;
-                    // Name only implementations in this image.
-                    for (imp, selector) in methods.drain(..) {
-                        if layout.contains(imp) {
-                            names.push((imp, format!("{prefix}[{name} {selector}]")));
-                        }
-                    }
                 }
                 Ok(())
             })();
@@ -772,12 +890,19 @@ fn method_names_from(
         let count = (section.size / word).min(MAX_CLASSES);
         complete &= count == section.size / word;
         for index in 0..count {
-            if steps == 0 {
+            if steps == 0 || names.full() {
                 complete = false;
                 break;
             }
+            steps -= 1;
             let result = (|| -> Result<()> {
-                let category = reads.pointer(section.address + index * word)?;
+                let category = reads.pointer(
+                    section
+                        .address
+                        .checked_add(index * word)
+                        .context("runtime list address overflows")?,
+                )?;
+                reads.check(category, 4 * word)?;
                 let category_name =
                     match reads.read_cstring(reads.pointer(category)? & ADDRESS_MASK) {
                         Ok(name) => name.unwrap_or_default(),
@@ -797,24 +922,21 @@ fn method_names_from(
                 };
                 for (field, prefix) in [(2, '-'), (3, '+')] {
                     let list = reads.pointer(category + field * word)?;
-                    methods.clear();
                     complete &= all_methods(
                         reads,
                         list,
                         layout,
                         relative_base,
                         &selrefs,
-                        &mut methods,
-                        max.saturating_sub(names.len()),
+                        &mut names,
+                        Owner {
+                            prefix,
+                            class: &class,
+                            category: Some(&category_name),
+                        },
                         &mut steps,
                         &mut unread,
                     )?;
-                    for (imp, selector) in methods.drain(..) {
-                        names.push((
-                            imp,
-                            format!("{prefix}[{class}({category_name}) {selector}]"),
-                        ));
-                    }
                 }
                 Ok(())
             })();
@@ -823,18 +945,25 @@ fn method_names_from(
             }
         }
     }
-    let reason = (!complete || unread.count != 0).then(|| match unread.first {
-        Some(first) => format!(
-            "{} classes, categories, names or selectors were not read; first: {first}",
-            unread.count
-        ),
-        None => format!(
-            "a method list or class list limit was reached ({} of {} method list steps used)",
-            budget - steps,
-            budget
-        ),
-    });
-    Ok((names, reason))
+    let reason = if names.byte_limit_hit {
+        Some(format!(
+            "method name bytes exceed the {} MiB runtime limit",
+            crate::objc::MAX_TOTAL_TEXT_BYTES >> 20
+        ))
+    } else {
+        (!complete || unread.count != 0).then(|| match unread.first {
+            Some(first) => format!(
+                "{} classes, categories, names or selectors were not read; first: {first}",
+                unread.count
+            ),
+            None => format!(
+                "a method list or class list limit was reached ({} of {} runtime steps used)",
+                budget - steps,
+                budget
+            ),
+        })
+    };
+    Ok((names.entries, reason))
 }
 
 /// Class names of one image's class list, bounded.
@@ -844,7 +973,7 @@ pub fn class_names(
     limit: usize,
 ) -> Result<Vec<(u64, Option<String>)>> {
     let word = if layout.is_64 { 8 } else { 4 };
-    let reads = CacheReads::new(files);
+    let reads = CacheReads::new(files, layout);
     let mut out = Vec::new();
     for section in layout
         .sections
@@ -855,7 +984,12 @@ pub fn class_names(
             if out.len() >= limit {
                 return Ok(out);
             }
-            let class = reads.pointer(section.address + index * word)?;
+            let class = reads.pointer(
+                section
+                    .address
+                    .checked_add(index * word)
+                    .context("runtime list address overflows")?,
+            )?;
             out.push((
                 class,
                 class_name(&reads, class, layout.is_64).ok().flatten(),

@@ -127,6 +127,9 @@ pub struct ImageLayout {
     pub function_starts: Option<(u32, u32)>,
     /// Dependent libraries in load-command order; ordinal `n` is entry `n-1`.
     pub dylibs: Vec<DylibReference>,
+    /// VM intervals declared encrypted by this image, including aliases.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub protected_ranges: Vec<Range<u64>>,
     pub issues: Vec<String>,
 }
 
@@ -245,7 +248,11 @@ pub fn parse_at(
         command_count <= MAX_COMMANDS && command_bytes <= MAX_COMMAND_BYTES,
         "image {index} load commands exceed the inspection limit"
     );
-    let commands = files.read_vm_vec(address + header_size, command_bytes)?;
+    let start = address
+        .checked_add(header_size)
+        .context("image header address overflows")?;
+    let commands = files.read_vm_vec(start, command_bytes)?;
+    let mut protection = crate::image::MachoProtection::default();
     let mut layout = ImageLayout {
         index,
         address,
@@ -264,6 +271,7 @@ pub fn parse_at(
         exports_trie: None,
         function_starts: None,
         dylibs: Vec::new(),
+        protected_ranges: Vec::new(),
         issues: Vec::new(),
     };
     let mut offset = 0;
@@ -275,11 +283,18 @@ pub fn parse_at(
             break;
         };
         let size = size as usize;
-        if size < 8 || offset + size > commands.len() {
+        if size < 8 || size > commands.len() - offset {
             layout.issues.push("invalid load command size".to_owned());
             break;
         }
         let body = &commands[offset..offset + size];
+        protection
+            .observe(
+                object::LittleEndian,
+                object::macho::LoadCommandType(command),
+                body,
+            )
+            .context("truncated Mach-O encryption command")?;
         match command {
             LC_SEGMENT_64 | LC_SEGMENT => {
                 let wide = command == LC_SEGMENT_64;
@@ -302,7 +317,7 @@ pub fn parse_at(
                 let nsects = le_u32(body, fields + 8).unwrap_or(0) as usize;
                 let segment_name = name16(&body[8..24]);
                 let (fixed, width) = if wide { (72, 80) } else { (56, 68) };
-                if fixed + nsects.saturating_mul(width) > body.len() {
+                if fixed > body.len() || nsects > (body.len() - fixed) / width {
                     layout.issues.push(format!(
                         "segment {segment_name} declares more sections than its command holds"
                     ));
@@ -402,6 +417,18 @@ pub fn parse_at(
             _ => {}
         }
         offset += size;
+    }
+    layout.protected_ranges = crate::macho_meta::protected_addresses(
+        protection,
+        layout
+            .segments
+            .iter()
+            .map(|s| (s.address, s.file_offset, s.file_size)),
+    );
+    if !layout.protected_ranges.is_empty() {
+        layout
+            .issues
+            .push("image declares encrypted bytes unavailable to runtime metadata".into());
     }
     Ok(layout)
 }

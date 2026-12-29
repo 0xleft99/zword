@@ -908,7 +908,7 @@ mod tests {
     use std::{fs, io::Read};
 
     use super::*;
-    use crate::{store::ImportRootAnchor, strings::fixtures::Scratch};
+    use crate::{store::ImportRootAnchor, test_fixtures::Scratch};
 
     #[test]
     fn anchored_paths_open_relative_absolute_and_directory_inputs() -> Result<()> {

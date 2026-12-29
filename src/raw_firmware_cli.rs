@@ -27,24 +27,39 @@ pub struct FirmwareArgs {
     #[arg(long)]
     #[serde(default)]
     pub base: Option<String>,
-    /// aarch64 or arm to override the instruction guess; cortex-m with --base for raw
+    /// aarch64 or arm to override the instruction guess; thumb for a raw Thumb image;
+    /// cortex-m with --base for raw
     /// flash; m68k or m68020 with --base for a raw 68000-family image; gba for a Game
-    /// Boy Advance ROM whose header is not recognized.
+    /// Boy Advance ROM whose header is not recognized; dos-com for a DOS COM program.
+    /// dos-com-x87 or dos-mz-x87 assumes software x87 interrupts in DOS code.
+    /// For 8-bit ROMs use 6502, 65c02 or 8051 with a code base (default 0).
     #[arg(long)]
     #[serde(default)]
     pub arch: Option<String>,
-    /// m68k/m68020/gba: an address of code (0x...); repeat for several. For a GBA ROM
-    /// bit 0 selects Thumb, or write ADDRESS:thumb or ADDRESS:arm.
+    /// m68k/m68020/gba, 8-bit or declared ARM32: a code address (0x...), repeatable.
+    /// ARM32 uses the declared mode. Bit 0 or ADDRESS:thumb explicitly requests Thumb.
     #[arg(long)]
     #[serde(default)]
     pub entry: Vec<String>,
+    /// Raw ARM32 code at file offsets [START, END), mode arm or thumb. Repeat for disjoint ranges.
+    #[arg(long, value_name = "START:END:MODE", conflicts_with = "code_end")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_range: Vec<String>,
+    /// Exclusive file offset of the end of raw ARM or Thumb code starting at offset 0.
+    #[arg(long, value_name = "OFFSET")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_end: Option<String>,
     /// GBA ROM: a range the program copies to work RAM and runs there, as
     /// ROM_ADDRESS:RAM_ADDRESS:SIZE; repeat for several.
-    #[arg(long, value_name = "ROM:RAM:SIZE")]
+    /// 8051: map common code and one bank using repeated OFFSET:CODE:SIZE.
+    /// For multiple Keil banks use one common OFFSET:0:SIZE plus
+    /// bank:N:OFFSET:CODE:SIZE:HELPER per bank. HELPER is the address of ?B_BANKn.
+    #[arg(long, value_name = "SOURCE:ADDRESS:SIZE")]
     #[serde(default)]
     pub map: Vec<String>,
     /// m68k/m68020: the image starts with the exception vector table (initial
     /// stack pointer, reset PC and the vectors that follow).
+    /// 6502/65c02: read the final six vector bytes. 8051: seed standard vector addresses.
     #[arg(long)]
     #[serde(default)]
     pub vectors: bool,
@@ -125,6 +140,8 @@ impl std::fmt::Debug for FirmwareArgs {
             .field("base", &self.base)
             .field("arch", &self.arch)
             .field("entry", &self.entry)
+            .field("code_range", &self.code_range)
+            .field("code_end", &self.code_end)
             .field("map", &self.map)
             .field("vectors", &self.vectors)
             .field("abi", &self.abi)
@@ -184,17 +201,74 @@ pub struct FirmwareCommand {
     args: FirmwareArgs,
 }
 
+fn number(text: &str, what: &str) -> Result<u64> {
+    let text = text.trim();
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(&hex.replace('_', ""), 16),
+        None => text.replace('_', "").parse(),
+    }
+    .with_context(|| format!("invalid {what} {text:?}"))
+}
+
 fn parse_u64(text: &Option<String>, what: &str) -> Result<Option<u64>> {
-    text.as_deref()
-        .map(|text| {
-            let text = text.trim();
-            match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-                Some(hex) => u64::from_str_radix(&hex.replace('_', ""), 16),
-                None => text.replace('_', "").parse(),
-            }
-            .with_context(|| format!("invalid {what} {text:?}"))
-        })
-        .transpose()
+    text.as_deref().map(|text| number(text, what)).transpose()
+}
+
+fn arm_layout(args: &FirmwareArgs, size: u64) -> Result<raw_firmware::ArmLayout> {
+    use crate::arm32::ArmMode;
+    let mode = |s: &str| match s {
+        "arm" => Ok(ArmMode::Arm),
+        "thumb" => Ok(ArmMode::Thumb),
+        _ => bail!("invalid ARM32 mode {s:?}, use arm or thumb"),
+    };
+    let thumb = args.arch.as_deref() == Some("thumb");
+    ensure!(
+        thumb || matches!(args.arch.as_deref(), None | Some("arm" | "arm32" | "armv7")),
+        "--code-range and --code-end apply to raw ARM32 only"
+    );
+    ensure!(
+        args.code_range.is_empty() || args.code_end.is_none(),
+        "choose --code-range or --code-end"
+    );
+    let mut ranges = Vec::new();
+    for spec in &args.code_range {
+        let mut parts = spec.split(':');
+        let (Some(start), Some(end), Some(instruction_set), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            bail!("invalid --code-range {spec:?}, use START:END:arm or START:END:thumb");
+        };
+        let instruction_set = mode(instruction_set)?;
+        ensure!(
+            !thumb || instruction_set == ArmMode::Thumb,
+            "use --arch arm for mixed ARM/Thumb ranges"
+        );
+        ranges.push((
+            number(start, "start offset")?,
+            number(end, "end offset")?,
+            instruction_set,
+        ));
+    }
+    if ranges.is_empty() {
+        ranges.push((
+            0,
+            parse_u64(&args.code_end, "code end")?.unwrap_or(size),
+            if thumb { ArmMode::Thumb } else { ArmMode::Arm },
+        ));
+    }
+    let mut entries = Vec::new();
+    for text in &args.entry {
+        let (address, hint) = match text.split_once(':') {
+            Some((address, hint)) => (address, Some(mode(hint)?)),
+            None => (text.as_str(), None),
+        };
+        entries.push((number(address, "entry")?, hint));
+    }
+    Ok(raw_firmware::ArmLayout {
+        base: parse_u64(&args.base, "base")?,
+        ranges,
+        entries,
+    })
 }
 
 fn parse_arch(text: &Option<String>) -> Result<Option<RawArch>> {
@@ -204,8 +278,8 @@ fn parse_arch(text: &Option<String>) -> Result<Option<RawArch>> {
         Some("arm" | "arm32" | "armv7") => Some(RawArch::Arm32),
         Some(other) => {
             bail!(
-                "unknown architecture {other:?}; use aarch64, arm, cortex-m (raw flash), m68k, \
-                 m68020 or gba"
+                "unknown architecture {other:?}; use aarch64, arm, thumb, cortex-m (raw flash), m68k, \
+                 m68020, dos-com, dos-com-x87, dos-mz-x87, 6502, 65c02, 8051 or gba"
             )
         }
     })
@@ -232,6 +306,119 @@ pub fn run_operation(
     store: &Path,
     args: &FirmwareArgs,
 ) -> Result<Value> {
+    if args.arch.as_deref() == Some("thumb")
+        || args.code_end.is_some()
+        || !args.code_range.is_empty()
+    {
+        ensure!(
+            args.child.is_none()
+                && args.map.is_empty()
+                && !args.vectors
+                && args.abi.is_none()
+                && args.iv_key.is_none(),
+            "a declared ARM32 layout requires a whole, unwrapped raw image"
+        );
+        let selection = match operation {
+            Operation::Inspect => None,
+            Operation::Select => Some((
+                store,
+                input_id.context("select needs the input's binary ID")?,
+            )),
+            _ => bail!("a declared ARM32 layout is for firmware inspect or select"),
+        };
+        let bytes = raw_firmware::read_input(input)?;
+        return raw_firmware::declared_arm32(
+            &bytes,
+            arm_layout(args, bytes.len() as u64)?,
+            selection,
+        );
+    }
+    if let Some(cpu) = args.arch.as_deref().and_then(crate::retro::Cpu::parse) {
+        ensure!(
+            args.child.is_none() && args.abi.is_none() && args.iv_key.is_none(),
+            "an 8-bit layout requires an unwrapped raw image"
+        );
+        let selection = match operation {
+            Operation::Inspect => None,
+            Operation::Select => Some((
+                store,
+                input_id.context("select needs the input's binary ID")?,
+            )),
+            _ => bail!("raw {} is for firmware inspect or select", cpu.name()),
+        };
+        ensure!(
+            args.map.len() <= 65 && args.entry.len() <= 256,
+            "too many code ranges or entries"
+        );
+        let mut maps = Vec::new();
+        let mut banks = Vec::new();
+        for spec in &args.map {
+            let fields: Vec<_> = spec.split(':').take(7).collect();
+            match fields.as_slice() {
+                [offset, address, size] => maps.push((
+                    number(offset, "file offset")?,
+                    number(address, "CODE address")?,
+                    number(size, "size")?,
+                )),
+                ["bank", id, offset, address, size, helper] => {
+                    banks.push(crate::retro::banks::Region {
+                        bank: raw_firmware::KeilBank {
+                            number: u8::try_from(number(id, "bank number")?)
+                                .context("bank number too large")?,
+                            helper: u16::try_from(number(helper, "bank helper")?)
+                                .context("bank helper exceeds CODE")?,
+                        },
+                        file_offset: number(offset, "file offset")?,
+                        address: number(address, "CODE address")?,
+                        size: number(size, "bank size")?,
+                    })
+                }
+                _ => bail!("use --map OFFSET:CODE:SIZE or bank:N:OFFSET:CODE:SIZE:HELPER for 8051"),
+            }
+        }
+        let entries = args
+            .entry
+            .iter()
+            .map(|entry| number(entry, "entry"))
+            .collect::<Result<_>>()?;
+        let layout = crate::retro::view::Layout {
+            cpu,
+            base: parse_u64(&args.base, "base")?,
+            vectors: args.vectors,
+            entries,
+            maps,
+        };
+        return if banks.is_empty() {
+            crate::retro::view::open(input, layout, selection)
+        } else {
+            crate::retro::banks::open(input, layout, banks, selection)
+        };
+    }
+    if let Some(arch @ ("dos-com" | "dos-com-x87" | "dos-mz-x87")) = args.arch.as_deref() {
+        ensure!(
+            args.base.is_none()
+                && args.entry.is_empty()
+                && args.map.is_empty()
+                && args.child.is_none()
+                && !args.vectors
+                && args.abi.is_none()
+                && args.iv_key.is_none(),
+            "DOS views use a fixed entry and the input format's segment layout"
+        );
+        let selection = match operation {
+            Operation::Inspect => None,
+            Operation::Select => Some((
+                store,
+                input_id.context("select needs the input's binary ID")?,
+            )),
+            _ => bail!("--arch {arch} is for firmware inspect or select"),
+        };
+        return if arch == "dos-mz-x87" {
+            crate::dos::view::mz(input, selection)
+        } else {
+            crate::dos::com(input, selection, arch == "dos-com-x87")
+        };
+    }
     if args.arch.as_deref() == Some("cortex-m") {
         let selection = match operation {
             Operation::Inspect => None,

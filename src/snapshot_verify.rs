@@ -228,25 +228,14 @@ fn fresh_key() -> String {
     hex(&hasher.finalize()[..16])
 }
 
-/// Whether the record beside `path` still vouches for `digest` and `size`.
-fn record_accepts(path: &Path, metadata: &Metadata, digest: &str, size: u64) -> bool {
-    record_accepts_at(&record_path(path), path, metadata, digest, size)
+/// Retain the exact descriptor whose identity and pages matched the record.
+fn open_vouched_at(record_file: &Path, path: &Path, digest: &str, size: u64) -> Option<File> {
+    let record = authenticated_record(record_file, digest, size)?;
+    let mut file = File::open(path).ok()?;
+    record_matches_file(&record, &mut file).then_some(file)
 }
 
-/// Whether the record kept at `record_file` still vouches for `path`.
-fn record_accepts_at(
-    record_file: &Path,
-    path: &Path,
-    _metadata: &Metadata,
-    digest: &str,
-    size: u64,
-) -> bool {
-    let Some(record) = authenticated_record(record_file, digest, size) else {
-        return false;
-    };
-    File::open(path).is_ok_and(|mut file| record_matches_file(&record, &mut file))
-}
-
+#[cfg(feature = "native")]
 /// Check the record beside `path` against the handle already being read.
 /// Reopening the pathname here could verify a different file after a rename.
 pub(crate) fn vouched_open_file(path: &Path, file: &mut File, digest: &str, size: u64) -> bool {
@@ -300,19 +289,21 @@ fn record_matches_file(record: &Record, file: &mut File) -> bool {
     }
     sample_digest(file, record.size, record.sample_key.as_bytes())
         .is_ok_and(|sample| sample == record.sample_digest)
+        && identity(file).is_ok_and(|after| after == record.identity)
 }
 
 /// Whether a record this installation wrote vouches for `digest` without a
 /// full hash. Never hashes the file: a caller with several candidates asks
 /// this of each before it hashes any.
-pub(crate) fn vouched(path: &Path, metadata: &Metadata, digest: &str) -> bool {
-    record_accepts(path, metadata, digest, metadata.len())
+pub(crate) fn open_vouched(path: &Path, metadata: &Metadata, digest: &str) -> Option<File> {
+    open_vouched_at(&record_path(path), path, digest, metadata.len())
 }
 
+#[cfg(feature = "native")]
 /// Whether the record beside `path` vouches for `digest` without a full hash.
 #[cfg(test)]
 pub(crate) fn vouches(path: &Path, digest: &str) -> bool {
-    fs::metadata(path).is_ok_and(|metadata| record_accepts(path, &metadata, digest, metadata.len()))
+    fs::metadata(path).is_ok_and(|metadata| open_vouched(path, &metadata, digest).is_some())
 }
 
 /// A record whose file was last written within `RACY_WINDOW` of (or after)
@@ -357,16 +348,34 @@ pub(crate) fn record_verified_at(
     digest: &str,
     proven: SystemTime,
 ) {
+    if let Ok(mut file) = File::open(path)
+        && let Ok(before) = stamp(&file)
+    {
+        record_open_file(record_file, &mut file, digest, proven, &before);
+    }
+}
+
+// A full verification must sample the file it actually hashed, even if
+// another publisher has already replaced the directory entry.
+fn record_open_file(
+    record_file: &Path,
+    file: &mut File,
+    digest: &str,
+    proven: SystemTime,
+    before: &Stamp,
+) {
     let _ = (|| -> std::io::Result<()> {
-        let mut file = File::open(path)?;
-        let size = file.metadata()?.len();
+        let size = before.size;
         let key = fresh_key();
-        let sample = sample_digest(&mut file, size, key.as_bytes())?;
+        let sample = sample_digest(file, size, key.as_bytes())?;
+        if stamp(file)? != *before {
+            return Ok(());
+        }
         let mut record = Record {
             version: RECORD_VERSION,
             digest: digest.to_owned(),
             size,
-            identity: identity(&file)?,
+            identity: before.identity.clone(),
             sample_key: key,
             sample_digest: sample,
             proven_ns: nanos(Ok(proven)),
@@ -422,6 +431,7 @@ pub(crate) fn record_verified_at(
     })();
 }
 
+#[cfg(feature = "native")]
 /// Whether the record at `record_file` vouches for `path` having `digest`
 /// without a full hash (same rules as for store snapshots).
 pub(crate) fn accepts_with_record(
@@ -430,9 +440,10 @@ pub(crate) fn accepts_with_record(
     metadata: &Metadata,
     digest: &str,
 ) -> bool {
-    record_accepts_at(record_file, path, metadata, digest, metadata.len())
+    open_vouched_at(record_file, path, digest, metadata.len()).is_some()
 }
 
+#[cfg(feature = "native")]
 /// Hash `file` from its start; the byte count is returned with the digest.
 pub(crate) fn hash_file(file: &File) -> std::io::Result<(String, u64)> {
     let mut reader = file;
@@ -463,6 +474,7 @@ pub(crate) fn stamp(file: &File) -> std::io::Result<Stamp> {
     })
 }
 
+#[cfg(feature = "native")]
 /// The [`Stamp`] of the file `path` names now (opened for the reading).
 pub(crate) fn stamp_path(path: &Path) -> std::io::Result<Stamp> {
     stamp(&File::open(path)?)
@@ -479,14 +491,25 @@ pub(crate) struct Stamp {
 /// Verify that `path` (a regular file of `size` bytes) has SHA-256 `digest`,
 /// from its record when the record still holds, otherwise by hashing it.
 pub fn matches(path: &Path, metadata: &Metadata, digest: &str) -> std::io::Result<bool> {
+    Ok(open_matching(path, metadata, digest)?.is_some())
+}
+
+/// Return the verified handle so a caller can read input-dependent cache
+/// facts without a second lookup or a second hash. The cursor is unspecified.
+pub(crate) fn open_matching(
+    path: &Path,
+    metadata: &Metadata,
+    digest: &str,
+) -> std::io::Result<Option<File>> {
     let size = metadata.len();
-    if record_accepts(path, metadata, digest, size) {
+    if let Some(file) = open_vouched(path, metadata, digest) {
         FAST_ACCEPTS.fetch_add(1, Ordering::Relaxed);
-        return Ok(true);
+        return Ok(Some(file));
     }
     FULL_HASHES.fetch_add(1, Ordering::Relaxed);
     let proven = SystemTime::now();
     let mut file = File::open(path)?;
+    let before = stamp(&file).ok();
     let mut hasher = FastSha256::new();
     let mut buffer = vec![0_u8; 1 << 20];
     let mut bytes = 0_u64;
@@ -497,17 +520,22 @@ pub fn matches(path: &Path, metadata: &Metadata, digest: &str) -> std::io::Resul
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
-        if bytes + count as u64 > size {
-            return Ok(false);
+        if count as u64 > size - bytes {
+            return Ok(None);
         }
         hasher.update(&buffer[..count]);
         bytes += count as u64;
     }
-    let ok = bytes == size && hex(&hasher.finalize()) == digest;
-    if ok {
-        record_verified(path, digest, proven);
+    if bytes != size || hex(&hasher.finalize()) != digest {
+        return Ok(None);
     }
-    Ok(ok)
+    if let Some(before) = before {
+        if stamp(&file)? != before {
+            return Ok(None);
+        }
+        record_open_file(&record_path(path), &mut file, digest, proven, &before);
+    }
+    Ok(Some(file))
 }
 
 #[cfg(test)]
@@ -571,7 +599,37 @@ mod tests {
 
     fn accepts(path: &Path, id: &str) -> bool {
         let metadata = fs::metadata(path).unwrap();
-        record_accepts(path, &metadata, id, metadata.len())
+        open_vouched(path, &metadata, id).is_some()
+    }
+
+    #[test]
+    fn full_hash_and_sampled_opens_keep_the_verified_file() -> std::io::Result<()> {
+        let dir = scratch("held-verification");
+        let path = dir.join("input.bin");
+        let bytes = b"verified input";
+        let id = digest(bytes);
+        fs::write(&path, bytes)?;
+        let proven = seal_private_path(&path)?;
+        let metadata = fs::metadata(&path)?;
+        let mut full = open_matching(&path, &metadata, &id)?.unwrap();
+        let mut sampled = open_vouched(&path, &metadata, &id).unwrap();
+        fs::rename(&path, dir.join("held.bin"))?;
+        fs::write(&path, vec![0; bytes.len()])?;
+        seal_private_path(&path)?;
+        for file in [&mut full, &mut sampled] {
+            file.rewind()?;
+            let mut observed = Vec::new();
+            file.read_to_end(&mut observed)?;
+            assert_eq!(observed, bytes);
+        }
+        // A record made after the name changed must never authorize the
+        // new contents of the path on the strength of the old handle.
+        let before = stamp(&full)?;
+        record_open_file(&record_path(&path), &mut full, &id, proven, &before);
+        assert!(!accepts(&path, &id));
+        assert!(!matches(&path, &fs::metadata(&path)?, &id)?);
+        drop((full, sampled));
+        fs::remove_dir_all(dir)
     }
 
     #[test]

@@ -41,6 +41,7 @@ use crate::{
 };
 
 pub mod demangle;
+pub(crate) mod discovery;
 mod itanium;
 mod msvc;
 pub mod persist;
@@ -232,14 +233,9 @@ impl ClassModel {
         self.classes.is_empty() && self.vtables.is_empty()
     }
 
-    /// Bytes of a pointer, and so of a vtable slot: 4 in a PE32 i386
-    /// image, 8 otherwise.
+    /// Bytes of a pointer and of a vtable slot.
     pub fn word(&self) -> u64 {
-        if self.format == "pe" && self.architecture == "i386" {
-            4
-        } else {
-            8
-        }
+        word_size(&self.format, &self.architecture)
     }
 
     pub fn partial(&self) -> bool {
@@ -393,9 +389,19 @@ pub(crate) fn scan_work(steps: usize) {
     SCAN_WORK.with(|work| work.set(work.get() + steps as u64));
 }
 
+fn word_size(format: &str, architecture: &str) -> u64 {
+    match (format, architecture) {
+        ("pe", "i386") | ("elf", "arm") => 4,
+        _ => 8,
+    }
+}
+
 /// The image's data, with pointer values as the loader would write them.
 pub(crate) struct Data {
     blocks: Vec<(u64, Vec<u8>)>,
+    // During function discovery only loader-identified slots can carry
+    // pointers. An ordinary class query can also read fixed images.
+    pointer_slots: Option<Vec<u64>>,
     /// ELF RELATIVE relocations: slot -> addend.
     relative: HashMap<u64, u64>,
     /// Slots the loader binds to a named symbol (of another module, or
@@ -404,11 +410,10 @@ pub(crate) struct Data {
     /// Bound slots whose symbol this image defines: the value written.
     defined: HashMap<u64, u64>,
     fixups: Option<Arc<crate::macho_fixups::FixupTable>>,
-    /// Bytes of a pointer: 4 in a PE32 i386 image, 8 otherwise.
+    /// Bytes of a pointer.
     pub(crate) word: u64,
-    /// PE32 i386: the words the base relocation directory lists, when the
-    /// image has one. The loader rebases those words and no others, so a
-    /// word outside the list is not an address.
+    /// Words for which a file value is a pointer because it is rebased.
+    /// Applies to PE32 and to implicit ARM32 REL/RELR addends.
     pub(crate) rebased: Option<HashSet<u64>>,
     /// Starts of the executable sections whose bytes are among the blocks
     /// (see [`Data::add_executable`]); empty otherwise.
@@ -444,15 +449,12 @@ impl Data {
         }
         let mut data = Data {
             blocks: Vec::new(),
+            pointer_slots: None,
             relative: HashMap::new(),
             bound: HashMap::new(),
             defined: HashMap::new(),
             fixups: None,
-            word: if image.info.format == "pe" && image.info.architecture == "i386" {
-                4
-            } else {
-                8
-            },
+            word: word_size(&image.info.format, &image.info.architecture),
             rebased: None,
             merged: Vec::new(),
             code: merged,
@@ -523,6 +525,23 @@ impl Data {
         }
         data.blocks = kept;
         match image.info.format.as_str() {
+            "elf" if data.word == 4 => {
+                if !image.is_arm32_static_executable() {
+                    match image.arm_class_slots() {
+                        Ok(slots) => {
+                            data.rebased = Some(slots.implicit);
+                            data.relative = slots.relative;
+                            data.defined = slots.defined;
+                            data.bound = slots.bound;
+                        }
+                        Err(_) => {
+                            data.rebased = Some(HashSet::new());
+                            data.unread =
+                                Some("invalid, unsupported or excessive ARM32 class relocations");
+                        }
+                    }
+                }
+            }
             "elf" => {
                 match image.elf_relative_relocations(MAX_RELOCATIONS) {
                     Ok(found) => {
@@ -673,9 +692,8 @@ impl Data {
         }
     }
 
-    /// Whether the image lets the word at `address` be an address: always,
-    /// unless it is a PE32 image whose relocation directory does not list
-    /// the word.
+    /// Whether a raw word may be a pointer. A PE32 or ARM32 loader can
+    /// restrict this to the slots its relocation tables actually rebase.
     pub(crate) fn may_point(&self, address: u64) -> bool {
         self.rebased
             .as_ref()
@@ -701,6 +719,7 @@ impl Data {
     /// Whether the loader writes a pointer into the slot.
     pub(crate) fn relocated(&self, address: u64) -> bool {
         self.relative.contains_key(&address)
+            || self.defined.contains_key(&address)
             || self.bound.contains_key(&address)
             || self
                 .fixups
@@ -730,6 +749,11 @@ impl Data {
                 crate::macho_fixups::FixupTarget::Rebase { target, .. } => Some(target),
                 _ => None,
             };
+        }
+        if self.pointer_slots.is_some() {
+            // An unrelocated word is insufficient evidence for a new
+            // function entry even if it falls inside the code range.
+            return None;
         }
         if self.word == 4 {
             // A word the relocation directory leaves alone is a number.
@@ -775,15 +799,23 @@ impl Data {
         String::from_utf8(read.bytes[..end].to_vec()).ok()
     }
 
-    /// Every aligned pointer-sized word address of the data (8 bytes apart,
-    /// 4 in a PE32 image), with its block.
+    /// Aligned candidate pointer locations in ascending address order.
     pub(crate) fn words(&self) -> impl Iterator<Item = u64> + '_ {
         let word = self.word;
-        self.blocks.iter().flat_map(move |(start, bytes)| {
-            let first = start.next_multiple_of(word);
-            let end = start + bytes.len() as u64;
-            (first..end.saturating_sub(word - 1)).step_by(word as usize)
-        })
+        let blocks = if self.pointer_slots.is_some() {
+            &[][..]
+        } else {
+            &self.blocks[..]
+        };
+        self.pointer_slots
+            .iter()
+            .flatten()
+            .copied()
+            .chain(blocks.iter().flat_map(move |(start, bytes)| {
+                let first = start.next_multiple_of(word);
+                let end = start + bytes.len() as u64;
+                (first..end.saturating_sub(word - 1)).step_by(word as usize)
+            }))
     }
 }
 
@@ -909,6 +941,7 @@ fn elf_symbol_relocations(
 }
 
 /// Names of the index, read once: data symbols, imports, functions.
+#[derive(Default)]
 pub(crate) struct Symbols {
     /// Data names by address.
     pub data: HashMap<u64, Vec<String>>,
@@ -961,6 +994,73 @@ impl Symbols {
     }
 }
 
+fn read_msvc(image: &Image, data: &mut Data, base: u64, model: &mut ClassModel) {
+    msvc::read(image, data, base, model);
+    // A PE32 image that names MSVC types but states no locator in
+    // its data sections: the tables may lie in an executable
+    // section the linker merged `.rdata` into.
+    if model.classes.is_empty()
+        && data.word == 4
+        && data.states_msvc_names()
+        && data.add_executable(image)
+    {
+        model.vtables.clear();
+        msvc::read(image, data, base, model);
+        if model.classes.is_empty() {
+            data.remove_executable();
+            model.vtables.clear();
+        } else {
+            model.reason(
+                "the RTTI tables share an executable section with code: a vftable \
+                 ends at the next table or at the first word that is not an address \
+                 of that section, so a table followed by other pointers into the \
+                 section may list them as slots",
+            );
+        }
+    }
+}
+
+/// Use only observed MSVC locators and actual code slots. Discovery builds
+/// the function index itself, so this must not call model_for or request
+/// any symbols or references from that index.
+pub(crate) fn pe32_virtual_entries(image: &Image, limit: usize) -> (BTreeMap<u64, u64>, bool) {
+    let mut entries = BTreeMap::new();
+    if image.info.format != "pe" || image.info.architecture != "i386" {
+        return (entries, false);
+    }
+    let mut data = Data::read(image);
+    // A failed or partial relocation read cannot establish that the
+    // pointers are fixed. Leave the inventory incomplete in that case.
+    if !data.complete {
+        return (entries, true);
+    }
+    if !data.states_msvc_names() {
+        return (entries, false);
+    }
+    let mut model = ClassModel::empty(image);
+    // PE32 locators contain absolute addresses. Only PE32+ needs a base.
+    read_msvc(image, &mut data, 0, &mut model);
+    let mapped = crate::image::MappedCodeIndex::new(&image.info.segments);
+    for table in &model.vtables {
+        if table.source != Source::MsvcRtti || table.class.is_none() || table.header.is_none() {
+            continue;
+        }
+        for (index, slot) in table.slots.iter().enumerate() {
+            let SlotTarget::Code(address) = *slot else {
+                continue;
+            };
+            if address == 0 || !mapped.maps(address) || entries.contains_key(&address) {
+                continue;
+            }
+            if entries.len() == limit {
+                return (entries, true);
+            }
+            entries.insert(address, table.address + index as u64 * data.word);
+        }
+    }
+    (entries, model.partial())
+}
+
 /// Build the model of `image`. `index` gives symbol and import names;
 /// `refs`, when given, gives the code that stores vtable addresses
 /// (constructors, destructors, vtables without RTTI).
@@ -969,10 +1069,12 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
     let supported = matches!(
         (image.info.format.as_str(), image.info.architecture.as_str()),
         ("pe" | "elf" | "macho", "x86_64") | ("elf" | "macho", "aarch64") | ("pe", "i386")
-    );
+    ) || (image.info.format == "elf"
+        && image.info.architecture == "arm"
+        && image.is_arm32_elf());
     if !supported {
         model.unsupported = Some(format!(
-            "C++ RTTI is read from PE (x86-64, i386), ELF and Mach-O (x86-64, AArch64) images; \
+            "C++ RTTI is read from PE (x86-64, i386), ELF (x86-64, AArch64, ARM32) and Mach-O (x86-64, AArch64) images; \
              this is {} {}",
             image.info.format, image.info.architecture
         ));
@@ -994,35 +1096,16 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
         ));
     }
     // Import names of data slots (ELF R_*_64 against a symbol, PE IAT).
-    for (&address, name) in &symbols.imports {
-        data.bound.entry(address).or_insert_with(|| name.clone());
+    if image.info.architecture != "arm" {
+        // The ARM32 reader also checks the addend and overlapping writes.
+        for (&address, name) in &symbols.imports {
+            data.bound.entry(address).or_insert_with(|| name.clone());
+        }
     }
     if image.info.format == "pe" {
         let base = image.pe_discovery_exports(1).ok().map(|(base, _)| base);
         if let Some(base) = base {
-            msvc::read(image, &data, base, &mut model);
-            // A PE32 image that names MSVC types but states no locator in
-            // its data sections: the tables may lie in an executable
-            // section the linker merged `.rdata` into.
-            if model.classes.is_empty()
-                && data.word == 4
-                && data.states_msvc_names()
-                && data.add_executable(image)
-            {
-                model.vtables.clear();
-                msvc::read(image, &data, base, &mut model);
-                if model.classes.is_empty() {
-                    data.remove_executable();
-                    model.vtables.clear();
-                } else {
-                    model.reason(
-                        "the RTTI tables share an executable section with code: a vftable \
-                         ends at the next table or at the first word that is not an address \
-                         of that section, so a table followed by other pointers into the \
-                         section may list them as slots",
-                    );
-                }
-            }
+            read_msvc(image, &mut data, base, &mut model);
         }
         if model.classes.is_empty() {
             itanium::mingw_pseudo_relocations(&mut data, &symbols, base.unwrap_or(0));

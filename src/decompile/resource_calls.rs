@@ -1041,28 +1041,7 @@ fn plain(text: &str) -> String {
 /// Whether a character must not appear raw in the text: controls, format
 /// characters (bidirectional overrides and isolates, zero-width marks, the
 /// byte order mark) and line or paragraph separators.
-fn hidden(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{00ad}'
-                | '\u{0600}'..='\u{0605}'
-                | '\u{061c}'
-                | '\u{06dd}'
-                | '\u{070f}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
-        )
-}
-
-/// [`hidden`] for other renderers of untrusted names and literals.
-pub(crate) fn is_hidden_or_control(ch: char) -> bool {
-    hidden(ch)
-}
+pub(crate) use crate::display_text::is_hidden_or_control;
 
 /// Resource text as a quoted, escaped literal inside a C comment: quotes,
 /// backslashes, controls and invisible characters escaped, `*/` and `/*`
@@ -1082,7 +1061,7 @@ pub(crate) fn quoted(text: &str) -> String {
             '\t' => out.push_str("\\t"),
             '/' if previous == '*' => out.push_str("\\/"),
             '*' if previous == '/' => out.push_str("\\*"),
-            ch if hidden(ch) => {
+            ch if is_hidden_or_control(ch) => {
                 let _ = write!(out, "\\u{:04x}", u32::from(ch));
             }
             ch => out.push(ch),

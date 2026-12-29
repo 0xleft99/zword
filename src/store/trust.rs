@@ -60,7 +60,9 @@
 // effective user ID, the Windows random generator and the Windows file ID.
 #![allow(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(any(test, feature = "native", not(target_os = "macos")))]
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -72,7 +74,9 @@ use std::sync::{Mutex, OnceLock};
 use anyhow::{Context, Result, ensure};
 use hmac::{Hmac, Mac};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+#[cfg(any(test, feature = "native"))]
+use sha2::Digest;
+use sha2::Sha256;
 
 use crate::io_stats::{Op, timed};
 
@@ -85,6 +89,7 @@ const CAPSULES: &str = "capsules";
 /// entries carry no path, so the oldest are dropped: a capsule produced
 /// longer ago than this many others reads as `Received`.
 const MAX_STORE_ENTRIES: usize = 1024;
+#[cfg(any(test, feature = "native"))]
 const MAX_CAPSULE_ENTRIES: usize = 65_536;
 const MAX_ENTRY_BYTES: u64 = 16 * 1024;
 /// The most artifact IDs one process attests under the recompute policy.
@@ -205,9 +210,11 @@ impl std::fmt::Display for UnauthenticatedCache {
 
 impl std::error::Error for UnauthenticatedCache {}
 
+#[cfg(any(windows, zword_analyzer))]
 #[derive(Debug)]
 pub(crate) struct UnsafeLocalCache;
 
+#[cfg(any(windows, zword_analyzer))]
 impl std::fmt::Display for UnsafeLocalCache {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str(
@@ -216,6 +223,7 @@ impl std::fmt::Display for UnsafeLocalCache {
     }
 }
 
+#[cfg(any(windows, zword_analyzer))]
 impl std::error::Error for UnsafeLocalCache {}
 
 #[cfg(windows)]
@@ -232,6 +240,7 @@ fn local_cached_directory_is_private(root: &Path, directory: &Path) -> Result<()
     crate::windows_path_trust::windows_profile::verify_confidential_directory(directory)
 }
 
+#[cfg(any(test, feature = "native", feature = "dex"))]
 #[cfg(windows)]
 pub(crate) fn admit_local_cached_directory(root: &Path, directory: &Path) -> Result<()> {
     if origin(root) != Origin::Local {
@@ -240,7 +249,7 @@ pub(crate) fn admit_local_cached_directory(root: &Path, directory: &Path) -> Res
     local_cached_directory_is_private(root, directory).map_err(|_| UnsafeLocalCache.into())
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), zword_analyzer))]
 pub(crate) fn admit_local_cached_directory(root: &Path, directory: &Path) -> Result<()> {
     let _ = (root, directory);
     Ok(())
@@ -259,6 +268,7 @@ pub(crate) fn admit_local_cached_file(root: &Path, path: &Path, opened: &File) -
     timed(Op::TrustCheck, admitted).map_err(|_| UnsafeLocalCache.into())
 }
 
+#[cfg(feature = "native")]
 /// [`admit_local_cached_file`] again for a handle it admitted, which has
 /// stayed open since: what can have changed is who may write to the file.
 #[cfg(windows)]
@@ -269,12 +279,14 @@ pub(crate) fn admit_held_local_cached_file(opened: &File) -> Result<()> {
     .map_err(|_| UnsafeLocalCache.into())
 }
 
+#[cfg(feature = "native")]
 #[cfg(not(windows))]
 pub(crate) fn admit_held_local_cached_file(opened: &File) -> Result<()> {
     let _ = opened;
     Ok(())
 }
 
+#[cfg(feature = "native")]
 /// Whether the files of the store at `root` are and stay subject to the
 /// checks of [`admit_local_cached_file`]. Those of a store that is not
 /// `Local` are not checked, and it may become one.
@@ -282,6 +294,7 @@ pub(crate) fn checks_are_settled(root: &Path) -> bool {
     !cfg!(windows) || origin(root) == Origin::Local
 }
 
+#[cfg(zword_analyzer)]
 /// [`admit_local_cached_directory`] for a caller about to list `directory`
 /// and admit files in it with [`admit_local_cached_listed_file`]. Returns
 /// whether the store is [`Origin::Local`], which is when the directory was
@@ -296,6 +309,7 @@ pub(crate) fn admit_local_cached_listing(root: &Path, directory: &Path) -> Resul
     Ok(true)
 }
 
+#[cfg(zword_analyzer)]
 /// [`admit_local_cached_file`] for a file directly in a directory for which
 /// [`admit_local_cached_listing`] just returned true, opened under a name
 /// of the listing made after that call. The origin of the store and the
@@ -343,14 +357,16 @@ fn local_cached_file_is_private(root: &Path, path: &Path, opened: &File) -> Resu
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), zword_analyzer))]
 pub(crate) fn admit_local_cached_file(root: &Path, path: &Path, opened: &File) -> Result<()> {
     let _ = (root, path, opened);
     Ok(())
 }
 
+#[cfg(any(test, feature = "native"))]
 static ATTESTED: Mutex<Option<HashSet<[u8; 32]>>> = Mutex::new(None);
 
+#[cfg(any(test, feature = "native"))]
 fn attest_digest(digest: [u8; 32]) {
     if cache_policy() != CachePolicy::RecomputeUnauthenticated {
         return;
@@ -363,12 +379,14 @@ fn attest_digest(digest: [u8; 32]) {
     }
 }
 
+#[cfg(any(test, feature = "native"))]
 fn is_attested(digest: &[u8; 32]) -> bool {
     ATTESTED
         .lock()
         .is_ok_and(|attested| attested.as_ref().is_some_and(|set| set.contains(digest)))
 }
 
+#[cfg(any(test, feature = "native"))]
 fn parse_id(text: &str) -> Option<[u8; 32]> {
     let bytes = text.as_bytes();
     if bytes.len() != 64 {
@@ -386,6 +404,7 @@ fn parse_id(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+#[cfg(any(test, feature = "native"))]
 fn named_digest(kind: &str, name: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(kind.as_bytes());
@@ -394,6 +413,7 @@ fn named_digest(kind: &str, name: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+#[cfg(any(test, feature = "native"))]
 /// Record that this process computed the artifact with this ID (the SHA-256
 /// of its manifest). Does nothing under the default policy.
 pub(crate) fn attest(artifact_id: &str) {
@@ -402,6 +422,7 @@ pub(crate) fn attest(artifact_id: &str) {
     }
 }
 
+#[cfg(any(test, feature = "native"))]
 /// [`attest`] for a record that has no content ID of its own, such as the
 /// function index: `name` is the path this process published it under. The
 /// file is not bound by content, so this covers a store nobody else writes
@@ -410,6 +431,7 @@ pub(crate) fn attest_named(kind: &str, name: &Path) {
     attest_digest(named_digest(kind, name.as_os_str().as_encoded_bytes()));
 }
 
+#[cfg(any(test, feature = "native"))]
 /// Whether a cached record with this artifact ID may be served from `root`.
 pub(crate) fn admits(root: &Path, artifact_id: &str) -> bool {
     cache_policy() == CachePolicy::ServeLabelled
@@ -417,12 +439,14 @@ pub(crate) fn admits(root: &Path, artifact_id: &str) -> bool {
         || origin(root) == Origin::Local
 }
 
+#[cfg(any(test, feature = "native"))]
 pub(crate) fn admits_named(root: &Path, kind: &str, name: &Path) -> bool {
     cache_policy() == CachePolicy::ServeLabelled
         || is_attested(&named_digest(kind, name.as_os_str().as_encoded_bytes()))
         || origin(root) == Origin::Local
 }
 
+#[cfg(any(test, feature = "native"))]
 /// [`admits`] as an error for a read that names its record.
 pub(crate) fn require(root: &Path, artifact_id: &str, record: &str) -> Result<()> {
     if admits(root, artifact_id) {
@@ -1011,7 +1035,7 @@ fn store_entry(root: &Path) -> Option<(PathBuf, String, PathBuf)> {
 /// link in it). Recording the origin first means a process stopped right
 /// after the rename leaves a generation the next one can recognise as its
 /// own; an entry whose rename never happened names nothing.
-#[cfg_attr(not(zword_linux), allow(dead_code))]
+#[cfg(all(zword_linux, feature = "native"))]
 pub(crate) fn register_store_before_rename(
     staged: &Path,
     final_path: &Path,
@@ -1136,6 +1160,7 @@ fn prune_store_entries(directory: &Path) {
     }
 }
 
+#[cfg(any(test, feature = "native"))]
 /// Remove the oldest quarter of the capsule entries.
 fn prune_capsule_entries(directory: &Path) {
     let Ok(entries) = fs::read_dir(directory) else {
@@ -1421,7 +1446,11 @@ pub(crate) fn prepare_store_root(root: &Path) -> io::Result<()> {
         .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, format!("{error:#}")))?;
     #[cfg(target_os = "macos")]
     let admitted_root = admitted_macos_store_root(root, true)?;
-    if crate::capsule::owns_draft_store(root) {
+    #[cfg(feature = "native")]
+    let draft = crate::capsule::owns_draft_store(root);
+    #[cfg(not(feature = "native"))]
+    let draft = false;
+    if draft {
         declare_scratch(root, Origin::Local);
     } else if created {
         let _ = register_store(root, Origin::Local);
@@ -1689,6 +1718,7 @@ pub fn admit_store_location(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 /// A directory for scratch trees of this process that only this user can
 /// enter: `scratch` in the per-user state directory, created 0700 and
 /// checked for owner and mode on every call. `None` when this installation
@@ -1697,6 +1727,7 @@ pub(crate) fn private_scratch_directory() -> Option<PathBuf> {
     private_scratch_directory_at(installation()?)
 }
 
+#[cfg(any(feature = "native", all(test, any(windows, target_os = "macos"))))]
 fn private_scratch_directory_at(installation: &Installation) -> Option<PathBuf> {
     let directory = installation.directory.join("scratch");
     #[cfg(windows)]
@@ -1734,6 +1765,7 @@ fn capsule_entry(seal: &str) -> Option<PathBuf> {
     Some(registry(CAPSULES)?.join(name))
 }
 
+#[cfg(any(test, feature = "native"))]
 /// Record that this installation produced the capsule with this seal (the
 /// SHA-256 of its bytes). Best effort.
 pub(crate) fn register_capsule(seal: &str) {

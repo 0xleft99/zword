@@ -103,19 +103,29 @@ fn scalar_keys(name: &str) -> [ProfileKey; 4] {
     plans
 }
 
-fn assert_old_first(root: &Path, id: &str, name: &str, address: u64, expected: &str) -> Result<()> {
+fn assert_old_first(
+    root: &Path,
+    id: &str,
+    name: &str,
+    address: u64,
+    expected: &str,
+    runtime: bool,
+) -> Result<()> {
     let [_, _, old_key, _] = scalar_keys(name);
     assert_eq!(old_key.ir_schema_version, 38);
     assert!(semantic_profile_of(Some(&old_key)).has_scalar_floats());
     let old = plan(root, id, old_key)?;
     let before = read_rows(root, id, &old.sweep_id)?;
     let fresh = prepare_sweep(root, id, DiscoveryLimits::default())?;
+    // Cache images use the runtime profile even when the selected
+    // procedure is scalar. An ordinary thin image keeps its previous key.
+    let mut expected_key = SnapshotCpu::X64.plan_key(name);
+    let unmarked = profile_id_for(DiscoveryLimits::default(), &expected_key)?;
+    expected_key.macho_runtime = runtime;
+    assert_eq!(fresh.sweep_id != unmarked, runtime);
     assert_eq!(
         fresh.sweep_id,
-        profile_id_for(
-            DiscoveryLimits::default(),
-            &SnapshotCpu::X64.rendering_key(name)
-        )?
+        profile_id_for(DiscoveryLimits::default(), &expected_key)?
     );
     let after = read_rows(root, id, &fresh.sweep_id)?;
     assert_eq!(before.len(), after.len());
@@ -177,6 +187,7 @@ fn dyld_v194_recovers_the_scalar_return_beside_the_earlier_plan() -> Result<()> 
         MACHO_VIEW_SWEEP_PROFILE,
         FOO,
         "double foo(double xmm0, double xmm1) {\n    return zw_mulsd(mxcsr, xmm0, xmm1);\n}",
+        true,
     )
 }
 
@@ -195,7 +206,7 @@ fn verified_v88_recovers_the_scalar_return_beside_the_earlier_plan() -> Result<(
         ordinary.prepare().sweep_id,
         profile_id_for(
             DiscoveryLimits::default(),
-            &SnapshotCpu::X64.rendering_key(MACHO_X64_DISPATCH_SWEEP_PROFILE)
+            &SnapshotCpu::X64.plan_key(MACHO_X64_DISPATCH_SWEEP_PROFILE)
         )?
     );
     bytes[format..format + 2].copy_from_slice(&6_u16.to_le_bytes());
@@ -206,6 +217,7 @@ fn verified_v88_recovers_the_scalar_return_beside_the_earlier_plan() -> Result<(
         MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE,
         0x1_0000_03b3,
         "double squares(double xmm0) {\n    return zw_mulsd(mxcsr, xmm0, xmm0);\n}",
+        false,
     )
 }
 
@@ -262,7 +274,7 @@ fn whole_register_store_stays_wide_and_reports_uncertain_parameter_order() -> Re
     let body = text(root, id, &after)?;
     assert!(body.contains("uint128_t xmm0, uint128_t xmm1"), "{body}");
     assert!(
-        body.contains("*(uint128_t*)rdi = __x86_float_bits64_multiply"),
+        body.contains("uint128_t *rdi") && body.contains("*rdi = __x86_float_bits64_multiply"),
         "{body}"
     );
     assert!(!body.contains("zw_mulsd"), "{body}");
@@ -467,7 +479,7 @@ fn macho_x64_scalar_dispatch_preserves_old_text_and_neighbor_pins() -> Result<()
         };
         assert_eq!(
             newest.sweep_id,
-            profile_id_for(limits, &cpu.rendering_key(name))?
+            profile_id_for(limits, &cpu.plan_key(name))?
         );
         assert_ne!(newest.sweep_id, fresh.sweep_id);
         assert_eq!(detached()?.sweep_id, newest.sweep_id);

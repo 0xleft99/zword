@@ -149,6 +149,7 @@ fn a_guard_that_tests_something_else_keeps_the_do_while() {
     let mut ir = rotated(long_tail());
     ir.blocks[0].instructions[1].effects = vec![compare(read("rdx"), constant(0))];
     let (now, before) = both("rotated_other_guard", &ir);
+    let before = before.replace("uint64_t *rdx", "const uint64_t *rdx");
     assert!(before.contains("do {"), "{before}");
     assert!(now.contains("do {"), "{now}");
     // The long tail stores RAX, which nothing sets.
@@ -275,4 +276,40 @@ fn a_joined_return_value_is_returned_where_it_is_set() {
     let (now, before) = both("joined_return", &ir);
     assert_eq!(before.matches("return").count(), 1, "{before}");
     assert_eq!(now.matches("return").count(), 2, "{now}");
+}
+
+#[test]
+fn the_first_test_of_a_rotated_loop_reads_memory_before_the_store() {
+    let field = || load(based("rdx", 8));
+    let ir = function(vec![
+        block(
+            0,
+            &[0x20, 3],
+            vec![
+                write("rcx", load(based("rdx", 0))),
+                compare(read("rcx"), field()),
+                branch(0x20, Some("e")),
+            ],
+        ),
+        block(
+            3,
+            &[3, 7],
+            vec![
+                store(based("rdx", 8), read("rcx")),
+                write("rcx", add(read("rcx"), constant(1))),
+                compare(read("rcx"), field()),
+                branch(3, Some("ne")),
+            ],
+        ),
+        block(7, &[0x20], vec![branch(0x20, None)]),
+        block(0x20, &[], long_tail()),
+    ]);
+    let (output, now) = checked_under("rotated_reads", &ir, profile::current());
+    assert!(now.contains("while (") && !now.contains("do {"), "{now}");
+    let emitted = output.emitted.as_ref().unwrap();
+    assert!(!emitted.tree.rotated_reads.is_empty(), "{now}");
+    let mut broken = emitted.tree.clone();
+    broken.rotated_reads.clear();
+    let hir = output.ssa.hir().unwrap();
+    assert!(crate::decompile::eval::run_tree(hir, &broken, &emitted.calls, 1, 100).is_err());
 }

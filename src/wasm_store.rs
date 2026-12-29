@@ -182,8 +182,9 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
     indices: &[u32],
     path: &Path,
     profile: crate::wasm_pseudocode::Profile,
+    cache: &crate::sweep_results::SharedInput<WasmSnapshot>,
 ) -> Result<Vec<Isolated<Result<WasmPseudocodeArtifact>>>> {
-    let snapshot = WasmSnapshot::open(root, binary_id, path)?;
+    let snapshot = cache.get(|| WasmSnapshot::open(root, binary_id, path))?;
     let prepared = wasm::prepare_pseudocode_batch(path, &snapshot.bytes, indices)?;
     let writer = PackedWriter::new(root, binary_id, &snapshot)?;
     // The module is scanned once for the batch; a panic in one function's
@@ -211,7 +212,7 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
     Ok(artifacts)
 }
 
-struct WasmSnapshot {
+pub(crate) struct WasmSnapshot {
     directory: PathBuf,
     module_size: u64,
     bytes: Vec<u8>,

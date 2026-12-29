@@ -1453,10 +1453,16 @@ impl DyldFiles {
 
     /// A NUL-terminated UTF-8 string at a VM address, at most 4 KiB.
     pub fn read_cstring(&self, address: u64) -> Result<Option<String>> {
+        self.read_cstring_limit(address, MAX_CSTRING as u64)
+    }
+
+    pub(crate) fn read_cstring_limit(&self, address: u64, limit: u64) -> Result<Option<String>> {
         let (_, mapping) = self
             .mapping(address)
             .with_context(|| format!("0x{address:x} is not mapped"))?;
-        let available = (mapping.address + mapping.size - address).min(MAX_CSTRING as u64) as usize;
+        let available = (mapping.address + mapping.size - address)
+            .min(limit)
+            .min(MAX_CSTRING as u64) as usize;
         let mut bytes = vec![0; available];
         self.read_vm(address, &mut bytes)?;
         Ok(bytes

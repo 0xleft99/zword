@@ -29,7 +29,7 @@ pub(crate) const M68020_GCC_ARCHITECTURE: &str = "m68020_gcc";
 /// The calling convention a view's code is read under. A raw image does
 /// not say; the user does (`--abi`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Abi {
+pub enum Abi {
     /// No convention: a call may change every register and all memory, and
     /// a function may return in any register or in the condition codes.
     None,
@@ -56,7 +56,7 @@ impl Abi {
         }
     }
 
-    pub(crate) fn for_name(name: &str) -> Option<Self> {
+    pub fn for_name(name: &str) -> Option<Self> {
         match name {
             "none" => Some(Self::None),
             "gcc" => Some(Self::Gcc),

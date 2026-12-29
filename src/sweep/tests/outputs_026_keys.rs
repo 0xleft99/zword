@@ -71,7 +71,7 @@ fn plans_of_x86_64_code_carry_the_outputs_over_their_025_key() {
         MACHO_FLOAT_CHECKS_SWEEP_PROFILE,
     ] {
         for cpu in outputs_025_cpus(name) {
-            let fresh = cpu.rendering_key(name);
+            let fresh = cpu.own_rendering_key(name);
             assert_eq!(fresh, cpu.outputs_025_rendering_key(name), "{name}");
         }
         let mut keys = detached_semantic_keys(profile(name));
@@ -140,7 +140,18 @@ fn plans_that_share_the_rules_carry_the_request_of_one_function() -> Result<()> 
         }
         for cpu in outputs_025_cpus(name) {
             if !common_rules_cpus(name).contains(cpu) {
-                assert_eq!(cpu.rendering_key(name), cpu.own_rendering_key(name));
+                assert_eq!(
+                    cpu.rendering_key(name),
+                    if *cpu == SnapshotCpu::X64 && takes_outputs_026(&cpu.own_rendering_key(name)) {
+                        with_revision_3(cpu.own_rendering_key(name))
+                    } else if *cpu == SnapshotCpu::Other
+                        && matches!(name, SWEEP_PROFILE | MACHO_SLICE_SWEEP_PROFILE)
+                    {
+                        with_revision_2(cpu.own_rendering_key(name))
+                    } else {
+                        with_revision_1(cpu.own_rendering_key(name))
+                    }
+                );
             }
         }
     }
@@ -168,11 +179,23 @@ fn a_plan_of_025_keeps_the_graphs_of_intel_mac_code() -> Result<()> {
         Some(&snapshot),
         || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
     )?;
+    let key = SnapshotCpu::X64.rendering_key(MACHO_X64_DISPATCH_SWEEP_PROFILE);
+    let prior = prepare_sweep_profile(
+        root,
+        binary,
+        plan_limits(DiscoveryLimits::default(), &key),
+        key,
+        Some(&snapshot),
+        || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+    )?;
     let new = fixture.prepare();
     assert_ne!(old.sweep_id, new.sweep_id);
+    assert_ne!(prior.sweep_id, new.sweep_id);
     for (id, analyzer, ends) in [
         (&old.sweep_id, "outputs-025-v1", false),
-        (&new.sweep_id, "outputs-026-v1", true),
+        (&prior.sweep_id, "outputs-026-v1", true),
+        (&new.sweep_id, "x64-selected-v1", true),
+        (&prior.sweep_id, "outputs-026-v1", true),
         (&old.sweep_id, "outputs-025-v1", false),
     ] {
         let (name, text) = outputs_025_keys::swept(&fixture, id, CALLS_DIES)?;

@@ -325,10 +325,25 @@ impl Printer<'_> {
         self.print_low(line, side, bits, min, false);
     }
 
+    /// A 32-bit register division consumes the low words of its two
+    /// inputs. Once their printed types are known, a cast to the exact
+    /// operand type is sufficient even for a zero-extended SSA value.
+    fn x86_division_word(&mut self, line: &mut Line, side: ValueId, signed: bool) {
+        if signed {
+            self.signed_side(line, side, 32);
+        } else {
+            if self.low(side, 32, false).1 != inferred::CTy::U(32) {
+                self.cast(line, side, "uint32_t");
+            }
+            self.print_low(line, side, 32, UNARY, false);
+        }
+    }
+
     /// An x86 division or multiplication with one result printed as the C
     /// operator that computes it exactly (see the module documentation).
     /// `false`, with nothing printed, when the operation has no such form;
     /// the caller then prints the intrinsic.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn exact_x86_effect(
         &mut self,
         line: &mut Line,
@@ -337,6 +352,7 @@ impl Printer<'_> {
         reads: &[crate::decompile::hir::VarId],
         args: &[ValueId],
         result: &str,
+        in_expression: bool,
     ) -> bool {
         if !self.valid_c {
             return false;
@@ -355,6 +371,17 @@ impl Printer<'_> {
         }
         let start = line.text.len();
         let tokens = line.tokens.len();
+        // Both halves of a 32-bit DIV/IDIV or MUL/IMUL are written to
+        // zero-extended registers in long mode. A direct assignment or
+        // return widens the uint32_t expression itself. When folded into
+        // a larger expression the *operator* needs the register width.
+        let widen = self.revision_1
+            && !ia32
+            && in_expression
+            && matches!(
+                effect,
+                Effect::X86Divide { bits: 32, .. } | Effect::X86WideMultiply { bits: 32, .. }
+            );
         let printed = match *effect {
             Effect::X86Divide {
                 ref divisor,
@@ -368,6 +395,31 @@ impl Printer<'_> {
                 let operator = if is_low { " / " } else { " % " };
                 if !self.extends_dividend(low, high, bits, signed) {
                     return false;
+                }
+                if widen {
+                    self.cast(line, id, "uint64_t");
+                }
+                if widen
+                    && self.inferred()
+                    && let IrValue::Read { location } = divisor
+                    && let Location::Register { slice } = location.as_ref()
+                    && slice.bits == 32
+                    && slice.low_bit == 0
+                    && slice.root != X86_MEMORY_OPERAND
+                    && let Some(right) = self.input_of(reads, args, slice.root.as_str())
+                {
+                    // The unsigned operation already yields uint32_t.
+                    // IDIV needs the conversion to the written bit pattern
+                    // before it is widened to the full x64 register.
+                    if signed {
+                        self.cast(line, id, "uint32_t");
+                    }
+                    line.text.push('(');
+                    self.x86_division_word(line, low, signed);
+                    line.text.push_str(operator);
+                    self.x86_division_word(line, right, signed);
+                    line.text.push(')');
+                    return true;
                 }
                 let _ = write!(line.text, "(uint{bits}_t)(");
                 self.typed_low(line, low, bits, signed);
@@ -384,6 +436,9 @@ impl Printer<'_> {
             } => match (is_low, bits) {
                 // The low half: the product modulo 2^bits.
                 (true, 32 | 64) => {
+                    if widen {
+                        self.cast(line, id, "uint64_t");
+                    }
                     let _ = write!(line.text, "(uint{bits}_t)(");
                     self.typed_low(line, low, bits, false);
                     line.text.push_str(" * ");
@@ -394,6 +449,9 @@ impl Printer<'_> {
                 // The high half: the product in the next wider type,
                 // shifted down by the width.
                 (false, 32 | 64) => {
+                    if widen {
+                        self.cast(line, id, "uint64_t");
+                    }
                     let (wide, narrow) = match (bits, signed) {
                         (64, false) => ("unsigned __int128", "uint64_t"),
                         (64, true) => ("__int128", "int64_t"),

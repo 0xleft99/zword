@@ -5,6 +5,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+#[path = "android_resources/xml.rs"]
+pub mod xml;
+
 pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PAGE_ROWS: usize = 64;
 pub const MAX_PAGE_BYTES: usize = 32 * 1024;
@@ -1266,11 +1269,11 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn words(bytes: &mut Vec<u8>, values: &[u32]) {
+    pub(super) fn words(bytes: &mut Vec<u8>, values: &[u32]) {
         bytes.extend(values.iter().flat_map(|value| value.to_le_bytes()));
     }
 
-    fn chunk(kind: u16, header: &[u8], body: &[u8]) -> Vec<u8> {
+    pub(super) fn chunk(kind: u16, header: &[u8], body: &[u8]) -> Vec<u8> {
         assert!(header.len().is_multiple_of(4));
         let size = (8 + header.len() + body.len()).next_multiple_of(4);
         let mut bytes = Vec::with_capacity(size);
@@ -1299,7 +1302,7 @@ mod tests {
         chunk(STRING_POOL, &header, &body)
     }
 
-    fn typed(value_type: u8, data: u32) -> Vec<u8> {
+    pub(super) fn typed(value_type: u8, data: u32) -> Vec<u8> {
         let mut value = vec![8, 0, 0, value_type];
         value.extend(data.to_le_bytes());
         value

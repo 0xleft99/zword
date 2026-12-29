@@ -352,6 +352,7 @@ impl Planner<'_> {
                         self.tally_nodes(default, depth + 1);
                     }
                 }
+                Node::CaseReturn { value, .. } => self.tally(*value, 0),
                 Node::Exit { block } => {
                     let mut operands = self.scratch.pop().unwrap_or_default();
                     terminator_operands(self.function, self.calls, *block, &mut operands);

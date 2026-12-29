@@ -33,7 +33,15 @@ impl Pass<'_> {
     /// parameter's entry values) cuts them to, when it is a standard width
     /// below `bits`.
     pub(super) fn narrow(&self, bits: u16, values: &[ValueId], var: Option<VarIx>) -> Option<u16> {
-        if !matches!(bits, 16 | 32 | 64) {
+        // A scalar consumer of an EE input cuts away the high 64
+        // bits of a 128-bit register. Packed operations do not.
+        let ee = bits == 128
+            && var.is_none()
+            && values.first().is_some_and(|&id| {
+                matches!(self.function.value(id).op,Op::LiveIn(v)
+                if self.function.var_name_ref(v).starts_with("r5900_r"))
+            });
+        if !matches!(bits, 16 | 32 | 64) && !ee {
             return None;
         }
         let mut widest = 0u16;
@@ -55,7 +63,8 @@ impl Pass<'_> {
                     // variable is never printed.
                     Op::Phi { .. } if self.exact && self.tree.var(reader).is_none() => {}
                     Op::Extract { lo: 0, v }
-                        if v == member && matches!(value.bits, 8 | 16 | 32) =>
+                        if v == member
+                            && (matches!(value.bits, 8 | 16 | 32) || ee && value.bits == 64) =>
                     {
                         widest = widest.max(value.bits);
                     }
@@ -64,6 +73,23 @@ impl Pass<'_> {
             }
         }
         (widest > 0 && widest < bits).then_some(widest)
+    }
+
+    /// A 32-bit read alongside address-size arithmetic, e.g. MSVC's
+    /// `test ecx,ecx; lea eax,[rcx*2+7]`. A carry can only travel up in
+    /// the operations accepted by low_reads. Every chain must end in a
+    /// cut, including ones that start with the full 64-bit register.
+    pub(super) fn arithmetic_low32(&self, values: &[ValueId]) -> bool {
+        let &[entry] = values else {
+            return false;
+        };
+        self.printed.of(entry).iter().any(|&user| {
+            let User::Value(reader) = user else {
+                return false;
+            };
+            let value = self.function.value(reader);
+            value.bits == 32 && matches!(value.op, Op::Extract { lo: 0, .. })
+        }) && self.low_reads(entry, (32, 64), false, &mut { MAX_LOW_READS })
     }
 
     /// A whole argument register passed to a known 32-bit integer
@@ -702,6 +728,7 @@ impl Pass<'_> {
         calls: &CallTable,
         nodes: &[(Owner, Vec<ValueId>)],
         inferred: &mut Inferred,
+        views: bool,
     ) -> Vec<(Owner, u16)> {
         let function = self.function;
         let mut node_of: IdMap<ValueId, usize> = IdMap::default();
@@ -760,6 +787,9 @@ impl Pass<'_> {
                 // Reads.
                 for &user in self.users(member) {
                     let reader = match user {
+                        User::Whole(block) if views && self.preserved_input(member, block) => {
+                            continue;
+                        }
                         User::Argument => continue,
                         User::Whole(_) => {
                             ev.casts += 1;

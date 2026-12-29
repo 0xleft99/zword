@@ -1,4 +1,4 @@
-//! Operands of AArch64 and ARM32 operations printed by their role.
+//! Operands of AArch64, ARM32 and EE operations printed by their role.
 //!
 //! An effect intrinsic's inputs are the registers its instruction reads,
 //! kept as a set in register-name order (`ssa_build::effect_access`). The
@@ -140,7 +140,12 @@ impl Printer<'_> {
     ) -> bool {
         enum Shown {
             Register(crate::decompile::hir::VarId, ValueId),
+            Lane(crate::decompile::hir::VarId, ValueId, u8, u8),
             Literal(String),
+            Vf00,
+        }
+        if !self.vector_operands && matches!(effect, Effect::Aarch64VectorFloat { .. }) {
+            return false;
         }
         let Some(roles) = effect_roles(effect) else {
             return false;
@@ -151,6 +156,17 @@ impl Printer<'_> {
             let owned;
             let operand = match operand {
                 Role::Value(value) => value,
+                Role::Lane(slice, width) => {
+                    let Some((&var, &arg)) = reads
+                        .iter()
+                        .zip(args)
+                        .find(|&(&var, _)| function.var_is(var, &slice.root))
+                    else {
+                        return false;
+                    };
+                    shown.push((key, Shown::Lane(var, arg, slice.low_bit, width)));
+                    continue;
+                }
                 Role::Slice(slice) => {
                     owned = IrValue::Read {
                         location: Box::new(Location::Register {
@@ -161,6 +177,10 @@ impl Printer<'_> {
                 }
             };
             let text = match operand {
+                IrValue::R5900Vector {
+                    op: crate::ir::R5900VectorOp::Vf00,
+                    operands,
+                } if operands.is_empty() => Shown::Vf00,
                 IrValue::Constant { value: 0, .. } if float => Shown::Literal("0.0".to_owned()),
                 IrValue::Constant { value, .. } if *value < 10 => Shown::Literal(value.to_string()),
                 IrValue::Constant { value, .. } => Shown::Literal(format!("{value:#x}")),
@@ -180,6 +200,20 @@ impl Printer<'_> {
             let _ = write!(line.text, "{key}=");
             match text {
                 Shown::Register(_, arg) => self.operand(line, *arg, TERNARY + 1),
+                Shown::Lane(_, arg, lo, bits) => {
+                    let name = format!("__extract128_{bits}_at{lo}");
+                    self.call_like(line, id, &name, &[*arg]);
+                }
+                Shown::Vf00 => {
+                    self.token(
+                        line,
+                        "__r5900_vf00",
+                        TokenKind::Intrinsic,
+                        value.origin,
+                        value.basis,
+                    );
+                    line.text.push_str("()");
+                }
                 Shown::Literal(text) => {
                     self.token(line, text, TokenKind::Literal, value.origin, value.basis)
                 }
@@ -190,7 +224,7 @@ impl Printer<'_> {
                 || hidden(var)
                 || shown
                     .iter()
-                    .any(|(_, text)| matches!(text, Shown::Register(role, _) if *role == var))
+                    .any(|(_, text)| matches!(text, Shown::Register(role, _) | Shown::Lane(role,..) if *role == var))
             {
                 continue;
             }
@@ -206,6 +240,7 @@ impl Printer<'_> {
 enum Role<'a> {
     Value(&'a IrValue),
     Slice(&'a RegisterSlice),
+    Lane(&'a RegisterSlice, u8),
 }
 
 const SOURCES: [&str; 4] = ["src1", "src2", "src3", "src4"];
@@ -215,10 +250,8 @@ const SOURCES: [&str; 4] = ["src1", "src2", "src3", "src4"];
 /// effects that read two or more operands in different roles. `None` for
 /// every other effect, and for an address that is not one base register.
 ///
-/// The lane-wise floating-point effects (`Effect::Aarch64VectorFloat`)
-/// keep their register list: their operations of two operands are an
-/// addition and a multiplication, and FMLA's accumulator is the register
-/// the result's name gives.
+/// Packed floating-point operands are ordered as well in revision 2.
+/// An indexed operand may read just one lane of either half of its source.
 fn effect_roles(effect: &Effect) -> Option<Vec<(&'static str, Role<'_>, bool)>> {
     fn base(address: &crate::ir::EffectiveAddress) -> Option<&RegisterSlice> {
         let parts: &crate::ir::EffectiveAddressParts = address;
@@ -227,6 +260,82 @@ fn effect_roles(effect: &Effect) -> Option<Vec<(&'static str, Role<'_>, bool)>> 
             .flatten()
     }
     match effect {
+        Effect::R5900Accumulator { operands, .. } if !operands.is_empty() => Some(
+            ["src1", "src2"]
+                .into_iter()
+                .zip(operands)
+                .map(|(key, operand)| (key, Role::Value(operand), false))
+                .collect(),
+        ),
+        Effect::R5900VuMath { math } => Some(
+            math.roles()
+                .map(|(key, operand)| (key, Role::Value(operand), false))
+                .collect(),
+        ),
+        Effect::R5900Float { operands, .. } => {
+            let skip = usize::from(
+                operands
+                    .first()
+                    .is_some_and(|s| s.root == crate::ir::r5900_ir::float::ACC),
+            );
+            let keys = &["acc", "src1", "src2"][1 - skip..];
+            Some(
+                keys.iter()
+                    .zip(operands)
+                    .map(|(&key, operand)| (key, Role::Slice(operand), false))
+                    .collect(),
+            )
+        }
+        Effect::Aarch64VectorFloat {
+            op,
+            operands,
+            destination,
+            ..
+        } => {
+            let keys = if operands.len() == 3 {
+                &["acc", "src1", "src2"][..]
+            } else {
+                &SOURCES[..]
+            };
+            let mut roles: Vec<_> = keys
+                .iter()
+                .zip(operands)
+                .enumerate()
+                .map(|(i, (&key, slice))| {
+                    let operand = if op.indexed() && i + 1 == operands.len() {
+                        Role::Lane(slice, slice.bits)
+                    } else {
+                        Role::Slice(slice)
+                    };
+                    (key, operand, false)
+                })
+                .collect();
+            if matches!(
+                op,
+                crate::ir::Aarch64VectorFloatOp::NarrowConvert { upper: true }
+            ) {
+                // The source can alias the old destination. It performs
+                // two distinct roles even when SSA has only one root.
+                roles.push(("preserve_low", Role::Lane(destination, 64), false));
+            }
+            Some(roles)
+        }
+        Effect::Aarch64Float { op, operands, .. } if op.indexed() => {
+            let IrValue::Read { location } = operands.get(1)? else {
+                return None;
+            };
+            let Location::Register { slice } = location.as_ref() else {
+                return None;
+            };
+            let mut roles = vec![
+                ("src1", Role::Value(&operands[0]), true),
+                ("src2", Role::Lane(slice, slice.bits), true),
+            ];
+            if let Some(acc) = operands.get(2) {
+                roles.push(("acc", Role::Value(acc), true));
+            }
+            Some(roles)
+        }
         Effect::Aarch64Float { operands, .. } if (2..=SOURCES.len()).contains(&operands.len()) => {
             Some(
                 SOURCES

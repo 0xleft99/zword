@@ -7,6 +7,10 @@
 use serde::{Deserialize, Serialize};
 
 pub const MAX_BLOCKS: usize = 4_096;
+/// Branch-dense PE x64 owners have a stricter instruction ceiling and
+/// retain the normal dominance, expression, SSA value and work limits.
+pub(crate) const DENSE_PE_BLOCKS: usize = 8_192;
+pub(crate) const DENSE_PE_INSTRUCTIONS: usize = 16_384;
 pub const MAX_INSTRUCTIONS: usize = 65_536;
 pub const MAX_EFFECTS: usize = 131_072;
 pub const MAX_VALUES: usize = 1_000_000;

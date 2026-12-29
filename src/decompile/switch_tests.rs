@@ -503,6 +503,70 @@ pub(crate) fn defaulted_dispatch() -> FunctionIr {
 }
 
 #[test]
+fn a_shared_default_with_different_inputs_keeps_both_assignments() {
+    use crate::decompile::{
+        profile,
+        structure_check::{self, TextCheck},
+    };
+    let ir = function(vec![
+        block(
+            0,
+            &[0x100, 4],
+            vec![
+                write("rcx", and(read("rcx"), constant(7))),
+                write("rdx", constant(21)),
+                compare(read("rcx"), constant(2)),
+                branch(0x100, Some("a")),
+            ],
+        ),
+        block(
+            4,
+            &[0x10, 0x20, 0x100],
+            vec![write("rdx", constant(42)), dispatch("rcx")],
+        ),
+        block(0x10, &[], vec![write("rax", constant(1)), ret()]),
+        block(0x20, &[], vec![write("rax", constant(2)), ret()]),
+        block(0x100, &[], vec![write("rax", read("rdx")), ret()]),
+    ]);
+    let side = pe_side(5, evidence(&[0x10, 0x100, 0x20]));
+    let output = crate::decompile::emit::tests::run_profile(&ir, Some(side), profile::current());
+    let text = text(&output);
+    assert!(
+        text.contains("switch (") && text.contains("case 1:"),
+        "{text}"
+    );
+    assert_eq!(
+        structure_check::check(&ir, &output, 0..128),
+        TextCheck::Passed { compared: 128 },
+        "{text}"
+    );
+    let emitted = output.emitted.as_ref().unwrap();
+    let function = output.ssa.hir().unwrap();
+    let mut seen = [false; 8];
+    for seed in 0..128 {
+        let selector = (Machine::new(seed).register("rcx").unwrap() & 7) as usize;
+        seen[selector] = true;
+        let expected = match selector {
+            0 => 1,
+            1 => 42,
+            2 => 2,
+            _ => 21,
+        };
+        let actual = eval::run_tree(function, &emitted.tree, &emitted.calls, seed, 10000).unwrap();
+        assert_eq!(
+            actual
+                .observed
+                .iter()
+                .find(|(v, _)| matches!(v,Variable::Register{root} if root=="rax"))
+                .map(|(_, v)| v),
+            Some(&V::Int(Some(expected))),
+            "selector {selector} {text}"
+        );
+    }
+    assert!(seen.into_iter().all(|v| v));
+}
+
+#[test]
 fn the_default_of_a_folded_guard_takes_values_past_the_table_and_entries_that_go_there() {
     let ir = defaulted_dispatch();
     let output = run(&ir, Some(pe_side(3, evidence(&[0x10, 0x100, 0x20]))));
@@ -1286,4 +1350,141 @@ fn a_clamped_arm64e_table_behind_a_guard_is_a_switch() {
         assert!(printed.contains("__jump_indirect"), "{printed}");
         assert!(!printed.contains("switch ("), "{printed}");
     }
+}
+
+#[test]
+fn x64_guard_on_a_low_word_requires_a_real_extension_of_the_index() {
+    use crate::decompile::ssa_build::tests::read_bits;
+    use crate::ir::FlagRule;
+    for form in 0..4 {
+        let mut ir = table_dispatch();
+        let low = || read_bits("rcx", 32);
+        let wide = || Value::Extend {
+            value: Box::new(low()),
+            bits: 64,
+            signed: false,
+        };
+        let full = match form {
+            0 => read("rcx"),
+            1 => add(wide(), constant(1 << 32)),
+            2 => Value::Extend {
+                value: Box::new(low()),
+                bits: 64,
+                signed: true,
+            },
+            _ => add(
+                Value::Binary {
+                    op: BinaryOp::Xor,
+                    left: Box::new(wide()),
+                    right: Box::new(constant(1 << 31)),
+                    bits: 64,
+                },
+                constant(0xffff_ffff_8000_0000),
+            ),
+        };
+        ir.blocks[0] = block(
+            0,
+            &[0x100, 3],
+            vec![
+                write("rcx", full),
+                Effect::Flags {
+                    op: BinaryOp::Subtract,
+                    rule: FlagRule::X86Subtract,
+                    left: low(),
+                    right: Value::Constant { value: 3, bits: 32 },
+                    bits: 32,
+                },
+                branch(0x100, Some("a")),
+            ],
+        );
+        let mut table = evidence(&[0x10, 0x20, 0x10, 0x30]);
+        table.encoding = "x86_64_absolute64".into();
+        if form == 3 {
+            let previous = crate::decompile::emit::tests::run_profile(
+                &ir,
+                Some(pe_side(3, table.clone())),
+                crate::decompile::profile::revision_2(),
+            );
+            assert!(text(&previous).contains("__jump_indirect"));
+        }
+        let output = crate::decompile::emit::tests::run_profile(
+            &ir,
+            Some(pe_side(3, table)),
+            crate::decompile::profile::current(),
+        );
+        let s = text(&output);
+        assert_eq!(s.contains("switch ("), form >= 2, "{form}: {s}");
+        assert_eq!(s.contains("__jump_indirect"), form < 2, "{form}: {s}");
+        if form >= 2 {
+            traces(&ir, &output);
+        }
+    }
+}
+
+#[test]
+fn x64_rounded_rows_keep_the_bias_of_the_original_limit() {
+    let mut ir = table_dispatch();
+    ir.blocks[0] = block(
+        0,
+        &[0x100, 3],
+        vec![
+            write("rdx", add(read("rcx"), constant(0u64.wrapping_sub(42)))),
+            compare(read("rdx"), constant(3)),
+            branch(0x100, Some("a")),
+        ],
+    );
+    ir.blocks[1] = block(
+        3,
+        &[0x10, 0x20, 0x30],
+        vec![
+            write(
+                "r8",
+                Value::Binary {
+                    op: BinaryOp::ShiftRight,
+                    left: Box::new(and(
+                        add(read("rcx"), constant(0u64.wrapping_sub(41))),
+                        constant(!1),
+                    )),
+                    right: Box::new(constant(1)),
+                    bits: 64,
+                },
+            ),
+            dispatch("r8"),
+        ],
+    );
+    let mut proof = evidence(&[0x10, 0x20, 0x30]);
+    proof.encoding = "x86_64_rounded_absolute64".into();
+    proof.selector_proof = Some(SelectorProof::RoundedUnsigned {
+        compare_address: 1,
+        source: "rdx".into(),
+        input_upper_bound: 3,
+        addend: 1,
+        mask: !1,
+        shift: 1,
+        calculation_addresses: vec![3],
+    });
+    let previous = crate::decompile::emit::tests::run_profile(
+        &ir,
+        Some(pe_side(4, proof.clone())),
+        crate::decompile::profile::revision_2(),
+    );
+    assert!(text(&previous).contains("__jump_indirect"));
+    let output = crate::decompile::emit::tests::run_profile(
+        &ir,
+        Some(pe_side(4, proof.clone())),
+        crate::decompile::profile::current(),
+    );
+    let s = text(&output);
+    assert!(
+        s.contains("switch (") && s.contains("case 0x2b: case 0x2c:"),
+        "{s}"
+    );
+    traces(&ir, &output);
+    proof.entries[1].target_address = 0x10;
+    let bad = crate::decompile::emit::tests::run_profile(
+        &ir,
+        Some(pe_side(4, proof)),
+        crate::decompile::profile::current(),
+    );
+    assert!(text(&bad).contains("__jump_indirect"));
 }

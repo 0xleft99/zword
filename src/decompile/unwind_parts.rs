@@ -1850,6 +1850,29 @@ pub(super) struct Report {
     pub(super) pads: Option<Pads>,
 }
 
+/// Use the same lookup and ownership policy in profile selection and
+/// rendering. The routines named by a table are outside the ordinary CFG.
+pub(super) fn entry_at_start(
+    graph: &FunctionGraph,
+    profile: &SemanticProfile,
+    callees: &dyn CalleeSource,
+) -> Option<std::sync::Arc<UnwindEntry>> {
+    let (format, architecture) = (graph.format.as_str(), graph.architecture.as_str());
+    let owners = profile.has_unwind_owners();
+    let later = profile.has_outputs_025_later();
+    let entry = if owners {
+        callees.unwind_entry_with(graph.entry, profile.has_x64_call_evidence(), true)
+    } else {
+        callees.unwind_entry_for(graph.entry, profile.has_x64_call_evidence())
+    };
+    let entry = entry.or_else(|| {
+        (later && (format, architecture) == ("elf", "x86_64"))
+            .then(|| callees.unwind_entry_later(graph.entry))
+            .flatten()
+    });
+    entry.filter(|entry| entry.start == graph.entry)
+}
+
 /// The report for `graph` under `profile`, from the image's answers;
 /// `None` when the profile has no unwind-parts layer, the graph is of an
 /// image whose rows are not read under it, or the tables say nothing the
@@ -1868,17 +1891,7 @@ pub(super) fn report(
     }
     let mut report = Report::default();
     let owners = profile.has_unwind_owners();
-    let entry = if owners {
-        callees.unwind_entry_with(graph.entry, profile.has_x64_call_evidence(), true)
-    } else {
-        callees.unwind_entry_for(graph.entry, profile.has_x64_call_evidence())
-    };
-    let entry = entry.or_else(|| {
-        (later && (format, architecture) == ("elf", "x86_64"))
-            .then(|| callees.unwind_entry_later(graph.entry))
-            .flatten()
-    });
-    if let Some(entry) = entry.filter(|entry| entry.start == graph.entry) {
+    if let Some(entry) = entry_at_start(graph, profile, callees) {
         from_unwind_entry(&mut report, &entry, graph, callees, owners);
     }
     if let Some((at, depth)) = x87_result(graph, later) {
@@ -2474,7 +2487,7 @@ pub(super) fn apply(
     decompilation: &mut Decompilation,
     mut report: Report,
     mut routines: BTreeMap<u64, PadRoutine>,
-) {
+) -> usize {
     let mut header = std::mem::take(&mut report.lines);
     let mut after = Vec::new();
     if let Some(pads) = report.pads.take() {
@@ -2582,6 +2595,7 @@ pub(super) fn apply(
                 (decompilation.confidence.as_mut(), routine.confidence)
             {
                 total.abi_assumed_calls += part.abi_assumed_calls;
+                total.abi_result_assumptions += part.abi_result_assumptions;
                 total.prototype_calls += part.prototype_calls;
                 total.documented_arc_signature_calls += part.documented_arc_signature_calls;
                 total.summary_calls += part.summary_calls;
@@ -2594,6 +2608,7 @@ pub(super) fn apply(
         }
     }
     let header: Vec<_> = header.into_iter().map(super::pe_catch::comment).collect();
+    let inserted = header.len();
     decompilation.lines.splice(0..0, header);
     decompilation.lines.extend(after);
     for (address, reason) in report.unknowns {
@@ -2604,6 +2619,7 @@ pub(super) fn apply(
     {
         confidence.min = Confidence::Low;
     }
+    inserted
 }
 
 /// The first line of a result the x87 register stack holds at a return.

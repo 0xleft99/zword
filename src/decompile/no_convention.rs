@@ -2,9 +2,9 @@
 //! know, as that of the PlayStation 2 and of the Cell processors.
 //!
 //! Nothing says there which registers hold parameters and where a result is.
-//! The text declares neither, so `int add(int a, int b)` would read
-//! `void add() {}`, and an instruction that only makes the result is gone from
-//! it. Such a function is partial, with the reason.
+//! Revision 1 can show observed register values on selected targets. They
+//! have low confidence and stay local to that function. Older profiles can
+//! lose instructions used only to compute a return value.
 
 use super::abi::AbiId;
 use super::hir::{Function, IssueKind, Status};
@@ -12,6 +12,74 @@ use super::pipeline::GraphSideInfo;
 use super::profile::SemanticProfile;
 use super::ssa_build::registers_of;
 use crate::ir::{Effect, FunctionIr};
+
+pub(super) fn shows_registers(side: &GraphSideInfo) -> bool {
+    (side.format == "elf" && side.architecture == crate::mips::R5900_ARCHITECTURE)
+        || (side.format == "raw_firmware" && crate::retro::Cpu::parse(&side.architecture).is_some())
+        || crate::dos::is_real_mode(&side.format)
+}
+
+/// List only incoming values used by the printed body. In particular
+/// these are not argument positions to propagate to callers.
+pub(super) fn register_inputs(
+    function: &Function,
+    table: &super::calls::CallTable,
+    summary: &mut super::summary::FunctionSummary,
+) {
+    use super::{
+        confidence::Confidence,
+        hir::Op,
+        summary::{Param, ParamPlace},
+    };
+    let used = super::summary::printed_uses(function, table);
+    for (id, value) in function.values.iter().enumerate() {
+        let Op::LiveIn(var) = value.op else {
+            continue;
+        };
+        if !used[id] {
+            continue;
+        }
+        let crate::ssa::Variable::Register { root } = &function.vars[usize::from(var)].variable
+        else {
+            continue;
+        };
+        let name = root.as_str();
+        if !(crate::retro::lift::bits(name).is_some()
+            || name.starts_with("r5900_r")
+            || name.starts_with("r5900_f")
+            || crate::ir::r5900_ir::vu::bits(name).is_some()
+            || name.starts_with("r5900_hi")
+            || name.starts_with("r5900_lo")
+            || name == crate::ir::r5900_ir::SHIFT_AMOUNT
+            || name == crate::ir::r5900_ir::float::ACC
+            || matches!(
+                name,
+                "AX" | "BX" | "CX" | "DX" | "BP" | "SP" | "SI" | "DI" | "CS" | "DS" | "ES" | "SS"
+            ))
+        {
+            continue;
+        }
+        if !summary
+            .inputs
+            .iter()
+            .any(|p| p.place == ParamPlace::Register(var))
+        {
+            summary.inputs.push(Param {
+                place: ParamPlace::Register(var),
+                name: name.to_owned(),
+                confidence: Confidence::Low,
+            });
+        }
+    }
+    summary.inputs.sort_by_key(|p| {
+        let rank = p
+            .name
+            .strip_prefix("r5900_r")
+            .and_then(|n| n.parse::<u8>().ok())
+            .unwrap_or(u8::MAX);
+        (rank, p.name.clone())
+    });
+}
 
 /// Whether nothing is known of how a function of `ir` is called. The 68000
 /// family has a rule of its own (`m68k_results`).
@@ -52,7 +120,12 @@ pub(super) fn settle(
     });
     if uses {
         let entry = function.entry;
-        super::m68k_results::add_issue(function, IssueKind::ConventionNotKnown, entry);
+        let reason = if profile.has_revision_1() && side.is_some_and(shows_registers) {
+            IssueKind::RegisterConventionUnknown
+        } else {
+            IssueKind::ConventionNotKnown
+        };
+        super::m68k_results::add_issue(function, reason, entry);
         function.status = Status::Partial;
     }
 }

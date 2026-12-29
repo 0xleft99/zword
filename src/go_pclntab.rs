@@ -8,16 +8,36 @@ use std::ops::Range;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MAX_TABLE_BYTES: usize = 16 * 1024 * 1024;
+/// Large stripped Go programs can exceed 16 MiB in the PC and name tables
+/// combined (Caddy 2.11.9 uses 17.13 MiB). The image reader also charges
+/// this read against its cumulative metadata budget.
+pub(crate) const MAX_TABLE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const LEGACY_MAX_TABLE_BYTES: usize = 16 * 1024 * 1024;
 const HEADER_PREFIX_BYTES: usize = 8;
 const ROW_BYTES: usize = 8;
-const MAX_NAME_BYTES: usize = 512;
+/// Keep the former worst-case allocation for decoded rows. Each row used
+/// at least eight bytes plus a 40-byte Go 1.18 record in the 16 MiB table.
+pub(crate) const MAX_FUNCTIONS: usize = LEGACY_MAX_TABLE_BYTES / (ROW_BYTES + 40);
+/// Match the function index for long names of instantiated Go generics.
+const MAX_NAME_BYTES: usize = 1024;
 /// Total copied name bytes one table may allocate. Real Go binaries name
 /// every function in a few MiB; a crafted table can otherwise duplicate one
-/// 512-byte name once per row.
+/// long name once per row.
 const MAX_TOTAL_NAME_BYTES: usize = 16 * 1024 * 1024;
 const FUNC_ARGS_OFFSET: usize = 8;
 const FUNC_DEFER_RETURN_OFFSET: usize = 12;
+
+pub(crate) const SKIPPED: &str = "Go PCLN metadata skipped";
+pub(crate) const LEGACY_EXTENT_WARNING: &str = "Go PCLN metadata skipped: Go PCLN or text \
+    section has an invalid, overlapping or oversized extent";
+
+/// Older ELF and Mach-O indexes cannot distinguish a table over 16 MiB
+/// from overlapping sections. New readers report each cause separately.
+pub(crate) fn has_legacy_extent_warning(warnings: &[String]) -> bool {
+    warnings
+        .iter()
+        .any(|warning| warning.ends_with(LEGACY_EXTENT_WARNING))
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -119,7 +139,8 @@ fn release_number(value: &str) -> Option<u32> {
 pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTable> {
     ensure!(
         bytes.len() <= MAX_TABLE_BYTES,
-        "Go pclntab exceeds the metadata limit"
+        "Go pclntab size {} bytes exceeds the {MAX_TABLE_BYTES} byte limit",
+        bytes.len()
     );
     let prefix = bytes
         .get(..HEADER_PREFIX_BYTES)
@@ -195,7 +216,7 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
         total <= (table.len() - terminal - 4) / fixed_bytes,
         "Go pclntab function records exceed the table"
     );
-    let count = total.min(limit);
+    let count = total.min(limit).min(MAX_FUNCTIONS);
     let mut entries = Vec::with_capacity(count);
     let mut invalid_names = false;
     let mut name_bytes = 0usize;
@@ -660,6 +681,21 @@ mod tests {
         let terminal = 0x10 + 16 * count;
         put32(&mut bytes, functab + count * ROW_BYTES, terminal as u32);
         bytes
+    }
+
+    #[test]
+    fn long_go_names_fit_the_index_but_still_have_a_limit() -> Result<()> {
+        for len in [707, 1024, 1025] {
+            let name = "x".repeat(len);
+            let bytes = fixture_with_name(1, &name);
+            let parsed = parse(&bytes, 0x1000..0x1030, 1)?;
+            assert_eq!(
+                parsed.entries[0].name.as_deref(),
+                (len <= 1024).then_some(name.as_str())
+            );
+            assert_eq!(parsed.invalid_names, len > 1024);
+        }
+        Ok(())
     }
 
     /// Raising the row cap must not let a crafted table duplicate one long

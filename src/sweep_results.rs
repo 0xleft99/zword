@@ -1,13 +1,17 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(windows), all(test, feature = "native")))]
 use std::fs::OpenOptions;
-use std::fs::{self, File, TryLockError};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
+#[cfg(any(feature = "native", feature = "dex", feature = "wasm", feature = "cil"))]
+use std::io::{Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(feature = "wasm", feature = "cil", all(test, feature = "native")))]
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
@@ -21,7 +25,18 @@ pub(crate) use dex_bundle::MAX_DEX_RUN_ROWS;
 
 use crate::io_stats::{self, Op};
 use crate::store::is_redirect;
-use crate::sweep::{SweepResult, SweepResultStatus, open_lock};
+#[cfg(feature = "native")]
+use crate::sweep::SweepResult;
+use crate::sweep::SweepResultStatus;
+#[cfg(any(
+    test,
+    zword_linux,
+    feature = "wasm",
+    feature = "cil",
+    feature = "jvm",
+    feature = "dex"
+))]
+use crate::sweep::open_lock;
 
 pub(crate) const MAX_BATCH_ROWS: usize = 32;
 const MAX_ROW_BYTES: usize = 4096;
@@ -38,20 +53,25 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 /// Diagnostic prefix of a durable failed row recorded for a candidate whose
 /// analysis panicked. The message and source location follow the prefix.
 pub const PANIC_DIAGNOSTIC_PREFIX: &str = "panic: ";
+#[cfg(any(feature = "native", feature = "dex", feature = "wasm", feature = "cil"))]
 /// Diagnostic prefix of a durable failed row recorded once a candidate has
 /// used every transient-error attempt. It is distinct from analysis failures.
 pub const RETRIES_EXHAUSTED_DIAGNOSTIC_PREFIX: &str = "retries_exhausted: ";
+#[cfg(feature = "native")]
 /// Diagnostic prefix of a durable failed row recorded when a candidate ran
 /// past the caller's wall-clock deadline.
 pub const DEADLINE_DIAGNOSTIC_PREFIX: &str = "deadline: ";
+#[cfg(feature = "native")]
 /// Diagnostic prefix of a durable failed row recorded for a candidate that
 /// was being analyzed when its sweep process ended (a stack overflow or
 /// another abort that isolation cannot catch). It is not analyzed again.
 pub const ABORTED_DIAGNOSTIC_PREFIX: &str = "aborted: ";
+#[cfg(any(feature = "native", feature = "dex", feature = "wasm", feature = "cil"))]
 /// Attempts, counted across slices and processes, that may end in a transient
 /// store or I/O error before the candidate is recorded as failed.
 pub const MAX_TRANSIENT_ATTEMPTS: u32 = 5;
 const MAX_DIAGNOSTIC_CHARS: usize = 512;
+#[cfg(any(feature = "native", feature = "dex", feature = "wasm", feature = "cil"))]
 const MAX_ATTEMPT_RECORD_BYTES: u64 = 16;
 
 thread_local! {
@@ -164,6 +184,7 @@ pub(crate) fn isolate<T>(work: impl FnOnce() -> T) -> std::result::Result<T, Str
     })
 }
 
+#[cfg(any(feature = "native", feature = "dex", feature = "wasm", feature = "cil"))]
 /// A store or operating-system I/O error can succeed when repeated. Bounds
 /// and format errors raised while decoding input bytes, and errors that
 /// describe the lasting shape of the store such as a colliding name, are
@@ -176,6 +197,7 @@ pub(crate) fn isolate<T>(work: impl FnOnce() -> T) -> std::result::Result<T, Str
 pub(crate) fn is_transient(error: &anyhow::Error) -> bool {
     // The original I/O failure may have been transient, but this writer
     // discarded its packs. Repeating the operation cannot recreate them.
+    #[cfg(feature = "native")]
     if error.is::<crate::batch_pack::BatchPacksDiscarded>() {
         return false;
     }
@@ -193,6 +215,7 @@ pub(crate) fn is_transient(error: &anyhow::Error) -> bool {
     })
 }
 
+#[cfg(feature = "native")]
 /// Whether an operation failed because the process or the system has no more
 /// files to open. That says nothing about the function being analyzed, so no
 /// attempt is counted for it.
@@ -205,6 +228,7 @@ pub(crate) fn out_of_open_files(error: &anyhow::Error) -> bool {
         .any(|code| codes.contains(&code))
 }
 
+#[cfg(feature = "native")]
 /// `error`, which ended a sweep, with what to do where the limit of open
 /// files is the reason.
 pub(crate) fn explain_open_files(error: anyhow::Error) -> anyhow::Error {
@@ -219,6 +243,7 @@ pub(crate) fn explain_open_files(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+#[cfg(any(feature = "native", feature = "dex", feature = "wasm", feature = "cil"))]
 fn is_transient_kind(kind: ErrorKind) -> bool {
     !matches!(
         kind,
@@ -236,6 +261,7 @@ fn is_transient_kind(kind: ErrorKind) -> bool {
     )
 }
 
+#[cfg(any(feature = "native", feature = "dex", feature = "wasm", feature = "cil"))]
 /// Count one transient attempt in the claim file while its lock is held. The
 /// count survives the process so retries stay bounded across slices. A claim
 /// file that cannot be updated reports only this attempt. A claim that is
@@ -269,6 +295,7 @@ pub(crate) fn record_transient_attempt(mut claim: &File) -> u32 {
     attempts
 }
 
+#[cfg(any(feature = "native", feature = "dex", feature = "wasm", feature = "cil"))]
 /// The diagnostic of the failed row that ends a candidate's transient retries.
 pub(crate) fn retries_exhausted_diagnostic(attempts: u32, last_error: &str) -> String {
     let last: String = last_error.chars().take(256).collect();
@@ -278,6 +305,7 @@ pub(crate) fn retries_exhausted_diagnostic(attempts: u32, last_error: &str) -> S
     )
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn deadline_diagnostic(limit: std::time::Duration) -> String {
     bounded_diagnostic(
         DEADLINE_DIAGNOSTIC_PREFIX,
@@ -288,6 +316,13 @@ pub(crate) fn deadline_diagnostic(limit: std::time::Duration) -> String {
     )
 }
 
+#[cfg(any(
+    test,
+    feature = "wasm",
+    feature = "cil",
+    feature = "jvm",
+    feature = "dex"
+))]
 /// One member of an isolated batch.
 pub(crate) enum Isolated<A> {
     Built(A),
@@ -295,6 +330,7 @@ pub(crate) enum Isolated<A> {
     Panicked(String),
 }
 
+#[cfg(any(feature = "wasm", feature = "cil", feature = "jvm"))]
 /// Build one member of a batch so that its panic becomes its own diagnostic.
 /// A batch builder runs each member under this after preparing what the
 /// members share (the parsed module or assembly) once, so one panicking
@@ -306,6 +342,13 @@ pub(crate) fn isolate_member<A>(build: impl FnOnce() -> A) -> Isolated<A> {
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "wasm",
+    feature = "cil",
+    feature = "jvm",
+    feature = "dex"
+))]
 /// Build a batch in one call; the builder isolates each member itself with
 /// `isolate_member`. If the call still panics, in what the members share,
 /// build each member alone so only the members that panic again lose their
@@ -335,6 +378,7 @@ pub(crate) fn isolate_batch<K, A>(
     Ok(members)
 }
 
+#[cfg(any(feature = "dex", all(test, feature = "native")))]
 /// `isolate_batch` for a builder that does not isolate its members: each
 /// member is built alone after a panic, preparing the shared input again.
 /// Only for builders whose shared preparation is cheap or cached.
@@ -347,6 +391,12 @@ pub(crate) fn isolate_whole_batch<K, A>(
     })
 }
 
+#[cfg(any(
+    all(test, feature = "native"),
+    feature = "dex",
+    feature = "wasm",
+    feature = "cil"
+))]
 /// Decide what a member's transient error means for its claimed row: `None`
 /// leaves the row pending for a later slice, and a diagnostic ends its
 /// retries with an explicit failed row.
@@ -377,6 +427,7 @@ pub(crate) trait BatchRecord: Serialize + DeserializeOwned {
     }
 }
 
+#[cfg(feature = "native")]
 /// The compact encoding of a native sweep row:
 ///
 /// ```text
@@ -602,6 +653,7 @@ mod compact_row {
     }
 }
 
+#[cfg(feature = "native")]
 impl BatchRecord for SweepResult {
     fn status(&self) -> SweepResultStatus {
         self.status
@@ -713,11 +765,13 @@ const COMPACT_SUFFIX: &str = ".cbatch";
 /// adds at most five bytes per 16 KiB stored block.
 pub(crate) const MAX_COMPRESSED_BATCH_BYTES: usize = MAX_BATCH_BYTES + MAX_BATCH_BYTES / 1024 + 64;
 
+#[cfg(feature = "native")]
 #[cfg(test)]
 pub(crate) fn scan(results: &Path, candidate_count: usize) -> Result<ResultIndex> {
     scan_from(None, results, candidate_count, 0, ScanMode::Legacy)
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn scan_for_store(
     root: &Path,
     results: &Path,
@@ -726,11 +780,13 @@ pub(crate) fn scan_for_store(
     scan_from(Some(root), results, candidate_count, 0, ScanMode::Legacy)
 }
 
+#[cfg(feature = "native")]
 #[cfg(test)]
 pub(crate) fn scan_batches(results: &Path, count: usize, first_body: usize) -> Result<ResultIndex> {
     scan_from(None, results, count, first_body, ScanMode::Batches)
 }
 
+#[cfg(any(feature = "wasm", feature = "cil", feature = "jvm", feature = "dex"))]
 pub(crate) fn scan_batches_for_store(
     root: &Path,
     results: &Path,
@@ -740,11 +796,13 @@ pub(crate) fn scan_batches_for_store(
     scan_from(Some(root), results, count, first_body, ScanMode::Batches)
 }
 
+#[cfg(feature = "native")]
 #[cfg(test)]
 pub(crate) fn scan_dex_bundles(results: &Path, count: usize) -> Result<ResultIndex> {
     scan_from(None, results, count, 0, ScanMode::DexBundles)
 }
 
+#[cfg(feature = "dex")]
 pub(crate) fn scan_dex_bundles_for_store(
     root: &Path,
     results: &Path,
@@ -754,6 +812,9 @@ pub(crate) fn scan_dex_bundles_for_store(
 }
 
 #[derive(Clone, Copy)]
+// The common directory reader must recognize every on-disk layout even
+// when only one writer is enabled.
+#[cfg_attr(not(feature = "decompile"), allow(dead_code))]
 enum ScanMode {
     Legacy,
     Batches,
@@ -797,6 +858,7 @@ fn scan_from(
     Ok(index)
 }
 
+#[cfg(feature = "native")]
 #[cfg(test)]
 pub(crate) fn scan_statuses(
     results: &Path,
@@ -813,6 +875,7 @@ pub(crate) fn scan_statuses(
     )
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn scan_statuses_for_store(
     root: &Path,
     results: &Path,
@@ -829,6 +892,7 @@ pub(crate) fn scan_statuses_for_store(
     )
 }
 
+#[cfg(feature = "native")]
 /// [`scan_statuses_for_store`] for a caller that scans the same directory
 /// again and again, as a sweep runner does before every claim: a result
 /// file `admitted` already holds is not opened and checked a second time.
@@ -877,6 +941,7 @@ pub(crate) struct AdmittedResults {
     files: std::collections::HashMap<std::ffi::OsString, u64>,
 }
 
+#[cfg(feature = "native")]
 #[cfg(all(test, windows))]
 impl AdmittedResults {
     /// How many result files are remembered as admitted.
@@ -911,6 +976,7 @@ impl Listed {
     }
 }
 
+#[cfg(feature = "native")]
 #[cfg(test)]
 pub(crate) fn scan_batch_statuses(
     results: &Path,
@@ -928,6 +994,7 @@ pub(crate) fn scan_batch_statuses(
     )
 }
 
+#[cfg(any(feature = "wasm", feature = "cil", feature = "jvm", feature = "dex"))]
 pub(crate) fn scan_batch_statuses_for_store(
     root: &Path,
     results: &Path,
@@ -945,6 +1012,7 @@ pub(crate) fn scan_batch_statuses_for_store(
     )
 }
 
+#[cfg(feature = "native")]
 #[cfg(test)]
 pub(crate) fn scan_dex_bundle_statuses(
     results: &Path,
@@ -953,6 +1021,7 @@ pub(crate) fn scan_dex_bundle_statuses(
     scan_directory(None, results, count, 0, ScanMode::DexBundles, None, None)
 }
 
+#[cfg(feature = "dex")]
 pub(crate) fn scan_dex_bundle_statuses_for_store(
     root: &Path,
     results: &Path,
@@ -1011,6 +1080,14 @@ pub(crate) fn create_private_sweep_file(path: &Path) -> Result<File> {
     }
 }
 
+#[cfg(any(
+    test,
+    zword_linux,
+    feature = "wasm",
+    feature = "cil",
+    feature = "jvm",
+    feature = "dex"
+))]
 pub(crate) fn open_checked_lock(path: &Path) -> Result<File> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => ensure!(
@@ -1023,6 +1100,135 @@ pub(crate) fn open_checked_lock(path: &Path) -> Result<File> {
     open_lock(path)
 }
 
+#[cfg(any(
+    feature = "wasm",
+    feature = "cil",
+    feature = "jvm",
+    all(test, feature = "native")
+))]
+/// Bound simultaneous row locks and independent input/decoder working
+/// sets. The same claim files and result batches serve slices and complete
+/// runs, including concurrent processes using an older client.
+pub(crate) const MAX_BATCH_WORKERS: usize = 4;
+
+#[cfg(any(feature = "wasm", feature = "cil", all(test, feature = "native")))]
+/// Local to one invocation of a single-input sweep. Only a successfully
+/// verified value is reused. A failed or panicking loader leaves it empty
+/// so future claims can still retry.
+pub(crate) struct SharedInput<T>(Mutex<Option<Arc<T>>>);
+
+#[cfg(any(feature = "wasm", feature = "cil", all(test, feature = "native")))]
+impl<T> Default for SharedInput<T> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+#[cfg(any(feature = "wasm", feature = "cil", all(test, feature = "native")))]
+impl<T> SharedInput<T> {
+    pub(crate) fn get(&self, load: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
+        let mut slot = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(ready) = slot.as_ref() {
+            return Ok(Arc::clone(ready));
+        }
+        let ready = Arc::new(load()?);
+        *slot = Some(Arc::clone(&ready));
+        Ok(ready)
+    }
+}
+
+#[cfg(any(feature = "wasm", feature = "cil", feature = "jvm"))]
+pub(crate) fn run_all_batches(
+    claims_dir: &Path,
+    first: usize,
+    workers: usize,
+    mut scan: impl FnMut() -> Result<Vec<Option<SweepResultStatus>>>,
+    publish: impl Fn(&[(usize, File)]) -> Result<usize> + Sync,
+) -> Result<(Vec<Option<SweepResultStatus>>, usize)> {
+    ensure!(
+        (1..=MAX_BATCH_WORKERS).contains(&workers),
+        "bytecode sweep workers must be 1..={MAX_BATCH_WORKERS}"
+    );
+    let mut statuses = scan()?;
+    ensure!(first <= statuses.len(), "invalid first body index");
+    let mut total = 0;
+    let mut cursor = first;
+    let mut published_this_pass = 0;
+    loop {
+        let claims = claim_batch_with_hint(
+            claims_dir,
+            cursor,
+            workers * MAX_BATCH_ROWS,
+            &mut statuses,
+            &mut scan,
+        )?;
+        let Some((last, _)) = claims.last() else {
+            // Check skipped or retriable rows again after real progress.
+            // Never spin if another process owns all remaining claims.
+            if cursor != first || statuses[first..].iter().any(Option::is_none) {
+                statuses = scan()?;
+            }
+            if published_this_pass == 0 || statuses[first..].iter().all(Option::is_some) {
+                return Ok((statuses, total));
+            }
+            cursor = first;
+            published_this_pass = 0;
+            continue;
+        };
+        cursor = last + 1;
+        let done = if claims.len() <= MAX_BATCH_ROWS {
+            publish(&claims)?
+        } else {
+            publish_groups(&claims, &publish)?
+        };
+        ensure!(done <= claims.len(), "invalid published row count");
+        // All workers have joined and every successful batch is durable.
+        drop(claims);
+        published_this_pass += done;
+        total += done;
+    }
+}
+
+#[cfg(any(feature = "wasm", feature = "cil", feature = "jvm"))]
+/// Join even after a worker or spawn failure so that partial success
+/// remains visible and no row lock is dropped while its write is pending.
+fn publish_groups(
+    claims: &[(usize, File)],
+    publish: &(impl Fn(&[(usize, File)]) -> Result<usize> + Sync),
+) -> Result<usize> {
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        let mut failure = None;
+        for group in claims.chunks(MAX_BATCH_ROWS) {
+            match std::thread::Builder::new().spawn_scoped(scope, move || publish(group)) {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    failure = Some(anyhow::Error::from(error));
+                    break;
+                }
+            }
+        }
+        let mut count = 0;
+        for worker in workers {
+            match worker.join() {
+                Ok(Ok(n)) => count += n,
+                Ok(Err(error)) => {
+                    failure.get_or_insert(error);
+                }
+                Err(_) => {
+                    failure
+                        .get_or_insert_with(|| anyhow::anyhow!("bytecode sweep worker panicked"));
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(count),
+        }
+    })
+}
+
+#[cfg(any(feature = "wasm", feature = "cil", feature = "jvm"))]
 /// Hold claims across the caller's work and batch publication. Check the
 /// result filenames again after locking to catch any just-published rows.
 pub(crate) fn claim_batch(
@@ -1041,6 +1247,13 @@ pub(crate) fn claim_batch(
     )
 }
 
+#[cfg(any(
+    test,
+    feature = "wasm",
+    feature = "cil",
+    feature = "jvm",
+    feature = "dex"
+))]
 pub(crate) fn claim_batch_with_hint(
     claims_dir: &Path,
     first_index: usize,
@@ -1061,8 +1274,8 @@ pub(crate) fn claim_batch_with_hint(
             let claim = open_checked_lock(&claims_dir.join(format!("{index}.lock")))?;
             match io_stats::timed(Op::Lock, || claim.try_lock()) {
                 Ok(()) => claims.push((index, claim)),
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(error)) => return Err(error.into()),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
             }
         }
         if claims.len() == previous {
@@ -1074,6 +1287,7 @@ pub(crate) fn claim_batch_with_hint(
     Ok(claims)
 }
 
+#[cfg(any(feature = "dex", all(test, feature = "native")))]
 pub(crate) fn claim_adjacent_groups_with_hint(
     claims_dir: &Path,
     max_rows: usize,
@@ -1099,8 +1313,8 @@ pub(crate) fn claim_adjacent_groups_with_hint(
                     rows.extend(std::iter::once(first_pending).chain(pending));
                     locks.push(lock);
                 }
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(error)) => return Err(error.into()),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
             }
         }
         if rows.len() == previous {
@@ -1284,6 +1498,7 @@ fn scan_directory(
 }
 
 impl ResultIndex {
+    #[cfg(feature = "native")]
     fn export_files(&self, names: &[String]) -> Result<&[ResultFile]> {
         let expected: HashSet<_> = names.iter().map(String::as_str).collect();
         ensure!(
@@ -1302,6 +1517,7 @@ impl ResultIndex {
         Ok(&self.files)
     }
 
+    #[cfg(feature = "native")]
     pub(crate) fn retained_export_batches(
         &self,
         names: &[String],
@@ -1322,6 +1538,7 @@ impl ResultIndex {
 
     /// Authenticate the exact stored bodies staged by this export. The known
     /// filenames bind their member indices, statuses, and compressed bytes.
+    #[cfg(feature = "native")]
     pub(crate) fn verify_export_batches(&self, directory: &Path, names: &[String]) -> Result<()> {
         // One check of the directory for all of its files below.
         #[cfg(windows)]
@@ -1333,7 +1550,7 @@ impl ResultIndex {
         };
         for record in self.export_files(names)? {
             let path = directory.join(&record.name);
-            let file = crate::source_index::open_checked(&path, false)?;
+            let file = crate::store::open_checked(&path, false)?;
             #[cfg(windows)]
             if let Some(root) = local_root {
                 crate::store::trust::admit_local_cached_listed_file(root, &path, &file)?;
@@ -1425,6 +1642,7 @@ impl ResultIndex {
     }
 
     /// Visit selected records grouped by file. Each selected batch is read once.
+    #[cfg(feature = "native")]
     pub fn visit(
         &self,
         results: &Path,
@@ -1567,6 +1785,7 @@ impl ResultFile {
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn capsule_batch(name: &str, bytes: &[u8]) -> Result<Vec<(usize, SweepResult)>> {
     let mut members = [(0, SweepResultStatus::Failed); MAX_BATCH_ROWS];
     let (count, digest, body) = parse_batch_name(name, &mut members)?;
@@ -1728,12 +1947,14 @@ fn status_code(status: SweepResultStatus) -> u8 {
     }
 }
 
+#[cfg(any(feature = "native", feature = "wasm", feature = "cil", feature = "jvm"))]
 pub(crate) fn publish_batch(results: &Path, rows: &[(usize, impl BatchRecord)]) -> Result<()> {
     let staged = stage_batch(results, rows, false)?;
     staged.sync()?;
     staged.publish()
 }
 
+#[cfg(any(feature = "dex", all(test, feature = "native")))]
 pub(crate) fn stage_batch_group<R: BatchRecord>(
     results: &Path,
     batches: &[Vec<(usize, R)>],
@@ -1748,6 +1969,7 @@ pub(crate) fn stage_batch_group<R: BatchRecord>(
     Ok(staged)
 }
 
+#[cfg(any(feature = "dex", all(test, feature = "native")))]
 pub(crate) fn stage_dex_result_run<'a, R: BatchRecord + 'a>(
     results: &Path,
     rows: impl IntoIterator<Item = &'a (usize, R)>,
@@ -1758,6 +1980,7 @@ pub(crate) fn stage_dex_result_run<'a, R: BatchRecord + 'a>(
     Ok(staged)
 }
 
+#[cfg(any(feature = "dex", all(test, feature = "native")))]
 pub(crate) fn publish_staged_groups(
     results: &Path,
     groups: impl IntoIterator<Item = Vec<StagedBatch>>,
@@ -1780,6 +2003,7 @@ pub(crate) fn publish_staged_groups(
     publication.and(barrier)
 }
 
+#[cfg(feature = "native")]
 /// Publish a batch whose body is stored deflated, under a `.zbatch` name
 /// whose digest covers the stored, deflated bytes.
 pub(crate) fn publish_compressed_batch(
@@ -1801,6 +2025,7 @@ pub(crate) struct StagedBatch {
 }
 
 impl StagedBatch {
+    #[cfg(feature = "native")]
     pub(crate) fn name(&self) -> &str {
         self.destination
             .file_name()
@@ -1813,7 +2038,7 @@ impl StagedBatch {
             .file
             .as_ref()
             .expect("staged batch still owns its file");
-        if !crate::capsule::omit_draft_sync(&self.temporary) {
+        if !crate::store::may_skip_sync(&self.temporary) {
             io_stats::timed(Op::FileSync, || file.sync_all())?;
         }
         self.synced.store(true, Ordering::Relaxed);
@@ -1821,6 +2046,7 @@ impl StagedBatch {
     }
 
     /// Publish a synced batch after its artifact packs are durable.
+    #[cfg(any(feature = "native", feature = "wasm", feature = "cil", feature = "jvm"))]
     pub(crate) fn publish(self) -> Result<()> {
         let directory = self
             .destination
@@ -1859,15 +2085,15 @@ impl StagedBatch {
         if intact() {
             return Ok(());
         }
-        crate::batch_pack::replace_busy(
+        crate::store::replace_busy(
             || {
                 io_stats::timed(Op::Rename, || {
                     fs::rename(&self.temporary, &self.destination)
                 })
             },
             intact,
-            crate::batch_pack::REPLACE_BUSY_ATTEMPTS,
-            crate::batch_pack::REPLACE_BUSY_PAUSE,
+            crate::store::REPLACE_BUSY_ATTEMPTS,
+            crate::store::REPLACE_BUSY_PAUSE,
         )
         .with_context(|| {
             format!(
@@ -1880,7 +2106,7 @@ impl StagedBatch {
 
 /// Whether `path` is a regular file that holds exactly `body`.
 fn holds_exactly(path: &Path, body: &[u8]) -> std::io::Result<bool> {
-    let file = crate::source_index::open_checked(path, false)?;
+    let file = crate::store::open_checked(path, false)?;
     let mut held = Vec::new();
     file.take(body.len() as u64 + 1).read_to_end(&mut held)?;
     Ok(held == body)
@@ -1893,6 +2119,7 @@ impl Drop for StagedBatch {
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn stage_compressed_batch(
     results: &Path,
     rows: &[(usize, impl BatchRecord)],
@@ -1900,6 +2127,7 @@ pub(crate) fn stage_compressed_batch(
     stage_batch(results, rows, true)
 }
 
+#[cfg(feature = "native")]
 /// [`stage_compressed_batch`] for the batches of one publication group, in
 /// order. The results directory is admitted for writing once, before the
 /// group's first file is created, instead of once more before each file.
@@ -1929,10 +2157,12 @@ fn encode_compact_rows<R: BatchRecord>(rows: &[(usize, R)], out: &mut Vec<u8>) -
 pub(crate) struct EncodedBatch {
     pub(crate) destination: PathBuf,
     pub(crate) body: Vec<u8>,
+    #[cfg(feature = "native")]
     pub(crate) sha256: String,
 }
 
 impl EncodedBatch {
+    #[cfg(feature = "native")]
     pub(crate) fn verify_private_members(
         &self,
         name: &str,
@@ -2019,7 +2249,10 @@ pub(crate) fn encode_batch(
             digest,
         )
     } else if compressed {
+        #[cfg(feature = "native")]
         let level = crate::capsule::draft_deflate_level(results, 9);
+        #[cfg(not(feature = "native"))]
+        let level = 9;
         let mut deflater =
             flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level));
         deflater.write_all(&body)?;
@@ -2037,9 +2270,12 @@ pub(crate) fn encode_batch(
             digest,
         )
     };
+    #[cfg(not(feature = "native"))]
+    let _ = sha256;
     Ok(EncodedBatch {
         destination,
         body,
+        #[cfg(feature = "native")]
         sha256,
     })
 }
@@ -2106,6 +2342,7 @@ fn create_staged_batch(results: &Path, encoded: EncodedBatch) -> Result<StagedBa
     Ok(staged)
 }
 
+#[cfg(feature = "native")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2180,6 +2417,29 @@ mod tests {
             "icacls failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_input_retries_load_errors_and_panics_but_publishes_once() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        let input = SharedInput::default();
+        assert!(input.get(|| anyhow::bail!("missing")).is_err());
+        assert!(std::panic::catch_unwind(|| input.get(|| panic!("decode"))).is_err());
+        let loads = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..MAX_BATCH_WORKERS {
+                scope.spawn(|| {
+                    let value = input
+                        .get(|| Ok(loads.fetch_add(1, Ordering::Relaxed)))
+                        .unwrap();
+                    assert_eq!(*value, 0);
+                });
+            }
+        });
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+        assert_eq!(*input.get(|| anyhow::bail!("already verified"))?, 0);
         Ok(())
     }
 

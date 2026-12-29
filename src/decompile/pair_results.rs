@@ -88,6 +88,7 @@ use super::second_registers::AfterCall;
 use crate::image::Image;
 use crate::ir::{BinaryOp, CallConvention, Effect, FunctionIr, Location, Value};
 use crate::ssa::{Read, Variable, effect_variables, simple_effect_variables};
+pub(super) mod pe;
 
 /// A convention that returns a result twice as wide as a register in a
 /// register pair.
@@ -231,6 +232,8 @@ pub(crate) fn is_second_result(kind: IssueKind) -> bool {
 pub(crate) enum Evidence {
     /// A prototype or a caller says it does.
     Returned,
+    /// A PE caller reads RDX after a direct call. No aggregate is implied.
+    PeRead { call: u64 },
     /// Nothing says either.
     Unknown,
 }
@@ -1487,6 +1490,10 @@ fn without_unsettled(answer: std::sync::Arc<SecondResult>) -> Option<std::sync::
 /// call left there). Each return the register reaches with a value the
 /// function wrote gets the issue.
 pub(crate) fn settle(function: &mut Function, plan: &Plan) {
+    if let Evidence::PeRead { call } = plan.evidence {
+        pe::settle(function, call, false);
+        return;
+    }
     // A function that leaves nothing in its first register (it never names
     // it) hands its callers a register, as a machine outliner's fragment
     // hands on an argument, but returns no pair: nothing is claimed.
@@ -1618,6 +1625,10 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
 /// first value shows no second either, and without evidence the function
 /// is no longer partial for a second register it does not name.
 pub(crate) fn unsettle(function: &mut Function, plan: &Plan) {
+    if let Evidence::PeRead { call } = plan.evidence {
+        pe::settle(function, call, true);
+        return;
+    }
     if plan.evidence != Evidence::Unknown || plan.convention == PairConvention::I386 {
         return;
     }

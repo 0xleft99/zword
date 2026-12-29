@@ -2370,71 +2370,9 @@ pub fn gba_seeds() -> Vec<Seed> {
 // DEX (Android dex-format: header, id tables, class data, code items)
 // ---------------------------------------------------------------------------
 
-/// One class `LWidget;` with a direct method `a` whose code is `nop`, `nop`,
-/// `return-void`, and a native virtual method `b` without code.
-pub fn dex() -> Vec<u8> {
-    let mut bytes = vec![0_u8; 376];
-    put(&mut bytes, 0, b"dex\n039\0");
-    for (offset, value) in [
-        (32, 376),
-        (36, 112),
-        (40, 0x1234_5678),
-        (52, 252),
-        (56, 4),
-        (60, 112),
-        (64, 2),
-        (68, 128),
-        (72, 1),
-        (76, 136),
-        (88, 2),
-        (92, 148),
-        (96, 1),
-        (100, 164),
-        (104, 180),
-        (108, 196),
-        (112, 196),
-        (116, 206),
-        (120, 209),
-        (124, 212),
-        (132, 1),
-        (136, 1),
-        (140, 1),
-        (152, 2),
-        (160, 3),
-        (168, 1),
-        (172, u32::MAX),
-        (180, u32::MAX),
-        (188, 216),
-        (240, 3),
-        (252, 10),
-    ] {
-        le32(&mut bytes, offset, value);
-    }
-    put(&mut bytes, 196, b"\x08LWidget;\0\x01V\0\x01a\0\x01b\0");
-    put(&mut bytes, 216, &[0, 0, 1, 1, 0, 9, 0xe4, 1, 1, 0x81, 2, 0]);
-    put(&mut bytes, 244, &[0, 0, 0, 0, 0x0e, 0]);
-    for (index, (kind, count, offset)) in [
-        (0x0000, 1, 0),
-        (0x0001, 4, 112),
-        (0x0002, 2, 128),
-        (0x0003, 1, 136),
-        (0x0005, 2, 148),
-        (0x0006, 1, 164),
-        (0x2002, 4, 196),
-        (0x2000, 1, 216),
-        (0x2001, 1, 228),
-        (0x1000, 1, 252),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let at = 256 + index * 12;
-        le32(&mut bytes, at, kind);
-        le32(&mut bytes, at + 4, count);
-        le32(&mut bytes, at + 8, offset);
-    }
-    bytes
-}
+#[path = "dex_fixture.rs"]
+mod dex_fixture;
+pub(crate) use dex_fixture::fixture as dex;
 
 pub fn dex_seeds() -> Vec<Seed> {
     vec![
@@ -2446,6 +2384,22 @@ pub fn dex_seeds() -> Vec<Seed> {
             .words(252..376, 4, false)
             .cuts(&[
                 8, 32, 112, 128, 136, 148, 164, 196, 216, 228, 244, 252, 256, 375,
+            ]),
+        Seed::new("dex-041", dex_fixture::container_fixture())
+            .words(32..204, 4, false)
+            .words(224..260, 1, false)
+            .words(416..588, 4, false)
+            .words(600..644, 1, false)
+            .cuts(&[
+                112, 116, 120, 230, 252, 383, 384, 385, 500, 504, 601, 636, 767,
+            ]),
+        Seed::new("cdex-001", dex_fixture::compact_fixture())
+            .words(32..220, 4, false)
+            .words(244..256, 1, false)
+            .words(258..280, 2, false)
+            .words(428..440, 1, false)
+            .cuts(&[
+                112, 132, 135, 136, 219, 220, 221, 244, 270, 274, 279, 428, 432, 443,
             ]),
     ]
 }

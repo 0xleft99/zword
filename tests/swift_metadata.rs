@@ -436,3 +436,157 @@ fn hostile_swift_records_are_bounded() {
     assert!(swift.types[1].vtable.is_empty());
     assert_eq!(swift.types[2].status, MetaStatus::Failed);
 }
+
+#[test]
+fn protected_swift_sections_are_never_decoded_and_siblings_survive() {
+    for (cryptid, size, blocked) in [(1, 4, true), (0, 4, false), (1, 0, false)] {
+        let mut m = fixture();
+        m.encryption(0x2b04, size, cryptid);
+        let file = m.finish();
+        let mut touched = false;
+        let mut reader = |address: u64, length: usize| {
+            let offset = usize::try_from(address.checked_sub(BASE)?).ok()?;
+            let end = offset.checked_add(length)?;
+            touched |= offset < 0x2b08 && end > 0x2b04;
+            file.get(offset..end).map(<[u8]>::to_vec)
+        };
+        MachoMeta::parse(&file, &mut reader).unwrap();
+        assert_eq!(touched, !blocked);
+        let swift = parsed(&m);
+        assert_eq!(swift.types.len(), if blocked { 0 } else { 3 });
+        assert_eq!(swift.protocols.len(), 1);
+        assert_eq!(swift.builtin_types.len(), 1);
+        assert_eq!(
+            swift.status,
+            Some(if blocked {
+                MetaStatus::Partial
+            } else {
+                MetaStatus::Complete
+            })
+        );
+        assert_eq!(
+            swift.warnings.iter().any(|s| s.contains("encrypted")),
+            blocked
+        );
+    }
+}
+
+#[test]
+fn unreadable_swift_record_sections_are_not_a_complete_empty_list() {
+    let mut m = fixture();
+    m.sections
+        .iter_mut()
+        .find(|s| s.name == "__swift5_builtin")
+        .unwrap()
+        .size = 0x200_0001;
+    let swift = parsed(&m);
+    assert!(swift.builtin_types.is_empty());
+    assert_eq!(swift.types.len(), 3);
+    assert_eq!(swift.status, Some(MetaStatus::Partial));
+    assert!(
+        swift
+            .warnings
+            .iter()
+            .any(|s| s.contains("__swift5_builtin"))
+    );
+}
+
+#[test]
+fn swift_relative_lists_retain_full_records_and_report_trailing_bytes() {
+    let mut m = fixture();
+    m.sections
+        .iter_mut()
+        .find(|s| s.name == "__swift5_types")
+        .unwrap()
+        .size += 1;
+    let swift = parsed(&m);
+    assert_eq!(swift.types.len(), 3);
+    assert_eq!(swift.status, Some(MetaStatus::Partial));
+    assert!(swift.warnings.iter().any(|s| s.contains("__swift5_types")));
+}
+
+#[test]
+fn swift_section_totals_cannot_wrap() {
+    let mut m = fixture();
+    m.section("__DATA", "__swift5_reflstr", 0xa000, u64::MAX, 0);
+    let swift = parsed(&m);
+    assert_eq!(swift.types.len(), 3);
+    assert_eq!(swift.status, Some(MetaStatus::Partial));
+    assert!(
+        swift
+            .warnings
+            .iter()
+            .any(|s| s.contains("__swift5_reflstr"))
+    );
+}
+
+#[test]
+fn invalid_macho_vm_and_file_offsets_do_not_alias_low_bytes() {
+    let mut m = fixture();
+    m.extra_commands.push(
+        [0x8000_0034, 16, 0x230, 4]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect(),
+    );
+    let mut file = m.finish();
+    file[32 + 24..32 + 32].copy_from_slice(&(u64::MAX - 6).to_le_bytes());
+    let meta = MachoMeta::from_file_bytes(&file).unwrap();
+    assert!(meta.chained_fixups_unreadable && meta.chained_fixups.is_none());
+
+    let mut file = fixture().finish();
+    file[32 + 40..32 + 48].copy_from_slice(&(u64::MAX - 0x1fff).to_le_bytes());
+    let meta = MachoMeta::from_file_bytes(&file).unwrap();
+    assert!(meta.section("__const").unwrap().data.is_none());
+}
+
+#[test]
+fn swift_conformance_is_direct_and_only_type_records_use_type_reference_tags() {
+    let mut m = fixture();
+    // A valid indirect type at a slot, pointing to the same first type.
+    m.u64(a(0x21c0), a(0x2010));
+    m.rel(a(0x2b00), a(0x21c1));
+    // Encoding the same tag in the direct-only conformance list must not
+    // cause the reader to follow a second pointer and claim a conformance.
+    m.u64(a(0x21c8), a(0x2100));
+    m.rel(a(0x2b20), a(0x21c9));
+    let swift = parsed(&m);
+    assert_eq!(swift.types[0].name.as_deref(), Some("Point"));
+    assert!(swift.conformances.is_empty());
+    assert_eq!(swift.protocols.len(), 1);
+    assert_eq!(swift.status, Some(MetaStatus::Partial));
+    assert!(swift.warnings.iter().any(|s| s.contains("__swift5_proto ")));
+}
+
+#[test]
+fn swift_total_budgets_preserve_rows_and_report_omissions() {
+    let mut m = fixture();
+    m.rel(a(0x2b04), a(0x2010));
+    let meta = MachoMeta::from_file_bytes(&m.finish()).unwrap();
+    let limits = swift::ParseLimits {
+        total_members: 3,
+        ..Default::default()
+    };
+    let swift = swift::parse_with_limits(&meta, &PlainPointers { meta: &meta }, limits);
+    assert_eq!(swift.types.len(), 3);
+    assert_eq!(swift.types[0].fields.len(), 2);
+    assert_eq!(swift.types[1].fields.len(), 1);
+    assert_eq!(swift.types[1].status, MetaStatus::Partial);
+    assert!(swift.types[2].fields.is_empty());
+    assert_eq!(swift.captures.len(), 1);
+    assert!(swift.captures[0].captures.is_empty());
+    assert!(swift.associated_types[0].types.is_empty());
+    assert_eq!(swift.status, Some(MetaStatus::Partial));
+    assert!(swift.warnings.iter().any(|s| s.contains("member limit")));
+
+    let limits = swift::ParseLimits {
+        name_bytes: 1,
+        ..Default::default()
+    };
+    let swift = swift::parse_with_limits(&meta, &PlainPointers { meta: &meta }, limits);
+    assert_eq!(swift.types.len(), 3);
+    assert_eq!(swift.types[0].access_function, Some(a(0x1000)));
+    assert_eq!(swift.types[0].name, None);
+    assert_eq!(swift.status, Some(MetaStatus::Partial));
+    assert!(swift.warnings.iter().any(|s| s.contains("name byte")));
+}

@@ -1,6 +1,6 @@
 use crate::jvm::{
     JvmConstantValue, JvmError, JvmInstruction, JvmMemberRef, JvmMethod, JvmName, JvmOperand,
-    JvmReferences, JvmSignature, JvmValueKind,
+    JvmReferences, JvmSignature, JvmValueKind, PseudocodeProfile,
 };
 use JvmValueKind::{Double, Float, Int, Long, Reference};
 
@@ -50,7 +50,7 @@ pub(crate) fn classify(
     method: &JvmMethod,
     signature: &JvmSignature,
     refs: &JvmReferences<'_>,
-    dynamic: bool,
+    profile: PseudocodeProfile,
 ) -> Result<Option<JvmEffect>, JvmError> {
     use JvmAction::{Branch, Nop, Return, Shuffle, Switch, Throw};
     let opcode = row.opcode;
@@ -62,7 +62,7 @@ pub(crate) fn classify(
         0x0b..=0x0d => literal(Float, format!("{}.0f", opcode - 0x0b)),
         0x0e..=0x0f => literal(Double, format!("{}.0d", opcode - 0x0e)),
         0x10..=0x11 => literal(Int, immediate(row)?.to_string()),
-        0x12..=0x14 => constant(row, refs, dynamic)?,
+        0x12..=0x14 => constant(row, refs, profile)?,
         0x15..=0x2d | 0x36..=0x4e | 0x84 | 0xc4 => return local(row, method),
         0x2e..=0x35 => compute(
             row,
@@ -127,8 +127,10 @@ pub(crate) fn classify(
             JvmEffect::new(Return, kind.as_slice(), &[])
         }
         0xb2..=0xb5 => field(row, refs)?,
-        0xb6..=0xb9 => invoke(row, refs)?,
-        0xba if dynamic => dynamic_operation(row, refs, pool_operand(row)?.0)?,
+        0xb6..=0xb9 => invoke(row, refs, profile)?,
+        0xba if profile != PseudocodeProfile::V1 => {
+            dynamic_operation(row, refs, pool_operand(row)?.0, profile)?
+        }
         0xbb | 0xbd | 0xc0 | 0xc1 | 0xc5 => class_operation(row, refs)?,
         0xbc => {
             let code = immediate(row)?;
@@ -158,6 +160,7 @@ fn dynamic_operation(
     row: &JvmInstruction,
     refs: &JvmReferences<'_>,
     index: u16,
+    profile: PseudocodeProfile,
 ) -> Result<JvmEffect, JvmError> {
     let site = refs.dynamic_site(index, row.file_offset)?;
     if site.is_constant != (row.opcode != 0xba) {
@@ -165,6 +168,9 @@ fn dynamic_operation(
             row,
             "dynamic linkage entry disagrees with the opcode",
         ));
+    }
+    if profile.checks_invocations() && !site.is_constant {
+        refs.check_dynamic_call_name(&site.name)?;
     }
     if site.is_constant {
         let kind = site
@@ -178,7 +184,7 @@ fn dynamic_operation(
             ));
         }
     }
-    let (operands, diagnostic) = crate::jvm_dynamic::symbolic_operands(index, &site);
+    let (operands, diagnostic) = crate::jvm_dynamic::symbolic_operands(index, &site, profile);
     let mut effect = compute(
         row,
         &site.signature.parameters,
@@ -257,11 +263,11 @@ fn local(row: &JvmInstruction, method: &JvmMethod) -> Result<Option<JvmEffect>, 
 fn constant(
     row: &JvmInstruction,
     refs: &JvmReferences<'_>,
-    dynamic: bool,
+    profile: PseudocodeProfile,
 ) -> Result<JvmEffect, JvmError> {
     let (index, _) = pool_operand(row)?;
-    if dynamic && refs.is_dynamic_constant(index) {
-        return dynamic_operation(row, refs, index);
+    if profile != PseudocodeProfile::V1 && refs.is_dynamic_constant(index) {
+        return dynamic_operation(row, refs, index, profile);
     }
     let (kind, value) = match refs.constant(index, row.file_offset)? {
         JvmConstantValue::Integer(value) => (Int, value.to_string()),
@@ -292,7 +298,11 @@ fn field(row: &JvmInstruction, refs: &JvmReferences<'_>) -> Result<JvmEffect, Jv
     })
 }
 
-fn invoke(row: &JvmInstruction, refs: &JvmReferences<'_>) -> Result<JvmEffect, JvmError> {
+fn invoke(
+    row: &JvmInstruction,
+    refs: &JvmReferences<'_>,
+    profile: PseudocodeProfile,
+) -> Result<JvmEffect, JvmError> {
     let (index, count) = pool_operand(row)?;
     let (member, signature) = refs.method(index, row.file_offset)?;
     match row.opcode {
@@ -306,6 +316,9 @@ fn invoke(row: &JvmInstruction, refs: &JvmReferences<'_>) -> Result<JvmEffect, J
             ));
         }
         _ => {}
+    }
+    if profile.checks_invocations() {
+        refs.check_call(row.opcode, row.file_offset, &member, &signature)?;
     }
     let mut pops = Vec::with_capacity(signature.parameters.len() + 1);
     if row.opcode != 0xb8 {

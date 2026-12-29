@@ -300,6 +300,7 @@ pub(crate) fn rematerialize(
             Some(switch) => {
                 operands.clear();
                 operands.push(switch.sel);
+                operands.extend(switch.residual);
             }
             None => terminator_operands(function, calls, index as u32, &mut operands),
         }

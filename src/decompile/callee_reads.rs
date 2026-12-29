@@ -1000,6 +1000,13 @@ std::thread_local! {
     static PLAN_OUTPUTS_025: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The same of the outputs of 0.2.6 (semantic bit 89).
     static PLAN_OUTPUTS_026: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Revision one adds detached FH3 evidence to a function graph.
+    /// A resumed plan must keep the original graph and its warnings.
+    static PLAN_REVISION_1: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+pub(crate) fn revision_1_graphs() -> bool {
+    PLAN_REVISION_1.with(std::cell::Cell::get)
 }
 
 /// While the returned guard lives, the callee-types layer's reads under the
@@ -1015,6 +1022,7 @@ pub(crate) fn plan_analysis(analysis: crate::analysis::AnalysisProfile) -> PlanA
         analysis: PLAN_ANALYSIS.with(|plan| plan.replace(Some(analysis))),
         outputs_025: PLAN_OUTPUTS_025.with(|made| made.replace(false)),
         outputs_026: PLAN_OUTPUTS_026.with(|made| made.replace(false)),
+        revision_1: PLAN_REVISION_1.with(|made| made.replace(false)),
     }
 }
 
@@ -1023,6 +1031,7 @@ pub(crate) struct PlanAnalysis {
     analysis: Option<crate::analysis::AnalysisProfile>,
     outputs_025: bool,
     outputs_026: bool,
+    revision_1: bool,
 }
 
 impl PlanAnalysis {
@@ -1039,6 +1048,11 @@ impl PlanAnalysis {
         PLAN_OUTPUTS_026.with(|outputs| outputs.set(made));
         self
     }
+
+    pub(crate) fn made_with_revision_1(self, made: bool) -> Self {
+        PLAN_REVISION_1.with(|outputs| outputs.set(made));
+        self
+    }
 }
 
 impl Drop for PlanAnalysis {
@@ -1046,6 +1060,7 @@ impl Drop for PlanAnalysis {
         PLAN_ANALYSIS.with(|plan| plan.set(self.analysis));
         PLAN_OUTPUTS_025.with(|made| made.set(self.outputs_025));
         PLAN_OUTPUTS_026.with(|made| made.set(self.outputs_026));
+        PLAN_REVISION_1.with(|made| made.set(self.revision_1));
     }
 }
 
@@ -1219,6 +1234,16 @@ fn question_analysis_profile() -> crate::analysis::AnalysisProfile {
         .unwrap_or(crate::analysis::AnalysisProfile::Current)
 }
 
+/// The selected-table revision of x86-64 Mach-O also consults a witness's
+/// exact symbol. Keep the old answers when rebuilding an unmarked plan.
+pub(super) fn intel_witness_symbols() -> bool {
+    use crate::analysis::AnalysisProfile;
+    matches!(
+        question_analysis_profile(),
+        AnalysisProfile::Current | AnalysisProfile::SelectedMachoStackFailure
+    )
+}
+
 /// Whether the function this thread decompiles is analyzed by `Current`
 /// itself or by that of 0.2.5: one of a one-function command, or of a plan made
 /// with it. What 0.2.6 changes is not asked for here: which calls do not return
@@ -1230,7 +1255,10 @@ pub(crate) fn analyzes_as_current() -> bool {
         .is_none_or(|analysis| {
             matches!(
                 analysis,
-                AnalysisProfile::Current | AnalysisProfile::PreOutputs026
+                AnalysisProfile::Current
+                    | AnalysisProfile::PreOutputs026
+                    | AnalysisProfile::PreSelectedX64
+                    | AnalysisProfile::SelectedTables
             )
         })
 }
@@ -1275,18 +1303,39 @@ fn vector_analysis_profile() -> crate::analysis::AnalysisProfile {
 /// A later release that changes `Current` has to add a step here for the
 /// plans of 0.2.6: the analyzer of a v74 plan does not say which `Current`
 /// its pads were read with.
-fn landing_pad_analysis_profile() -> crate::analysis::AnalysisProfile {
+fn landing_pad_analysis_profile(image: &Image) -> crate::analysis::AnalysisProfile {
     use crate::analysis::AnalysisProfile;
+    let Some(plan) = PLAN_ANALYSIS.with(std::cell::Cell::get) else {
+        return AnalysisProfile::Current;
+    };
     let made = |outputs: &'static std::thread::LocalKey<std::cell::Cell<bool>>| {
         outputs.with(std::cell::Cell::get)
     };
-    if PLAN_ANALYSIS.with(std::cell::Cell::get).is_none() || made(&PLAN_OUTPUTS_026) {
-        AnalysisProfile::Current
-    } else if made(&PLAN_OUTPUTS_025) {
-        AnalysisProfile::PreOutputs026
-    } else {
-        AnalysisProfile::PreOutputs025
+    // A plan without a release marker predates both graph changes.
+    // Nested reads must not inherit the surrounding plan's policy.
+    if made(&PLAN_OUTPUTS_026) {
+        return match plan {
+            AnalysisProfile::SelectedTables | AnalysisProfile::PreSelectedX64 => plan,
+            _ => AnalysisProfile::Current,
+        };
     }
+    if !made(&PLAN_OUTPUTS_025) {
+        return AnalysisProfile::PreOutputs025;
+    }
+    // The earlier marked AArch64 plans use the original finite-selector
+    // analysis both in the body and in its exception handlers.
+    if plan == AnalysisProfile::SelectedTables {
+        return plan;
+    }
+    // Bit 89 was optional for ARM64 and for ELF. The selected-table
+    // marker still changes their current reader.
+    if plan == AnalysisProfile::Current
+        && crate::analysis::takes_selected_tables(&image.info.format, &image.info.architecture)
+        && !crate::analysis::takes_outputs_026(&image.info.format, &image.info.architecture)
+    {
+        return AnalysisProfile::Current;
+    }
+    AnalysisProfile::PreOutputs026
 }
 
 /// Bounds of the graph of a callee whose own signature the callee-types
@@ -1573,6 +1622,21 @@ pub(super) fn signature_without_text(
 /// `convention`, without following what it forwards. `None` when the
 /// function cannot be traversed, lifted or built.
 pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<BodyReads> {
+    if convention == CallConvention::R5900Scalar {
+        // A scalar write keeps the high half of the previous GPR. The
+        // generic whole-register read set would count that as an input.
+        if image.info.format != "elf" || image.info.architecture != crate::mips::R5900_ARCHITECTURE
+        {
+            return None;
+        }
+        let bytes = image.read_code(entry, 96 * 4).ok()?;
+        let direct = crate::ir::r5900_ir::scalar_arguments(entry, &bytes)?;
+        return Some(BodyReads {
+            direct,
+            taken: direct,
+            ..BodyReads::default()
+        });
+    }
     let profile = super::profile::profile(super::profile::NATIVE_HIR_PROFILE)?;
     let profile_of = pinned_analysis_profile(image);
     let code = crate::analysis::analyze_callee_code(image, entry, LIMITS, profile_of);
@@ -1809,6 +1873,87 @@ fn zeroed_pe_arguments(function: &Function, reads: &BodyReads) -> u32 {
         }
     }
     mask
+}
+
+/// An otherwise complete PE body can be marked partial solely because a
+/// call goes through the IAT. Prove an input prefix locally, without
+/// assuming what that import does. Every excluded incoming value must
+/// occur only in its own zeroing idiom, including flag operands.
+pub(super) fn pe_zeroed_prefix(image: &Image, entry: u64) -> Option<u8> {
+    use crate::analysis::AnalysisStatus;
+    if image.info.format != "pe"
+        || image.info.architecture != "x86_64"
+        || !matches!(image.pe_hybrid_status(), Ok(None))
+    {
+        return None;
+    }
+    let code =
+        crate::analysis::analyze_callee_code(image, entry, LIMITS, pinned_analysis_profile(image))
+            .ok()?;
+    let graph = code.to_lift();
+    if graph.exception_cleanup.is_some()
+        || graph.status != AnalysisStatus::Partial
+        || graph.warnings.is_empty()
+    {
+        return None;
+    }
+    let ir = crate::ir::lift_function(graph);
+    let mut imports = std::collections::BTreeSet::new();
+    for insn in ir.blocks.iter().flat_map(|b| &b.instructions) {
+        if let [
+            Effect::AbiCall {
+                convention: CallConvention::MicrosoftX64,
+                go_evidence: None,
+                ..
+            },
+        ] = insn.effects.as_slice()
+            && insn.pe_import.is_some()
+        {
+            imports.insert(format!("unresolved indirect call at 0x{:x}", insn.address));
+        } else if insn.status != crate::ir::LiftStatus::Exact {
+            return None;
+        }
+    }
+    if imports.len() != graph.warnings.len() || !graph.warnings.iter().all(|w| imports.remove(w)) {
+        return None;
+    }
+    let options = BuildOptions {
+        work_budget: WORK_BUDGET,
+        call_results: true,
+        ..Default::default()
+    };
+    let build = ssa_build::build(&ir, &options).ok()?;
+    let f = &build.function;
+    if f.unknown_count() != 0
+        || !f.issues.iter().all(|i| {
+            matches!(
+                i.kind,
+                IssueKind::SourcePartial | IssueKind::InferredCallAbi
+            )
+        })
+        || !f.blocks.iter().all(|b| {
+            matches!(
+                b.term,
+                Terminator::Branch { .. } | Terminator::Jump(_) | Terminator::Return { .. }
+            )
+        })
+        || f.vars.iter().any(|v| {
+            matches!(&v.variable, Variable::Register { root }
+            if ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS.contains(&root.as_str()))
+        })
+    {
+        return None;
+    }
+    let abi = CallConvention::MicrosoftX64;
+    let reads = body_reads(f, abi, &[]);
+    if reads.direct != 15 || !reads.forwarded.is_empty() || reads.stack != 0 {
+        return None;
+    }
+    let zeroed = zeroed_pe_arguments(f, &reads);
+    let prefix = reads.direct & !zeroed;
+    let may = super::may_read::may_read(f, abi, &[]);
+    (matches!(prefix, 1 | 3 | 7) && may.handed.is_empty() && (may.own | may.result) == prefix)
+        .then_some(prefix as u8)
 }
 
 /// Shortening a forwarded call could also hide a lower argument of a
@@ -3408,7 +3553,7 @@ impl StoredReads {
             image,
             pad,
             super::unwind_parts::PAD_LIMITS,
-            landing_pad_analysis_profile(),
+            landing_pad_analysis_profile(image),
             None,
         )
         .ok()?;
@@ -3591,18 +3736,22 @@ impl StoredReads {
     /// a profile from semantic bit 91 on asks for a function that leaves a
     /// floating-point value at a return. Not remembered: few functions do,
     /// and each is asked once.
-    pub fn unread_result_with_float_calls(&self, entry: u64) -> Option<Arc<UnreadResult>> {
-        self.caller_index()?.unread_result(entry).map(Arc::new)
-    }
-
-    /// As `unread_result_handed_on` with those calls.
-    pub fn unread_result_handed_on_with_float_calls(
+    pub fn unread_result_with_float_calls(
         &self,
         entry: u64,
+        handed_on: bool,
+        preserved: bool,
     ) -> Option<Arc<UnreadResult>> {
-        self.caller_index()?
-            .unread_result_handed_on(entry)
-            .map(Arc::new)
+        let index = self.caller_index()?;
+        let mut answer = if handed_on {
+            index.unread_result_handed_on(entry)?
+        } else {
+            index.unread_result(entry)?
+        };
+        if preserved {
+            index.account_for_preserved_floats(&mut answer);
+        }
+        Some(Arc::new(answer))
     }
 
     /// What the callers in the image do with the second integer return
@@ -3623,6 +3772,7 @@ impl StoredReads {
             // With the calls RDX reaches, which only a profile from
             // semantic bit 92 on is shown
             // (`pair_results::visible_second_result`).
+            "x86_64" if image.info.format == "pe" => self.caller_index()?.pe_second_result(entry),
             "x86_64" => self.caller_index()?.second_result_with_calls(entry),
             "aarch64" => self
                 .a64_callers()?

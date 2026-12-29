@@ -35,7 +35,7 @@
 //! What is no longer printed is still cited by an empty token.
 
 use super::*;
-use crate::decompile::inferred_types::{Decl, Step};
+use crate::decompile::inferred_types::{Decl, FieldView, PointerView, Step};
 
 /// One operand of an operation with two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,6 +378,12 @@ impl Printer<'_> {
                 CTy::I(32)
             }
             Op::Load { addr, .. } => {
+                if self.signed_element(addr, bits) {
+                    return CTy::I(bits);
+                }
+                if matches!(self.field_view(addr, bits), Some(FieldView::Pointer { .. })) {
+                    return CTy::Other;
+                }
                 // The argument-slots layer: a stack argument of its own
                 // type.
                 if let Some((slot, false)) = self.decls.argument_access(addr, bits) {
@@ -767,6 +773,11 @@ impl Printer<'_> {
 
     /// The element width of the pointer `id` prints as, when the layer types
     /// it: a variable or a parameter declared `uintN_t *`.
+    pub(super) fn indirect_pointer(&self, id: ValueId) -> Option<u16> {
+        let &(reg, bits) = self.decls.indirect_loads.get(&id)?;
+        (self.decls.param(reg) == Some(Decl::Pointer(64))).then_some(bits)
+    }
+
     pub(super) fn typed_pointer(&self, id: ValueId) -> Option<u16> {
         match self.pointer_decl(id) {
             Some(Decl::Pointer(bits)) => Some(bits),
@@ -818,6 +829,15 @@ impl Printer<'_> {
                 Op::LiveIn(register) => self.decls.param(register),
                 // The cast-types layer: a load of a slot declared a pointer.
                 Op::Load { .. } => {
+                    if let Some(bits) = self.indirect_pointer(id) {
+                        return Some(Decl::Pointer(bits));
+                    }
+                    if let Op::Load { addr, .. } = self.function.value(id).op
+                        && let Some(FieldView::Pointer { bits, .. }) =
+                            self.field_view(addr, self.bits(id))
+                    {
+                        return Some(Decl::Pointer(bits));
+                    }
                     if let Some(&entry) = self.decls.forwarded.get(&id)
                         && let Op::LiveIn(register) = self.function.value(entry).op
                         && let Some(
@@ -839,6 +859,54 @@ impl Printer<'_> {
                 _ => None,
             },
         }
+    }
+
+    // A field qualifies only while its base still prints with the
+    // inferred structure type. Substitution can have removed that name.
+    fn field_view(&self, address: ValueId, bits: u16) -> Option<FieldView> {
+        if self.decls.field_views.is_empty() {
+            return None;
+        }
+        let (base, index, field) = self.decls.struct_field(address, bits)?;
+        let view = self.decls.field_views.get(&(index, field.offset))?;
+        if self.tree.var(base).is_none() && !matches!(self.function.value(base).op, Op::LiveIn(_)) {
+            return None;
+        }
+        (self.struct_pointer(base) == Some(index as u16)).then_some(*view)
+    }
+
+    fn signed_element(&self, address: ValueId, bits: u16) -> bool {
+        if self.field_view(address, bits) == Some(FieldView::Signed(bits)) {
+            return true;
+        }
+        if self.decls.pointer_views.is_empty() && self.decls.field_views.is_empty() {
+            return false;
+        }
+        let base = if self.tree.var(address).is_none() {
+            self.decls.step(address).map_or(address, |(base, _)| base)
+        } else {
+            address
+        };
+        if let Op::Load { addr, .. } = self.function.value(base).op
+            && self.tree.var(base).is_none()
+        {
+            if let Some(&(reg, width)) = self.decls.indirect_loads.get(&base) {
+                return width == bits
+                    && self.indirect_pointer(base) == Some(bits)
+                    && matches!(
+                        self.decls.pointer_views.get(&reg),
+                        Some(PointerView::Indirect {
+                            read_only: true,
+                            signed: true,
+                            ..
+                        })
+                    );
+            }
+            return matches!(self.field_view(addr,self.bits(base)),Some(FieldView::Pointer {bits:w,read_only:true,signed:true}) if w==bits);
+        }
+        matches!(self.function.value(base).op,Op::LiveIn(reg)
+            if self.decls.pointer_views.get(&reg)==Some(&PointerView::ReadOnlySigned(bits))
+                && (self.typed_pointer(base)==Some(bits) || self.decls.byte_view(reg).is_some()))
     }
 
     /// The structure a field access of `bits` at `address` points to, when
@@ -885,7 +953,11 @@ impl Printer<'_> {
         if !is_standard(from) || from >= m {
             return false;
         }
-        self.cite(line, id);
+        if self.choice_arm_width == Some(m) {
+            self.cast(line, id, &type_name(m));
+        } else {
+            self.cite(line, id);
+        }
         if self.signed_already(v, from) {
             self.signed_operand(line, v, from);
         } else {
@@ -1128,8 +1200,17 @@ impl Printer<'_> {
             return false;
         }
         self.cite(line, address);
+        // A loaded pointer can print as *p. Subscript binds tighter than
+        // the dereference: (*p)[i] reads a different address from *p[i].
+        let indirect = self.tree.var(base).is_none() && self.indirect_pointer(base).is_some();
+        if indirect {
+            line.text.push('(');
+        }
         self.pointer_ok = Some(base);
         self.operand(line, base, PRIMARY);
+        if indirect {
+            line.text.push(')');
+        }
         line.text.push('[');
         match step {
             Step::Elements(elements) => {

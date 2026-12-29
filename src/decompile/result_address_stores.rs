@@ -100,6 +100,7 @@ impl State {
     fn value(&self, value: &Value) -> Holds {
         match value {
             Value::Read { location } => match &**location {
+                Location::ComputedByte { .. } => Holds::Other,
                 Location::Register { slice } => self.register(slice),
                 Location::Memory { address, bits } => match self.address(address) {
                     Holds::Frame(at) if *bits == 64 && self.slots.contains(&at) => Holds::Address,

@@ -134,7 +134,10 @@ fn v201_and_v202_take_row_83_over_the_layers_of_v183_and_v184() -> Result<()> {
         // New plans take bit 60 over the key the profile began with.
         let fresh = SnapshotCpu::Other.prior_rendering_key(successor);
         let outputs = with_outputs_025(fresh.clone());
-        assert_eq!(SnapshotCpu::Other.rendering_key(successor), outputs);
+        assert_eq!(
+            SnapshotCpu::Other.rendering_key(successor),
+            with_revision_2(outputs.clone())
+        );
         let mut expected = released.clone();
         expected.name = successor.to_owned();
         expected.semantic_profile = (released.semantic_profile ^ 70) | 83;
@@ -221,6 +224,113 @@ const V201_ID: &str = "22c7a3e7fda034a854ad1eb534e425b854d12b5e35ed0aec6c0dc9a2a
 const V202_ID: &str = "edaef13f0cfa13bbf81789dcb8e57885a7f5b41e715fda7b22e47bac9e9b36db";
 const V203_ID: &str = "e7c826e05023425e74b5d96bdee72fcfbae8ff4bb0221aa82580dcbdf86a4869";
 
+#[test]
+fn a_finite_selection_marker_must_belong_to_the_exact_processor_request() -> Result<()> {
+    let limits = DiscoveryLimits::default();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut prior = std::collections::BTreeSet::new();
+    let mut expected_prior = std::collections::BTreeSet::new();
+    for key in detached_selected_table_keys() {
+        assert!(valid_fileset_x1_key(&key), "{key:?}");
+        let pin = profile_id_for(limits, &key)?;
+        assert!(ids.insert(pin.clone()), "duplicate profile {key:?}");
+        if let Some(previous) = prior_revision_6(&key)
+            .or_else(|| prior_revision_5(&key))
+            .or_else(|| prior_revision_4(&key))
+            .or_else(|| prior_revision_3(&key))
+            .or_else(|| prior_common_request(&key))
+            .or_else(|| prior_text_request(key.clone()))
+        {
+            assert!(expected_prior.insert(profile_id_for(limits, &previous)?));
+        } else {
+            assert!(prior.insert(pin.clone()));
+        }
+        let mut earlier = key.clone();
+        earlier.selected_tables = false;
+        assert!(valid_fileset_x1_key(&earlier));
+        assert_ne!(pin, profile_id_for(limits, &earlier)?);
+        let serialized = serde_json::to_value(&earlier)?;
+        assert!(serialized.get("selected_tables").is_none());
+        let mut annotated = key.clone();
+        annotated.user_definitions = Some("a".repeat(64));
+        assert!(valid_fileset_x1_key(&annotated));
+        assert_ne!(pin, profile_id_for(limits, &annotated)?);
+        for change in [
+            (|p: &mut ProfileKey| p.semantic_profile ^= 8 << 7) as fn(&mut ProfileKey),
+            |p| p.ir_schema_version += 1,
+            |p| p.function_limits.max_blocks += 1,
+            |p| p.user_definitions = Some("unsealed".into()),
+            |p| p.pe_imports = Some("unrecognized".into()),
+        ] {
+            let mut invalid = key.clone();
+            change(&mut invalid);
+            assert!(!valid_fileset_x1_key(&invalid), "{invalid:?}");
+        }
+    }
+    // All 27 marked requests (17 AArch64, 10 x86-64), and the
+    // complete chain of earlier text requests (4 -> 3 -> 2 -> 1 for a
+    // common request, 3 -> 1 for a format-specific Intel request).
+    assert_eq!(prior.len(), 27);
+    assert!(expected_prior.is_subset(&ids));
+    assert!(prior.is_subset(&expected_prior));
+    assert_eq!(ids.len(), 27 + expected_prior.len());
+    for name in [
+        RAW_AARCH64_SWEEP_PROFILE,
+        AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE,
+        COFF_X64_OBJECT_SWEEP_PROFILE,
+        PE_AARCH64_SWEEP_PROFILE,
+        SWEEP_PROFILE,
+    ] {
+        let mut key = SnapshotCpu::Other.plan_key(name);
+        assert!(!key.selected_tables);
+        key.selected_tables = true;
+        assert!(!valid_fileset_x1_key(&key));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unmarked_arm64_plan_resumes_with_the_same_graphs_in_a_mixed_store() -> Result<()> {
+    let fixture = Fixture::build_with_bytes(HIER);
+    let (root, binary) = (&fixture.root, &fixture.binary_id);
+    let limits = DiscoveryLimits::default();
+    let previous = SnapshotCpu::Other.rendering_key(MACHO_FLOAT_CHECKS_SWEEP_PROFILE);
+    let old = plan(root, binary, previous.clone())?.sweep_id;
+    let detached = || prepare_sweep_without_snapshot(root, binary, limits, || panic!("sealed"));
+    assert_eq!(detached()?.sweep_id, old);
+    let started = run_sweep_slice(root, binary, &old, 2)?;
+    assert!(started.pending > 0);
+    assert_eq!(started.pending + 2, started.candidate_count);
+    let current = fixture.prepare().sweep_id;
+    assert_ne!(old, current);
+    // A plan for the current rules takes precedence even with less work done.
+    assert_eq!(
+        crate::catalog::best_native_sweep(root, binary)?,
+        Some(current.clone())
+    );
+    assert_eq!(detached()?.sweep_id, current);
+    for (key, profile) in [
+        (&old, AnalysisProfile::PreOutputs026),
+        (&current, AnalysisProfile::Current),
+    ] {
+        let runner = SweepRunner::open(root, binary, key)?;
+        assert!(runner.writable && runner.context.analysis_profile == profile);
+    }
+    let completed = rows(root, binary, &current)?;
+    let resumed = rows(root, binary, &old)?;
+    let control = Fixture::build_with_bytes(HIER);
+    assert_eq!(plan(&control.root, binary, previous)?.sweep_id, old);
+    assert_eq!(rows(&control.root, binary, &old)?, resumed);
+    assert_eq!(completed.len(), resumed.len());
+    for (new, old) in completed.iter().zip(&resumed) {
+        assert_eq!(new.0, old.0);
+        assert_ne!(new.2, old.2);
+        assert_ne!(new.3, old.3);
+    }
+    assert_eq!(detached()?.sweep_id, current);
+    Ok(())
+}
+
 /// A v183 plan made before v201 keeps its id, rows and text, in either
 /// order of running, and its sweep still reports the functions row 83
 /// calls `partial` as `complete`.
@@ -241,7 +351,7 @@ fn a_v183_plan_resumes_with_its_rows_beside_a_v201_plan() -> Result<()> {
             fresh.sweep_id,
             profile_id_for(
                 DiscoveryLimits::default(),
-                &SnapshotCpu::Other.rendering_key(MACHO_FLOAT_CHECKS_SWEEP_PROFILE)
+                &SnapshotCpu::Other.plan_key(MACHO_FLOAT_CHECKS_SWEEP_PROFILE)
             )?
         );
         assert_ne!(fresh.sweep_id, old.sweep_id);
@@ -304,7 +414,7 @@ fn v203_takes_row_85_with_the_layers_of_a_raw_arm32_graph() -> Result<()> {
     let limits = DiscoveryLimits::default();
     // The key of 0.2.4 plans, below the 0.2.5 outputs of bit 60 that new
     // plans take (`outputs_025_keys`).
-    let newest = SnapshotCpu::Other.rendering_key(name);
+    let newest = SnapshotCpu::Other.own_rendering_key(name);
     let fresh = before_outputs_025(newest_key(profile(name)));
     assert_eq!(newest, with_outputs_025(fresh.clone()));
     assert_eq!(newest.semantic_profile ^ fresh.semantic_profile, 1 << 60);
@@ -392,7 +502,7 @@ fn v208_is_the_key_of_v203_with_explicit_returns_for_game_boy_advance_roms() -> 
     );
     assert_eq!(
         detached_semantic_keys(profile(name)).collect::<Vec<_>>(),
-        [fresh]
+        [SnapshotCpu::Other.own_rendering_key(name)]
     );
 
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gba");
@@ -509,7 +619,16 @@ fn assert_one_key(name: &str, model: &str, fresh: &ProfileKey) -> Result<()> {
     for cpu in [SnapshotCpu::Other, SnapshotCpu::X64, SnapshotCpu::I386] {
         assert_eq!(&cpu.prior_rendering_key(name), fresh);
         assert_eq!(cpu.outputs_025_rendering_key(name), outputs);
-        assert_eq!(cpu.rendering_key(name), keys[0]);
+        let expected = if name == COFF_X64_OBJECT_SWEEP_PROFILE {
+            with_revision_7(keys[0].clone())
+        } else if x64.contains(&name) {
+            with_revision_3(keys[0].clone())
+        } else if name == PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE {
+            with_revision_2(keys[0].clone())
+        } else {
+            with_revision_1(keys[0].clone())
+        };
+        assert_eq!(cpu.rendering_key(name), expected);
     }
     assert_eq!(one_function_key(name).as_ref(), Some(fresh));
     let semantic = semantic_profile_of(Some(fresh));
@@ -684,7 +803,13 @@ fn v210_takes_the_key_of_arm32_elf_plans() -> Result<()> {
     assert_ne!(fresh.semantic_profile & outputs, 0);
     assert!(semantic_profile_of(Some(&fresh)).has_arm32_predicated_effects());
     let prior = SnapshotCpu::Other.prior_rendering_key(name);
-    assert_eq!(prior.semantic_profile, fresh.semantic_profile ^ outputs);
+    assert_eq!(
+        prior.semantic_profile,
+        fresh.semantic_profile
+            ^ outputs
+            ^ semantic_profiles::OUTPUT_REVISION_1
+            ^ semantic_profiles::ITANIUM_NAMES_PROFILE_OFFSET
+    );
     assert_one_key(name, ARM32_ELF_CORE_SWEEP_PROFILE, &prior)?;
     for bytes in [
         &include_bytes!("../../../tests/fixtures/vita/module.velf")[..],
@@ -699,7 +824,13 @@ fn v210_takes_the_key_of_arm32_elf_plans() -> Result<()> {
         // The plan is found again under the same name.
         assert_eq!(fixture.prepare().sweep_id, plan.sweep_id);
     }
-    assert_eq!(profile_id_for(limits, &fresh)?, V210_ID);
+    let released = SnapshotCpu::Other.own_rendering_key(name);
+    assert_eq!(profile_id_for(limits, &released)?, V210_ID);
+    assert_eq!(fresh, with_revision_1(released));
+    assert_eq!(
+        profile_id_for(limits, &fresh)?,
+        "cf06a1c1dc76b13f9ce2f7c20f64a396bc93623f77e76f1623e0a5c054ac8db3"
+    );
     Ok(())
 }
 
@@ -753,7 +884,23 @@ fn beside(
         if cpu == SnapshotCpu::X64 {
             expected = with_outputs_026(expected);
         }
-        assert_eq!(fresh.sweep_id, profile_id_for(limits, &expected)?);
+        let mut request = if name == COFF_X64_OBJECT_SWEEP_PROFILE {
+            with_revision_7(expected)
+        } else if cpu == SnapshotCpu::X64 {
+            with_revision_3(expected)
+        } else if name == PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE {
+            with_revision_2(expected)
+        } else {
+            with_revision_1(expected)
+        };
+        if matches!(
+            name,
+            PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE | MACHO_X64_DISPATCH_SWEEP_PROFILE
+        ) {
+            assert_ne!(fresh.sweep_id, profile_id_for(limits, &request)?);
+            request.selected_tables = true;
+        }
+        assert_eq!(fresh.sweep_id, profile_id_for(limits, &request)?);
         let (_, manifest) = open_sweep_page_manifest(root, binary, &fresh.sweep_id)?;
         assert_eq!(manifest.profile_version.as_deref(), Some(name));
         assert_eq!(fresh.discovery_status, old.discovery_status);
@@ -889,6 +1036,75 @@ fn a_captured_draft_plans_the_profile_of_its_subtype() -> Result<()> {
             snapshot_sweep_profile(&fixture.root, &snapshot)?.0,
             expected
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn unpinned_x64_reads_use_the_new_policy_even_if_the_old_graph_looked_complete() -> Result<()> {
+    const ENTRY: u64 = 0x40_1000;
+    for (bytes, sparse) in [
+        (crate::jump_table::choice_fixture(), true),
+        (crate::jump_table::segmented_fixture(0x64), false),
+        (crate::jump_table::segmented_fixture(0x65), false),
+    ] {
+        let mut first = None;
+        for legacy_first in [true, false] {
+            let fixture = Fixture::build_with_bytes(&bytes);
+            let (root, id) = (&fixture.root, &fixture.binary_id);
+            let previous = SnapshotCpu::X64.rendering_key(ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE);
+            let old = plan(root, id, previous)?.sweep_id;
+            let current = fixture.prepare().sweep_id;
+            assert_ne!(old, current);
+            let load = |sweep_id: &str| -> Result<Row> {
+                rows(root, id, sweep_id)?
+                    .into_iter()
+                    .find(|r| r.0 == ENTRY)
+                    .context("missing candidate")
+            };
+            let (a, b) = if legacy_first {
+                (load(&old)?, load(&current)?)
+            } else {
+                let b = load(&current)?;
+                (load(&old)?, b)
+            };
+            let a_pin = a.2.as_deref().context("old pin")?;
+            let b_pin = b.2.as_deref().context("new pin")?;
+            assert_ne!(a_pin, b_pin);
+            assert_ne!(a.3, b.3);
+            let page = |pin| crate::store::read_function_page_artifact(root, id, ENTRY, 0, 16, pin);
+            let before = page(Some(a_pin))?;
+            let after = page(Some(b_pin))?;
+            assert_eq!(before.status, if sparse { "partial" } else { "complete" });
+            assert_eq!(after.status, if sparse { "complete" } else { "partial" });
+            assert!(before.analyzer_version.ends_with("-call-cycles-v1"));
+            assert!(after.analyzer_version.ends_with("-x64-selected-v1"));
+            assert_eq!(page(None)?.artifact_id, b_pin);
+            assert_eq!(
+                crate::catalog::best_native_sweep(root, id)?,
+                Some(current.clone())
+            );
+            if sparse {
+                assert!(a.4.contains("__jump_indirect"));
+                assert!(b.4.contains("switch (") && !b.4.contains("case 3:"));
+            } else {
+                assert!(b.4.contains("__jump_indirect"));
+                assert!(
+                    after
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.instructions)
+                        .all(|r| r.jump_table.is_none())
+                );
+            }
+            assert_eq!(load(&old)?, a);
+            assert_eq!(load(&current)?, b);
+            if let Some(earlier) = &first {
+                assert_eq!(earlier, &(a, b));
+            } else {
+                first = Some((a, b));
+            }
+        }
     }
     Ok(())
 }

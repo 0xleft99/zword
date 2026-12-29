@@ -12,21 +12,25 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub(crate) use crate::jvm::PseudocodeProfile as Profile;
 pub use crate::jvm_pseudocode::JvmPseudocodeLine;
 use crate::{
     artifact::MAX_CLASS_BYTES,
-    dex_store::{checked_file, digest},
     jvm::{self, JvmError, JvmExceptionEntry, JvmMethod, JvmPseudocodeInput},
     jvm_pseudocode, semantic_pack,
-    store::{
-        Materialization, default_max_input_bytes, object_directory, trust, validate_binary_id,
-    },
+    store::{PackStaging, default_max_input_bytes, object_directory, trust, validate_binary_id},
+    store::{checked_file, digest},
     sweep_results::{Isolated, MAX_BATCH_ROWS, isolate, isolate_member, open_checked_lock},
 };
 
+#[cfg(test)]
+use crate::store::Materialization;
+
+mod handlers;
+pub use handlers::{JvmHandlerPage, handler_page};
+
 pub(crate) const FORMAT: &str = "jvm_pseudocode";
 const COVERAGE: &str = "JVM instruction-level pseudocode with checked operand stack shapes";
-const MAX_LINES: usize = 16_384;
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_PAGE_BYTES: usize = 32 * 1024;
 const MAX_LINE_BYTES: usize = 8 * 1024;
@@ -34,19 +38,39 @@ const MANIFEST_DIGEST_BYTES: u64 = 32;
 const CLASS_BUDGET_MESSAGE: &str = "Java class exceeds the 64 MiB pseudocode budget";
 pub const MAX_PAGE: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Profile {
-    V1,
-    V2,
-}
-
 impl Profile {
-    pub(crate) const CURRENT: Self = Self::V2;
+    pub(crate) const READABLE: [Self; 6] =
+        [Self::V6, Self::V5, Self::V4, Self::V3, Self::V2, Self::V1];
+
+    fn max_manifest_bytes(self) -> u64 {
+        // v6 may also index up to 1,024 blocks of exception evidence.
+        if self.pages_handlers() {
+            2 * MAX_MANIFEST_BYTES
+        } else {
+            MAX_MANIFEST_BYTES
+        }
+    }
+
+    fn coverage(self) -> &'static str {
+        match self {
+            Self::V1 | Self::V2 => COVERAGE,
+            Self::V6 => {
+                "JVM instruction-level pseudocode with checked stacks and local categories. Ordered exceptions beyond the inline preview are available through handler pages."
+            }
+            Self::V3 | Self::V4 | Self::V5 => {
+                "JVM instruction-level pseudocode with checked operand stacks and local variable categories"
+            }
+        }
+    }
 
     pub(crate) fn version(self) -> u32 {
         match self {
             Self::V1 => 1,
             Self::V2 => 2,
+            Self::V3 => 3,
+            Self::V4 => 4,
+            Self::V5 => 5,
+            Self::V6 => 6,
         }
     }
 
@@ -54,11 +78,15 @@ impl Profile {
         match self {
             Self::V1 => "jvm_pseudocode-v1",
             Self::V2 => "jvm_pseudocode-v2",
+            Self::V3 => "jvm_pseudocode-v3",
+            Self::V4 => "jvm_pseudocode-v4",
+            Self::V5 => "jvm_pseudocode-v5",
+            Self::V6 => "jvm_pseudocode-v6",
         }
     }
 
     pub(crate) fn from_name(name: &str) -> Result<Self> {
-        [Self::V1, Self::V2]
+        Self::READABLE
             .into_iter()
             .find(|profile| profile.name() == name)
             .context("unrecognized JVM sweep profile")
@@ -83,6 +111,7 @@ pub struct JvmMetadata {
     pub status: String,
     pub diagnostics: Vec<String>,
     pub method: Option<JvmMethod>,
+    /// Ordered prefix. Use handler_page for the full recorded table.
     pub exception_table: Vec<JvmExceptionEntry>,
     pub decoded_bytes: usize,
     pub line_count: usize,
@@ -101,6 +130,8 @@ pub struct JvmPseudocodePage {
 struct Manifest {
     metadata: JvmMetadata,
     chunks: Vec<Chunk>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exception_chunks: Vec<Chunk>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -186,6 +217,7 @@ fn build(
     let profile = Profile::CURRENT;
     build_method(
         root,
+        &mut PackStaging::default(),
         &directory,
         binary_id,
         method_index,
@@ -210,7 +242,7 @@ fn build(
                     loaded.as_slice()
                 }
             };
-            let input = jvm::pseudocode_input(bytes, method_index, MAX_LINES);
+            let input = jvm::pseudocode_input(bytes, method_index, profile.max_lines(), profile);
             Ok(render(bytes, metadata, input, profile))
         },
     )
@@ -272,12 +304,14 @@ pub(crate) fn build_sweep_batch(
     };
     // A panic in one method is that method's alone. An error still fails
     // the batch, at the first member that returns one.
+    let mut staging = PackStaging::default();
     method_indices
         .iter()
         .map(|&method_index| {
             let built = isolate_member(|| {
                 build_method(
                     root,
+                    &mut staging,
                     &directory,
                     binary_id,
                     method_index,
@@ -289,7 +323,9 @@ pub(crate) fn build_sweep_batch(
                             return Ok(Vec::new());
                         };
                         let input = match class {
-                            Ok(class) => class.pseudocode_input(method_index, MAX_LINES),
+                            Ok(class) => {
+                                class.pseudocode_input(method_index, profile.max_lines(), profile)
+                            }
                             Err(error) => Err(error.clone()),
                         };
                         Ok(render(bytes, metadata, input, profile))
@@ -306,6 +342,7 @@ pub(crate) fn build_sweep_batch(
 
 fn build_method(
     root: &Path,
+    staging: &mut PackStaging,
     directory: &Path,
     binary_id: &str,
     method_index: usize,
@@ -328,7 +365,7 @@ fn build_method(
     let mut metadata = JvmMetadata {
         schema_version: profile.version(),
         semantic_format: FORMAT.to_owned(),
-        coverage: COVERAGE.to_owned(),
+        coverage: profile.coverage().to_owned(),
         binary_id: binary_id.to_owned(),
         method_index,
         input_size: 0,
@@ -340,7 +377,7 @@ fn build_method(
         line_count: 0,
     };
     let lines = analyze(&mut metadata)?;
-    publish(root, &pack, metadata, lines)
+    publish(root, staging, &pack, metadata, lines, profile)
 }
 
 fn open_snapshot(directory: &Path, path: &Path) -> Result<(File, u64)> {
@@ -405,7 +442,7 @@ fn render(
         return Vec::new();
     }
     let code_shape_invalid = input.method.code.is_some() == declares_no_code;
-    let mut result = jvm_pseudocode::render(bytes, &input, profile == Profile::V2);
+    let mut result = jvm_pseudocode::render(bytes, &input, profile);
     if code_shape_invalid {
         result.status = "failed";
         result.diagnostics.insert(
@@ -423,18 +460,14 @@ fn render(
 
 fn publish(
     root: &Path,
+    staging: &mut PackStaging,
     path: &Path,
     mut metadata: JvmMetadata,
     lines: Vec<JvmPseudocodeLine>,
+    profile: Profile,
 ) -> Result<JvmArtifact> {
-    let staging = Materialization::new(root)?;
-    let temporary = staging.directory().join("artifact");
-    let mut output = BufWriter::new(
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?,
-    );
+    let (temporary, file) = staging.create(root)?;
+    let mut output = BufWriter::new(file);
     let mut payload_bytes = 0;
     let mut chunks = Vec::new();
     let mut chunk = Vec::new();
@@ -482,10 +515,19 @@ fn publish(
     for message in &mut metadata.diagnostics {
         message.truncate(message.floor_char_boundary(512));
     }
-    let manifest = Manifest { metadata, chunks };
+    let exception_chunks = if profile.pages_handlers() {
+        handlers::write_tail(&mut output, &mut metadata, &mut payload_bytes)?
+    } else {
+        Vec::new()
+    };
+    let manifest = Manifest {
+        metadata,
+        chunks,
+        exception_chunks,
+    };
     let encoded = serde_json::to_vec(&manifest)?;
     ensure!(
-        encoded.len() as u64 <= MAX_MANIFEST_BYTES,
+        encoded.len() as u64 <= profile.max_manifest_bytes(),
         "JVM manifest exceeds its size limit"
     );
     let checksum = Sha256::digest(&encoded);
@@ -520,6 +562,26 @@ fn write_chunk(
     })
 }
 
+// The manifest reader has already checked extents and size limits.
+fn read_chunk(file: &mut File, chunk: &Chunk) -> Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(chunk.offset))?;
+    let mut encoded = vec![0; chunk.length as usize];
+    file.read_exact(&mut encoded)?;
+    ensure!(
+        digest(&encoded) == chunk.sha256,
+        "JVM pseudocode chunk digest mismatch"
+    );
+    ensure!(
+        encoded.pop() == Some(b'\n'),
+        "invalid JVM pseudocode chunk framing"
+    );
+    ensure!(
+        encoded.split(|byte| *byte == b'\n').count() == chunk.count,
+        "invalid JVM pseudocode chunk row count"
+    );
+    Ok(encoded)
+}
+
 pub fn page(
     root: &Path,
     binary_id: &str,
@@ -547,21 +609,8 @@ pub fn page(
         if chunk.first + chunk.count <= offset {
             continue;
         }
-        file.seek(SeekFrom::Start(chunk.offset))?;
-        let mut encoded = vec![0; chunk.length as usize];
-        file.read_exact(&mut encoded)?;
-        ensure!(
-            digest(&encoded) == chunk.sha256,
-            "JVM pseudocode chunk digest mismatch"
-        );
-        let framed = encoded
-            .strip_suffix(b"\n")
-            .context("invalid JVM pseudocode chunk framing")?;
-        let rows = framed.split(|byte| *byte == b'\n');
-        ensure!(
-            rows.clone().count() == chunk.count,
-            "invalid JVM pseudocode chunk row count"
-        );
+        let encoded = read_chunk(&mut file, chunk)?;
+        let rows = encoded.split(|byte| *byte == b'\n');
         let start = offset.saturating_sub(chunk.first);
         for row in rows.skip(start).take(end - chunk.first - start) {
             ensure!(
@@ -616,7 +665,7 @@ fn open_pinned_pack(
 ) -> Result<(File, Manifest, String)> {
     let mut mismatch = false;
     let mut missing = None;
-    for profile in [Profile::V2, Profile::V1] {
+    for profile in Profile::READABLE {
         let path = pack_path(directory, method_index, profile);
         match open_pack(root, &path, binary_id, method_index, profile) {
             Ok(pack) if pack.2 == artifact_id => return Ok(pack),
@@ -661,7 +710,8 @@ fn open_pack(
 ) -> Result<(File, Manifest, String)> {
     let mut file = checked_file(path, OpenOptions::new().read(true))?;
     trust::admit_local_cached_file(root, path, &file)?;
-    let (manifest_offset, bytes) = semantic_pack::read_manifest(&mut file, MAX_MANIFEST_BYTES)?;
+    let (manifest_offset, bytes) =
+        semantic_pack::read_manifest(&mut file, profile.max_manifest_bytes())?;
     let payload = manifest_offset
         .checked_sub(MANIFEST_DIGEST_BYTES)
         .context("JVM pseudocode pack has no manifest digest")?;
@@ -678,7 +728,7 @@ fn open_pack(
     ensure!(
         meta.schema_version == profile.version()
             && meta.semantic_format == FORMAT
-            && meta.coverage == COVERAGE
+            && meta.coverage == profile.coverage()
             && meta.binary_id == binary_id
             && meta.method_index == method_index
             && meta.input_size <= default_max_input_bytes()
@@ -688,7 +738,7 @@ fn open_pack(
                 .is_none_or(|method| method.index == method_index)
             && meta.diagnostics.len() <= 16
             && meta.diagnostics.iter().all(|message| message.len() <= 512)
-            && meta.line_count <= MAX_LINES
+            && meta.line_count <= profile.max_lines()
             && meta.line_count <= meta.decoded_bytes
             && meta.exception_table.len() <= 64
             && matches!(
@@ -704,7 +754,7 @@ fn open_pack(
                 .checked_add(code.byte_length)
                 .context("invalid JVM Code extent")?;
             ensure!(
-                (1..=65_535).contains(&code.byte_length)
+                (1..=jvm::MAX_CODE_BYTES).contains(&code.byte_length)
                     && meta.decoded_bytes <= code.byte_length
                     && end.checked_add(2) == Some(code.exception_table_offset)
                     && end as u64 <= meta.input_size
@@ -717,19 +767,7 @@ fn open_pack(
                 "invalid JVM pseudocode Code interval"
             );
             for (index, entry) in meta.exception_table.iter().enumerate() {
-                ensure!(
-                    entry.file_offset == code.exception_table_offset + 8 * index
-                        && entry
-                            .file_offset
-                            .checked_add(8)
-                            .is_some_and(|end| end as u64 <= meta.input_size)
-                        && (entry.catch_type_index == 0) == entry.catch_type.is_none()
-                        && (meta.status == "failed"
-                            || (entry.start_offset < entry.end_offset
-                                && entry.end_offset <= code.byte_length
-                                && entry.handler_offset < code.byte_length)),
-                    "invalid JVM exception table evidence"
-                );
+                handlers::validate_entry(meta, code, index, entry)?;
             }
         }
         None => ensure!(
@@ -754,6 +792,7 @@ fn open_pack(
             .checked_add(chunk.length)
             .context("JVM payload extent overflows")?;
     }
+    handlers::validate_index(&manifest, profile, &mut extent)?;
     ensure!(
         rows == meta.line_count && extent == payload,
         "JVM pseudocode manifest extent mismatch"

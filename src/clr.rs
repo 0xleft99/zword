@@ -7,7 +7,11 @@ use std::{
 };
 
 pub const MAX_PAGE: usize = 256;
-pub(crate) const CONTROL_FLOW_COVERAGE: &str = "syntactic_cil_transfers_and_exception_boundaries";
+pub(crate) const CONTROL_FLOW_COVERAGE: &str =
+    "cil_transfers_exception_regions_and_prefix_consumers";
+pub(crate) mod exception_flow;
+pub(crate) mod prefixes;
+use exception_flow::ExceptionFlow;
 const MAX_NAME_BYTES: usize = 1024;
 const MAX_CIL_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EXCEPTION_REGIONS: usize = 32;
@@ -175,15 +179,7 @@ impl<'a> Pe<'a> {
         let optional_size = word(coff, 16)? as usize;
         let optional_start = signature.checked_add(24)?;
         let optional = bytes_at(data, optional_start, optional_size)?;
-        let directories = match word(optional, 0)? {
-            0x10b => 96,
-            0x20b => 112,
-            _ => return None,
-        };
-        if dword(optional, directories - 4)? <= 14 {
-            return None;
-        }
-        let cli = directories + 14 * 8;
+        let (cli_rva, cli_size) = cli_directory(optional)?;
         Some(Self {
             data,
             sections: bytes_at(
@@ -192,8 +188,8 @@ impl<'a> Pe<'a> {
                 section_count * 40,
             ),
             headers_size: dword(optional, 60)?,
-            cli_rva: dword(optional, cli)?,
-            cli_size: dword(optional, cli + 4)?,
+            cli_rva,
+            cli_size,
         })
     }
 
@@ -243,6 +239,51 @@ impl<'a> Pe<'a> {
         let end = self.data.len().min(offset.checked_add(available as usize)?);
         (offset < end).then(|| (offset, &self.data[offset..end]))
     }
+}
+
+fn cli_directory(optional: &[u8]) -> Option<(u32, u32)> {
+    let directories = match word(optional, 0)? {
+        0x10b => 96,
+        0x20b => 112,
+        _ => return None,
+    };
+    if dword(optional, directories - 4)? <= 14 {
+        return None;
+    }
+    let cli = directories + 14 * 8;
+    Some((dword(optional, cli)?, dword(optional, cli + 4)?))
+}
+
+/// Check only the DOS header, PE signature and optional header. A full PE32+
+/// directory entry ends at byte 232 of the optional header. Large overlays
+/// and metadata streams are never read to choose a backend.
+pub(crate) fn is_managed_file(
+    file: &mut (impl std::io::Read + std::io::Seek),
+) -> std::io::Result<bool> {
+    use std::io::SeekFrom;
+    let length = file.seek(SeekFrom::End(0))?;
+    let mut dos = [0; 64];
+    if length < dos.len() as u64 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut dos)?;
+    let signature = u64::from(u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]));
+    let mut header = [0; 24];
+    let optional_start = signature + header.len() as u64;
+    if &dos[..2] != b"MZ" || optional_start > length {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(signature))?;
+    file.read_exact(&mut header)?;
+    let size = usize::from(u16::from_le_bytes([header[20], header[21]]));
+    if &header[..4] != b"PE\0\0" || optional_start + size as u64 > length {
+        return Ok(false);
+    }
+    let mut optional = [0; 232];
+    let used = size.min(optional.len());
+    file.read_exact(&mut optional[..used])?;
+    Ok(cli_directory(&optional[..used]).is_some_and(|(rva, size)| rva != 0 || size != 0))
 }
 
 pub fn is_managed_pe(bytes: &[u8]) -> bool {
@@ -698,7 +739,7 @@ impl<'a> Metadata<'a> {
         })
     }
 
-    fn instantiated_call_signature(&self, token: u32) -> Option<CilCallSignature> {
+    fn method_spec(&self, token: u32) -> Option<(u32, Signature<'_>)> {
         let metadata = self.token_metadata.as_ref()?;
         let width = metadata.method_def_or_ref_width;
         let row = metadata_row(metadata.method_specs?, width + self.blob_width, token, 43)?;
@@ -708,8 +749,12 @@ impl<'a> Metadata<'a> {
         if !(1..=0x00ff_ffff).contains(&rid) {
             return None;
         }
-        let arguments = self.signature_at(row, width)?.method_instantiation()?;
-        let shape = self.call_signature((table << 24) | rid, Some(arguments))?;
+        Some(((table << 24) | rid, self.signature_at(row, width)?))
+    }
+
+    fn instantiated_call_signature(&self, token: u32) -> Option<CilCallSignature> {
+        let (target, signature) = self.method_spec(token)?;
+        let shape = self.call_signature(target, Some(signature.method_instantiation()?))?;
         (!shape.constructor).then_some(shape)
     }
 
@@ -1507,6 +1552,55 @@ impl<'a> PseudocodeInput<'a> {
         self.0.instantiated_call_signature(token)
     }
 
+    /// Check constraints that are present in this assembly, after checking
+    /// the method signature. External MemberRef targets remain symbolic:
+    /// resolving the implementation requires the loader's generic context.
+    pub(crate) fn static_interface_target(&self, token: u32) -> Option<bool> {
+        let table = self.0.token_metadata.as_ref()?;
+        let target = if token >> 24 == 43 {
+            self.0.method_spec(token)?.0
+        } else {
+            token
+        };
+        let owner = match target >> 24 {
+            6 => {
+                let row = metadata_row(self.0.methods, self.0.row_width, target, 6)?;
+                const STATIC_VIRTUAL: u16 = 0x10 | 0x40;
+                if word(row, 6)? & STATIC_VIRTUAL != STATIC_VIRTUAL {
+                    return Some(false);
+                }
+                self.0.owning_type_token(
+                    target & 0x00ff_ffff,
+                    table.type_def_method_list_offset,
+                    table.type_def_method_index_width,
+                )?
+            }
+            10 => {
+                let width = table.member_ref_parent_width;
+                let row = metadata_row(
+                    table.member_refs?,
+                    width + self.0.string_width + self.0.blob_width,
+                    target,
+                    10,
+                )?;
+                let parent = heap_index(row, 0, width);
+                let rid = parent >> 3;
+                if !(1..=0x00ff_ffff).contains(&rid) {
+                    return None;
+                }
+                match parent & 7 {
+                    0 => 0x0200_0000 | rid,
+                    1 => return Some(self.valid_type(0x0100_0000 | rid)),
+                    4 => return self.valid_type(0x1b00_0000 | rid).then_some(true),
+                    _ => return Some(false),
+                }
+            }
+            _ => return Some(false),
+        };
+        let row = metadata_row(table.type_defs?, table.type_def_width, owner, 2)?;
+        Some(dword(row, 0)? & 0x20 != 0) // TypeAttributes.Interface
+    }
+
     pub(crate) fn valid_field(&self, opcode: u16, token: u32) -> bool {
         self.0.field_signature(opcode, token).is_some()
     }
@@ -1613,8 +1707,7 @@ const MAX_RESOLVED_TYPE_BYTES: usize = 200;
 /// literal: what resource text escapes, and Unicode tag characters, which
 /// are invisible too.
 fn hidden_in_metadata_text(ch: char) -> bool {
-    crate::decompile::resource_calls::is_hidden_or_control(ch)
-        || ('\u{e0000}'..='\u{e007f}').contains(&ch)
+    crate::display_text::is_hidden_or_control(ch) || ('\u{e0000}'..='\u{e007f}').contains(&ch)
 }
 const MAX_USER_STRING_CHARS: usize = 160;
 
@@ -1740,6 +1833,12 @@ impl<'a> Metadata<'a> {
         list_offset: usize,
         index_width: usize,
     ) -> Option<String> {
+        let token = self.owning_type_token(rid, list_offset, index_width)?;
+        let owner = self.resolve_type_name(token)?;
+        (owner != "<Module>").then_some(owner)
+    }
+
+    fn owning_type_token(&self, rid: u32, list_offset: usize, index_width: usize) -> Option<u32> {
         let metadata = self.token_metadata.as_ref()?;
         if metadata.member_list_indirection {
             return None;
@@ -1770,9 +1869,7 @@ impl<'a> Metadata<'a> {
         if lo == 0 {
             return None;
         }
-        let owner_rid = lo as u32;
-        let owner = self.resolve_type_name(0x0200_0000 | owner_rid)?;
-        (owner != "<Module>").then_some(owner)
+        Some(0x0200_0000 | lo as u32)
     }
 
     fn resolve_member_ref_owner_and_name(&self, token: u32) -> Option<(Option<String>, &'a str)> {
@@ -2210,9 +2307,26 @@ fn control_flow_with_method<E>(
     };
     if let Some(body) = &page.method.body {
         let code = bytes_at(bytes, body.code_file_offset, body.code_size).unwrap();
-        let boundaries = ControlFlowBoundaries::scan(code, body.code_file_offset);
+        let flow = if matches!(body.exception_regions_status, "absent" | "complete") {
+            match ExceptionFlow::new(&body.exception_regions, code.len()) {
+                Ok(flow) => Some(flow),
+                Err((pc, reason)) => {
+                    page.status = "failed";
+                    page.error = Some(format!("IL_{pc:04x}: {reason}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let boundaries = ControlFlowBoundaries::scan_with_flow(code, body.code_file_offset, flow);
         page.decoded_bytes = boundaries.decoded_end;
-        if let Some(error) = &boundaries.error {
+        if let Some(error) = &boundaries.placement_error {
+            page.status = "failed";
+            page.error = Some(error.clone());
+        } else if page.status != "failed"
+            && let Some(error) = &boundaries.error
+        {
             page.status = if page.decoded_bytes == 0 {
                 "failed"
             } else {
@@ -2280,10 +2394,17 @@ struct ControlFlowBoundaries {
     decoded_end: usize,
     complete_prefix_end: usize,
     error: Option<String>,
+    flow: Option<ExceptionFlow>,
+    placement_error: Option<String>,
 }
 
 impl ControlFlowBoundaries {
+    #[cfg(test)]
     fn scan(code: &[u8], file_start: usize) -> Self {
+        Self::scan_with_flow(code, file_start, None)
+    }
+
+    fn scan_with_flow(code: &[u8], file_start: usize, flow: Option<ExceptionFlow>) -> Self {
         let scan_end = code.len().min(MAX_CIL_SCAN_BYTES);
         let mut boundaries = Self {
             branch_starts: vec![0; scan_end.div_ceil(8)],
@@ -2291,8 +2412,14 @@ impl ControlFlowBoundaries {
             decoded_end: 0,
             complete_prefix_end: 0,
             error: None,
+            flow,
+            placement_error: None,
         };
         let mut prefix_start = None;
+        let mut prefixes = prefixes::Prefixes::default();
+        // A bit per destination, not a list of all edges. Checking both
+        // forward and backward jumps must not depend on the requested page.
+        let mut destinations = Vec::<u8>::new();
         while boundaries.decoded_end < scan_end {
             let offset = boundaries.decoded_end;
             let instruction = match decode_instruction(code, offset, file_start) {
@@ -2303,7 +2430,53 @@ impl ControlFlowBoundaries {
                     break;
                 }
             };
+            // Check the whole decoded prefix even when only one edge is requested.
+            // A placement error does not discard the remaining byte evidence.
             boundaries.decoded_end += instruction.size;
+            if boundaries.placement_error.is_none() {
+                let check = prefixes.step(&instruction).and_then(|_| {
+                    if let Some(layout) = &boundaries.flow {
+                        layout.check(code, &instruction)?;
+                    }
+                    if boundaries.decoded_end == code.len()
+                        && exception_flow::falls_through(instruction.opcode)
+                    {
+                        return Err(if is_cil_prefix(instruction.opcode) {
+                            "unterminated prefix sequence"
+                        } else {
+                            "fallthrough past the end of the method"
+                        });
+                    }
+                    let mut mark = |target: i64| {
+                        let Ok(target) = usize::try_from(target) else {
+                            return Err("negative CIL branch target");
+                        };
+                        if target >= code.len() {
+                            return Err("CIL branch target outside the method");
+                        }
+                        if target < scan_end {
+                            if destinations.is_empty() {
+                                destinations.resize(boundaries.branch_starts.len(), 0);
+                            }
+                            destinations[target / 8] |= 1 << (target % 8);
+                        }
+                        Ok(())
+                    };
+                    if let Some(target) = instruction.branch_target_il_offset {
+                        mark(target)?;
+                    } else if instruction.opcode == 0x45 {
+                        exception_flow::switch_targets(
+                            &code[offset..boundaries.decoded_end],
+                            boundaries.decoded_end,
+                        )
+                        .try_for_each(mark)?;
+                    }
+                    Ok(())
+                });
+                if let Err(reason) = check {
+                    boundaries.placement_error = Some(format!("IL_{offset:04x}: {reason}"));
+                }
+            }
             if is_cil_prefix(instruction.opcode) {
                 prefix_start.get_or_insert(offset);
             } else {
@@ -2311,6 +2484,24 @@ impl ControlFlowBoundaries {
                 let start = prefix_start.take().unwrap_or(offset);
                 boundaries.branch_starts[start / 8] |= 1 << (start % 8);
                 boundaries.complete_prefix_end = boundaries.decoded_end;
+            }
+        }
+        if boundaries.placement_error.is_none() {
+            for (index, (&targets, &valid)) in destinations
+                .iter()
+                .zip(&boundaries.branch_starts)
+                .enumerate()
+            {
+                let invalid = targets & !valid;
+                if invalid != 0 {
+                    let offset = index * 8 + invalid.trailing_zeros() as usize;
+                    if offset < boundaries.complete_prefix_end {
+                        boundaries.placement_error = Some(format!(
+                            "IL_{offset:04x}: branch target inside an instruction or prefix sequence"
+                        ));
+                    }
+                    break;
+                }
             }
         }
         if boundaries.error.is_none() {
@@ -2455,9 +2646,22 @@ impl ControlFlowBoundaries {
             kind,
             "fallthrough" | "switch_default" | "prefix_continuation"
         );
-        let (target_status, target_file_offset) = target
-            .map_or((no_target_status, None), |offset| {
-                self.target(offset, code.len(), sequential)
+        let (target_status, target_file_offset) =
+            target.map_or((no_target_status, None), |offset| {
+                let (status, file) = self.target(offset, code.len(), sequential);
+                if status == "valid"
+                    && self.flow.as_ref().is_some_and(|flow| {
+                        !flow.permits_edge(
+                            instruction.il_offset,
+                            offset as usize,
+                            kind == "leave_destination",
+                        )
+                    })
+                {
+                    ("invalid", file)
+                } else {
+                    (status, file)
+                }
             });
         let provenance = if operand_file_offset.is_some() {
             "encoded_operand"
@@ -3960,5 +4164,41 @@ mod tests {
             Some("int[,,,,,,,,]")
         );
         assert_eq!(strict.resolve_type_name(0x1b00_0002), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn header_only_detection_agrees_with_the_slice_parser() {
+    use std::io::Cursor;
+    for magic in [0x10bu16, 0x20b] {
+        let mut bytes = vec![0; 1024];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&128u32.to_le_bytes());
+        bytes[128..132].copy_from_slice(b"PE\0\0");
+        let start = 128 + 24;
+        bytes[start..start + 2].copy_from_slice(&magic.to_le_bytes());
+        let directories = start + if magic == 0x10b { 96 } else { 112 };
+        bytes[directories - 4..directories].copy_from_slice(&16u32.to_le_bytes());
+        for field in [0, 4] {
+            let offset = directories + 14 * 8 + field;
+            bytes[offset] = 1;
+            for size in [0, 2, 215, 216, 231, 232, 240, 512, u16::MAX] {
+                bytes[148..150].copy_from_slice(&size.to_le_bytes());
+                for end in [0, 63, 64, 128, 151, 152, 365, 391, 392, 1024] {
+                    let slice = &bytes[..end];
+                    assert_eq!(
+                        is_managed_file(&mut Cursor::new(slice)).unwrap(),
+                        is_managed_pe(slice),
+                        "magic {magic:#x}, field {field}, size {size}, end {end}"
+                    );
+                }
+            }
+            bytes[offset] = 0;
+        }
+        bytes[148..150].copy_from_slice(&240u16.to_le_bytes());
+        assert!(!is_managed_file(&mut Cursor::new(&bytes)).unwrap());
+        bytes[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!is_managed_file(&mut Cursor::new(&bytes)).unwrap());
     }
 }

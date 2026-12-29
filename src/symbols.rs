@@ -264,6 +264,38 @@ pub fn page_with_snapshot(
     )
 }
 
+/// A bounded join input for package analysis. Use the same Mach-O
+/// linkage reader as the imports and exports pages, retaining raw names.
+#[cfg(feature = "full")]
+pub(crate) fn bundle_symbols(
+    root: &Path,
+    snapshot: &Path,
+    view: SymbolView,
+) -> Result<Box<SymbolPage>> {
+    let (mut source, origin) = match nav_format::open_analysis(root, snapshot)? {
+        Opened::Image(source, origin) => (source, origin),
+        Opened::Unsupported(message) => anyhow::bail!("{message}"),
+    };
+    let query = SymbolQuery {
+        view,
+        ..Default::default()
+    };
+    match page_from_source_bounded(
+        &mut source,
+        origin,
+        "",
+        &query,
+        0,
+        16_384,
+        MAX_CALL_TABLE_BYTES,
+        4 << 20,
+        None,
+    )? {
+        SymbolOutcome::Page(page) => Ok(page),
+        SymbolOutcome::Unsupported { message, .. } => anyhow::bail!("{message}"),
+    }
+}
+
 /// Sections listed by [`macho_sections`]; `total` counts them all.
 pub const MAX_MACHO_SECTIONS: usize = 256;
 

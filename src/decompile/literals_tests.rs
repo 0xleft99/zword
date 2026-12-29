@@ -513,6 +513,55 @@ fn a_long_string_is_cut_and_says_how_long_it_is() {
 }
 
 #[test]
+fn indexed_names_survive_the_probe_count_and_byte_limits() {
+    // #164. Store 192 different addresses, including one that can be
+    // resolved by symbol alone, long after 128 failed raw string probes.
+    let mut code = Vec::new();
+    for i in 1_u32..=192 {
+        code.extend([0x48, 0xc7, 0x81]);
+        code.extend(((i - 1) * 8).to_le_bytes());
+        code.extend((i * 0x2000).to_le_bytes());
+    }
+    code.push(0xc3);
+    let mut graph = crate::analysis::test_x64_graph_with_limit(&code, 0x1000, 0x1000, 193);
+    graph.format = "pe".into();
+    for exhaust_bytes in [false, true] {
+        let image = Image {
+            sections: if exhaust_bytes {
+                (1..=40)
+                    .map(|i| Section {
+                        start: i * 0x2000,
+                        bytes: vec![b'a'; MAX_STRING_BYTES + 2],
+                        pure: false,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            data: vec![(192 * 0x2000, 0, "last_record")],
+            functions: vec![(191 * 0x2000, "last_handler")],
+            wide: false,
+        };
+        let old = pipeline::run_with(
+            &graph,
+            &Context::for_profile(profile::outputs_026()),
+            &image,
+        );
+        assert!(!text(&old).contains("last_record"));
+        let output = run(&graph, &image);
+        let stats = output.emitted.as_ref().unwrap().calls.constants.stats;
+        assert_eq!(stats.examined, 192);
+        assert!(stats.limited, "{stats:?}");
+        assert_eq!(
+            stats.bytes_read as usize,
+            if exhaust_bytes { MAX_BYTES } else { 0 }
+        );
+        assert!(text(&output).contains("last_record"), "{}", text(&output));
+        assert!(text(&output).contains("last_handler"));
+    }
+}
+
+#[test]
 fn pe_string_probes_charge_the_preceding_byte_at_the_function_limit() {
     let body = |count: u32| {
         let mut code = Vec::new();
@@ -545,6 +594,10 @@ fn pe_string_probes_charge_the_preceding_byte_at_the_function_limit() {
                 let mut bytes = vec![0; len + 2];
                 if i == 32 {
                     bytes[2..258].fill(b'x');
+                } else {
+                    // No terminator: even a reader which stops as soon
+                    // as it finds one has to perform the retry.
+                    bytes[2..].fill(b'x');
                 }
                 Section {
                     start: i * 0x2000 - 2,
@@ -561,12 +614,16 @@ fn pe_string_probes_charge_the_preceding_byte_at_the_function_limit() {
         };
         let output = run(&graph, &image);
         let stats = output.emitted.as_ref().unwrap().calls.constants.stats;
-        // Only 257 + 258 pays for both probes through the terminator.
-        if left == 0 {
-            assert_eq!(stats.examined, 31);
-        } else {
-            assert_eq!(stats.examined, 32, "{left}");
-        }
+        // All names are examined even when only 31 probes are funded.
+        assert_eq!(stats.examined, 33, "{left}");
+        let old = pipeline::run_with(
+            &graph,
+            &Context::for_profile(profile::outputs_026()),
+            &image,
+        );
+        let old_stats = old.emitted.as_ref().unwrap().calls.constants.stats;
+        assert_eq!(old_stats.examined, if left == 0 { 31 } else { 32 });
+        assert_eq!(old_stats.bytes_read, stats.bytes_read);
         assert_eq!(stats.bytes_read as usize, MAX_BYTES, "{left}");
         assert!(stats.limited, "{left}");
         assert_eq!(stats.strings, u32::from(left == 515), "{left}");
@@ -576,7 +633,10 @@ fn pe_string_probes_charge_the_preceding_byte_at_the_function_limit() {
         let ending = run(&last, &image);
         assert_eq!(
             ending.emitted.as_ref().unwrap().calls.constants.stats,
-            stats
+            Stats {
+                examined: 32,
+                ..stats
+            }
         );
 
         // The unnamed path still receives the selected profile, even when
@@ -724,6 +784,17 @@ fn a_choice_between_two_strings_is_passed_as_the_strings() {
         "{after}"
     );
     assert!(!after.contains("(uint64_t)\""), "{after}");
+    let output = pipeline::run_with(&graph, &Context::current(), &yes_no_image());
+    let mut observed = output
+        .provenance
+        .as_ref()
+        .unwrap()
+        .strings
+        .iter()
+        .map(|site| (site.address, site.evidence.byte_len))
+        .collect::<Vec<_>>();
+    observed.sort_unstable();
+    assert_eq!(observed, [(0x3001, 3), (0x3010, 2)]);
 }
 
 #[test]
@@ -753,6 +824,12 @@ fn a_frame_slot_given_only_a_string_and_passed_on_is_a_string() {
         "{after}"
     );
     assert!(after.contains("sub_1ffc(rdi, local_10)"), "{after}");
+    let output = pipeline::run_with(&graph, &Context::current(), &yes_no_image());
+    let sites = &output.provenance.as_ref().unwrap().strings;
+    assert_eq!(sites.len(), 1);
+    assert_eq!((sites[0].address, sites[0].evidence.byte_len), (0x3001, 3));
+    // A later reload is not the argument SSA value of this literal.
+    assert!(sites[0].arguments.is_empty());
 }
 
 /// Tokens a rendered constant printed: kind string or global, naming an
@@ -1030,4 +1107,407 @@ fn a_byte_table_a_symbol_names_is_indexed() {
     );
     assert!(after.contains("_Py_ctype_table["), "{after}");
     assert!(!after.contains("&_Py_ctype_table"), "{after}");
+}
+
+// Revision three. The neighboring byte belongs to an unrelated literal.
+fn pooled_image(data: &[u8]) -> Image {
+    Image {
+        sections: vec![Section {
+            start: 0x2fff,
+            bytes: [b"!" as &[u8], data].concat(),
+            pure: false,
+        }],
+        wide: true,
+        data: vec![],
+        functions: vec![],
+    }
+}
+
+#[test]
+fn a_nonterminated_utf8_slice_has_an_extent_and_keeps_its_address_token() {
+    let image = pooled_image("山川河流".as_bytes());
+    let graph = graph(
+        "pe",
+        "x86_64",
+        0x1000,
+        &[
+            ("488d0df91f0000", "next"), // lea rcx,[0x3000]
+            ("ba06000000", "next"),     // mov edx,6
+            ("e8ef0f0000", "call"),
+            ("c3", "return"),
+        ],
+    );
+    let run = |p| pipeline::run_with(&graph, &Context::for_profile(p), &image);
+    let old = run(profile::revision_2());
+    let output = run(profile::current());
+    let text = output.decompilation.text();
+    assert!(!old.decompilation.text().contains("山川"));
+    assert!(
+        text.contains("\"山川\"")
+            && !text.contains("河流")
+            && text.contains("0x3000, inferred UTF-8 slice, 6 bytes"),
+        "{text}"
+    );
+    let calls = &output.emitted.as_ref().unwrap().calls;
+    let id = calls.calls[0].args[0].value;
+    assert_eq!(calls.constants.slice_len(id), Some(6));
+    let evidence = calls.constants.string_evidence(id).unwrap();
+    assert_eq!(evidence.slice, Some(SliceLength::Bytes(6)));
+    assert_eq!((evidence.byte_len, evidence.zero_after), (6, Some(false)));
+    let doc = output.provenance.as_ref().unwrap();
+    assert_eq!(doc.strings.len(), 1, "{text}");
+    let site = &doc.strings[0];
+    assert_eq!(site.value, id);
+    assert_eq!(site.evidence, evidence);
+    assert_eq!(site.arguments.len(), 1);
+    assert_eq!(
+        (site.arguments[0].position, site.arguments[0].call),
+        (0, 0x100c)
+    );
+    assert!(old.provenance.as_ref().unwrap().strings.is_empty());
+    let shown = calls.constants.get(id).unwrap();
+    assert_eq!(shown.address, 0x3000);
+    assert_eq!(shown.shape, Shape::String);
+    assert!(calls.constants.stats.bytes_read as usize <= MAX_BYTES);
+}
+
+#[test]
+fn a_slice_needs_a_complete_scalar_sequence_and_a_matching_extent() {
+    for bytes in [
+        &b"ab\x00cd"[..],
+        "山川".as_bytes(),
+        b"text",
+        b"     ",
+        &[0xff; 5],
+    ] {
+        let image = pooled_image(bytes);
+        let graph = graph(
+            "pe",
+            "x86_64",
+            0x1000,
+            &[
+                ("488d0df91f0000", "next"),
+                ("ba05000000", "next"),
+                ("e8ef0f0000", "call"),
+                ("c3", "return"),
+            ],
+        );
+        let out = pipeline::run_with(&graph, &Context::current(), &image);
+        let text = out.decompilation.text();
+        assert!(!text.contains("UTF-8 slice"), "{text}");
+    }
+}
+
+#[test]
+fn adjacent_word_stores_explain_an_extent_but_an_intervening_write_does_not() {
+    for (offset, expected) in [("48c7410806000000", true), ("48c7411006000000", false)] {
+        let image = pooled_image(b"silverblue");
+        let graph = graph(
+            "pe",
+            "x86_64",
+            0x1000,
+            &[
+                ("488d05f91f0000", "next"), // lea rax,[0x3000]
+                ("488901", "next"),         // mov [rcx],rax
+                (offset, "next"),
+                ("33c0", "next"),
+                ("c3", "return"),
+            ],
+        );
+        let out = pipeline::run_with(&graph, &Context::current(), &image);
+        let text = out.decompilation.text();
+        assert_eq!(text.contains("\"silver\""), expected, "{text}");
+        assert!(!text.contains("silverblue"), "{text}");
+    }
+}
+
+#[test]
+fn readable_text_still_escapes_direction_changes_and_comment_syntax() {
+    let data = "雨雪\u{202e}/*aa*/\t空气";
+    let image = pooled_image(data.as_bytes());
+    let window = image.string_window(0x3000, 100).unwrap();
+    let slice = slices::decode(&window, data.len()).unwrap();
+    assert!(slice.text.contains("雨雪\\u202e") && slice.text.contains("空气"));
+    assert!(!slice.text.contains("/*") && !slice.text.contains("*/") && !slice.text.contains('\t'));
+    let nul = StringWindow {
+        pure: false,
+        wide: false,
+        previous: None,
+        bytes: [data.as_bytes(), &[0]].concat(),
+    };
+    assert!(string_literal(&nul, 0x3000).unwrap().text.is_ascii());
+    assert_eq!(decode_window(&nul, 0x3000, true), Some(slice));
+}
+
+#[test]
+fn a_declared_utf16_input_can_start_with_a_non_ascii_code_unit() {
+    use crate::decompile::{
+        calls::{Callee, Prototype},
+        protos,
+    };
+    struct Wide(Image);
+    impl CalleeSource for Wide {
+        fn name(&self, address: u64) -> Option<String> {
+            (address == 0x2000).then(|| "GetFileAttributesW".to_owned())
+        }
+        fn constant_literals(&self) -> Option<&dyn LiteralSource> {
+            Some(&self.0)
+        }
+        fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            if !matches!(callee, Callee::Address(0x2000)) {
+                return None;
+            }
+            let row = protos::lookup(
+                protos::Family::for_format("pe")?,
+                Some("kernel32.dll"),
+                "GetFileAttributesW",
+            )?;
+            crate::decompile::callees::convert(row.prototype, "pe", "x86_64")
+        }
+    }
+    let graph = graph(
+        "pe",
+        "x86_64",
+        0x1000,
+        &[
+            ("488d0df91f0000", "next"),
+            ("e8f40f0000", "call"),
+            ("c3", "return"),
+        ],
+    );
+    let units = |s: &str| {
+        s.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let run =
+        |data: &[u8]| pipeline::run_with(&graph, &Context::current(), &Wide(pooled_image(data)));
+    let valid = units("一座山\0");
+    let output = run(&valid);
+    let text = output.decompilation.text();
+    assert!(
+        text.contains("L\"一座山\"") && text.contains("0x3000"),
+        "{text}"
+    );
+    assert!(
+        !pipeline::run_with(&graph, &Context::current(), &pooled_image(&valid))
+            .decompilation
+            .text()
+            .contains("一座山")
+    );
+    let long = units(&format!("{}终\0", "一座山".repeat(80)));
+    let output = run(&long);
+    let doc = &output.provenance.as_ref().unwrap().strings;
+    assert_eq!(doc.len(), 1);
+    let evidence = doc[0].evidence;
+    assert_eq!(evidence.encoding, StringEncoding::Utf16Le);
+    assert!(evidence.wide_prototype && evidence.truncated);
+    assert_eq!(evidence.zero_after, Some(true));
+    assert_eq!(evidence.byte_len, 482);
+    let text = output.decompilation.text();
+    assert!(
+        text.contains("L\"一座山") && text.contains("truncated"),
+        "{text}"
+    );
+    for data in [
+        units("文字"),
+        vec![0x00, 0xd8, 0x41, 0, 0, 0],
+        vec![0x00, 0xd8, 0x00],
+        units("文字\u{1}\0"),
+    ] {
+        let text = run(&data).decompilation.text();
+        assert!(!text.contains("L\""), "{text}");
+    }
+}
+
+#[test]
+fn pointer_length_stores_require_the_actual_memory_edge() {
+    let image = pooled_image(b"silverblue");
+    for (body, expected) in [
+        (&["48c7410806000000", "488901"][..], true), // length first
+        (&["488901", "488911", "48c7410806000000"], false), // pointer overwritten
+        (&["488901", "488913", "48c7410806000000"], false), // unknown alias
+        (
+            &["488901", "48895110", "c6411801", "48c7410806000000"],
+            true,
+        ), // disjoint fields
+        (&["48c7410806000000", "48895110", "488901"], true), // length first, disjoint
+        (&["488901", "4889510f", "48c7410806000000"], false), // overlaps byte 15
+        (&["488901", "488951f9", "48c7410806000000"], false), // overlaps byte 0
+        (&["488901", "488951f8", "48c7410806000000"], true), // disjoint before
+        (
+            &[
+                "488901",
+                "48895110",
+                "48895118",
+                "48895120",
+                "48895128",
+                "48c7410806000000",
+            ],
+            false,
+        ), // budget
+        (&["488901", "c7410806000000"], false),      // narrow length
+        (&["48c7410806000000", "488901", "48c7410807000000"], false),
+    ] {
+        let mut code = vec![("488d05f91f0000", "next")];
+        code.extend(body.iter().map(|&op| (op, "next")));
+        code.extend([("33c0", "next"), ("c3", "return")]);
+        let graph = graph("pe", "x86_64", 0x1000, &code);
+        let text = pipeline::run_with(&graph, &Context::current(), &image)
+            .decompilation
+            .text();
+        assert_eq!(
+            text.contains("inferred UTF-8 slice"),
+            expected,
+            "{body:?} {text}"
+        );
+    }
+}
+
+#[test]
+fn the_same_pooled_address_can_describe_two_distinct_extents() {
+    let image = pooled_image(b"abcdefghij");
+    let graph = graph(
+        "pe",
+        "x86_64",
+        0x1000,
+        &[
+            ("488d0df91f0000", "next"),
+            ("ba04000000", "next"),
+            ("e8ef0f0000", "call"),
+            ("488d0de81f0000", "next"),
+            ("ba07000000", "next"),
+            ("e8de0f0000", "call"),
+            ("c3", "return"),
+        ],
+    );
+    let out = pipeline::run_with(&graph, &Context::current(), &image);
+    let text = out.decompilation.text();
+    assert!(
+        text.contains("\"abcd\"") && text.contains("\"abcdefg\""),
+        "{text}"
+    );
+    let table = &out.emitted.as_ref().unwrap().calls;
+    for (call, n) in table.calls.iter().zip([4, 7]) {
+        assert_eq!(table.constants.slice_len(call.args[0].value), Some(n));
+    }
+    assert_eq!(table.constants.stats.examined, 1);
+    assert!(table.constants.stats.bytes_read as usize <= 11);
+}
+
+#[test]
+fn tagged_length_needs_an_independent_boundary_and_no_complete_plain_view() {
+    let code = graph(
+        "pe",
+        "x86_64",
+        0x1000,
+        &[
+            ("488d0df91f0000", "next"),
+            ("ba0d000000", "next"),
+            ("e8ef0f0000", "call"),
+            ("c3", "return"),
+        ],
+    );
+    for (tail, expected) in [
+        (&b"\x14abcdef"[..], Some(SliceLength::Tagged(13))),
+        (&b"\x90abcdef"[..], Some(SliceLength::Tagged(13))),
+        (&b"abcdefg"[..], Some(SliceLength::Bytes(13))),
+        (&b"ab\xffdefg"[..], None),
+        (&b"\xc3\xa9\xffdefg"[..], None),
+        (&b"\x14ab"[..], None),
+        // A NUL-terminated suffix with a printable predecessor is a
+        // complete C literal. The slice adds no information.
+        (&b"\0abcdef"[..], None),
+    ] {
+        let image = pooled_image(&["雨雪".as_bytes(), tail].concat());
+        let output = pipeline::run_with(&code, &Context::current(), &image);
+        let text = output.decompilation.text();
+        let table = &output.emitted.as_ref().unwrap().calls;
+        let id = table.calls[0].args[0].value;
+        assert_eq!(table.constants.slice_length(id), expected, "{text}");
+        if matches!(expected, Some(SliceLength::Tagged(_))) {
+            assert_eq!(table.constants.slice_len(id), Some(6));
+            let evidence = table.constants.string_evidence(id).unwrap();
+            assert_eq!(evidence.slice, expected);
+            assert_eq!((evidence.byte_len, evidence.zero_after), (6, Some(false)));
+            assert!(
+                text.contains("\"雨雪\"")
+                    && text.contains("possible tagged UTF-8 slice, 6 bytes from 13"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pooled_utf8_suffix_requires_a_boundary_and_two_letters() {
+    for (previous, bytes, accept) in [
+        (b'z', "云海\0", true),
+        (0xa8, "云海\0", true),
+        (0xe4, "云海\0", false),
+        (0x1f, "云海\0", false),
+        (b'Z', "云海", false),
+        (b'x', "云\0", false),
+        (b'u', "ASCII\0", false),
+        (b'a', "云海\u{1}\0", false),
+    ] {
+        let w = StringWindow {
+            bytes: bytes.as_bytes().to_vec(),
+            previous: Some(previous),
+            pure: false,
+            wide: true,
+        };
+        assert_eq!(decode_window(&w, 0x3001, true).is_some(), accept, "{w:?}");
+        assert!(string_literal(&w, 0x3001).is_none());
+    }
+}
+
+#[test]
+fn a_pointer_to_the_next_word_can_delimit_a_tagged_view() {
+    let image = pooled_image(&["秋冬".as_bytes(), b"ab\xffdefg"].concat());
+    for (third, ok) in [("4c8d05f31f0000", true), ("4c8d05f41f0000", false)] {
+        let code = graph(
+            "pe",
+            "x86_64",
+            0x1000,
+            &[
+                ("488d0df91f0000", "next"),
+                ("ba0d000000", "next"),
+                (third, "next"),
+                ("e8e80f0000", "call"),
+                ("c3", "return"),
+            ],
+        );
+        let text = run(&code, &image).decompilation.text();
+        assert_eq!(
+            text.contains("possible tagged UTF-8 slice, 6 bytes from 13"),
+            ok,
+            "{text}"
+        );
+        assert_eq!(text.contains("\"秋冬\""), ok, "{text}");
+    }
+}
+
+#[test]
+fn a_late_slice_has_priority_within_the_original_probe_budget() {
+    let mut code = Vec::new();
+    for (i, value) in (1u32..=150)
+        .map(|i| i * 0x2000)
+        .chain([0x3000, 6])
+        .enumerate()
+    {
+        code.extend([0x48, 0xc7, 0x81]);
+        code.extend(((i as u32) * 8).to_le_bytes());
+        code.extend(value.to_le_bytes());
+    }
+    code.push(0xc3);
+    let mut graph = crate::analysis::test_x64_graph_with_limit(&code, 0x1000, 0x1000, 160);
+    graph.format = "pe".into();
+    let image = pooled_image(b"silverblue");
+    let out = run(&graph, &image);
+    let stats = out.emitted.as_ref().unwrap().calls.constants.stats;
+    assert!(stats.limited && stats.bytes_read <= 11, "{stats:?}");
+    assert!(text(&out).contains("\"silver\""), "{stats:?}");
+    let prior = pipeline::run_with(&graph, &Context::for_profile(profile::revision_2()), &image);
+    assert!(!text(&prior).contains("\"silver\""));
 }

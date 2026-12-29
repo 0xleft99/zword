@@ -666,6 +666,7 @@ pub(crate) fn reads_data_references(isa: InstructionSet) -> bool {
         | InstructionSet::Power(_)
         | InstructionSet::Sparc(_)
         | InstructionSet::Avr
+        | InstructionSet::Retro(_)
         | InstructionSet::Xtensa
         | InstructionSet::Mips(_)
         | InstructionSet::M68k(_) => false,
@@ -700,6 +701,7 @@ impl DataDetector {
             | InstructionSet::Power(_)
             | InstructionSet::Sparc(_)
             | InstructionSet::Avr
+            | InstructionSet::Retro(_)
             | InstructionSet::Xtensa => None,
             InstructionSet::Mips(_) | InstructionSet::M68k(_) => None,
             InstructionSet::Aarch64 => arm_data::find(block, index),

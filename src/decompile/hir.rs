@@ -235,6 +235,11 @@ pub enum IssueKind {
     /// Nothing says in which registers the function gets its parameters and
     /// returns its result (`no_convention`).
     ConventionNotKnown,
+    /// Observable register values without an established calling convention.
+    RegisterConventionUnknown,
+    /// One path computes a result for the caller and another leaves the
+    /// non-argument return register unchanged.
+    ConditionalIntegerResult,
 }
 
 impl IssueKind {
@@ -243,6 +248,15 @@ impl IssueKind {
     pub(crate) const fn is_float_result(self) -> bool {
         matches!(self, Self::FloatReturnNotRendered | Self::FloatLeft(_))
     }
+}
+
+/// Possible values in V0 alongside the untouched register at a loop exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopV0 {
+    Stored,
+    Operand,
+    Both,
 }
 
 /// A register, or half of one, that returns a floating-point result, by the
@@ -539,6 +553,10 @@ pub enum ValueOp {
     Arm32Select8,
     /// `Value::PackedBinary`.
     PackedBinary { op: PackedBinaryOp, lane_bits: u16 },
+    /// EE integer lanes with the original MMI operand order.
+    R5900Packed { op: crate::ir::R5900PackedOp },
+    /// Pure VU0 field moves, including the fixed VF00 register.
+    R5900Vector { op: crate::ir::R5900VectorOp },
     /// Exactly 128 bits. Arguments are the old state and any round key.
     Aarch64Aes { op: Aarch64AesOp },
     /// `Value::Aarch64Intrinsic`: arguments are the operands in order.
@@ -640,6 +658,9 @@ pub enum Declared {
     /// reads the register beside its arguments: nothing else may take it for
     /// an argument.
     Only,
+    /// An integer input independently supported by the direct callee's
+    /// closed body and use analysis. No source declaration is implied.
+    Body,
 }
 
 impl Declared {
@@ -1294,6 +1315,10 @@ pub struct Function {
     /// result and every return states what the register holds there.
     #[serde(default, skip_serializing_if = "is_false")]
     pub explicit_returns: bool,
+    /// PE x64 revision 4. An explicit copy from another volatile integer
+    /// register into RAX is a write even when the source remains unknown.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub copied_unknown_returns: bool,
     /// The entry value of a vector register was taken out of the unused part of
     /// a result (`condense_demand::drop_kept_entry_values`).
     #[serde(skip)]
@@ -1346,6 +1371,13 @@ pub struct Function {
     /// other function may read it. The text says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub float_result_jump: Option<u64>,
+    /// A direct consumer that resolves an otherwise unobserved V0 at
+    /// integer returns under the ordinary AAPCS64 result convention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aapcs64_integer_use: Option<u64>,
+    /// Exit uses of V0 when a loop can run zero times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aapcs64_loop_v0: Option<LoopV0>,
     /// The call in ARM32 code whose floating-point result is still in the
     /// result register at a return, with what the text shows there
     /// (`arm32_float_results`, semantic profile bit 60): whether the function
@@ -1391,6 +1423,10 @@ pub struct Function {
     /// big-endian code returns a 64-bit integer that way (`pair_results`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pair_high_first: bool,
+    /// PE x64 direct call followed by an observed RDX read. The
+    /// additional register remains distinct from the RAX result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_rdx: Option<u64>,
     /// The instruction that cleared the floating-point return register, where
     /// the register then only cleared memory and is taken for a leftover at
     /// the returns (`float_returns`, semantic profile bit 60). The text says
@@ -1428,6 +1464,13 @@ pub struct Function {
     /// bit 60).
     #[serde(default, skip_serializing_if = "is_false")]
     pub joined_lanes: bool,
+    /// Each normal return hands back the packed computation in V0.
+    /// Show the entire register, without guessing a scalar C type.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub packed_v0_return: bool,
+    /// PE x64 full XMM0 return with evidence of a downstream read.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub packed_xmm0_return: bool,
     /// The call instructions of callees declared without a result whose
     /// leftover in the integer return register was made an unknown
     /// (`readable_declarations::forget_void_results`,
@@ -1442,6 +1485,9 @@ pub struct Function {
     /// Advance function is decompiled, never stored.
     #[serde(skip)]
     pub device_memory: bool,
+    /// Use the MCS-51 CODE, XDATA, IDATA and SFR regions. XDATA and
+    /// peripheral registers may be memory-mapped I/O.
+    pub mcs51_memory: bool,
     /// The calls of `void_leftovers` that `void_callees::forget` listed, and
     /// the jumps to functions that return nothing. Kept as those.
     #[serde(skip)]
@@ -1873,7 +1919,7 @@ impl Function {
 
 #[cfg(test)]
 mod layout_tests {
-    use super::{Const128, Op, Value};
+    use super::{Const128, Op};
 
     /// The value arena is the largest table of a function. Its entries stay
     /// 48 bytes as long as no operation needs more than 24 bytes or an
@@ -1884,7 +1930,7 @@ mod layout_tests {
         assert_eq!(std::mem::size_of::<Const128>(), 16);
         assert_eq!(std::mem::align_of::<Const128>(), 8);
         assert!(std::mem::size_of::<Op>() <= 24);
-        assert!(std::mem::size_of::<Value>() <= 48);
+        assert!(std::mem::size_of::<super::Value>() <= 48);
     }
 
     #[test]

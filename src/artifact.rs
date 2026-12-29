@@ -1,48 +1,96 @@
+#[cfg(feature = "archive")]
+use std::collections::BTreeMap;
+#[cfg(any(
+    feature = "archive",
+    feature = "native",
+    feature = "dex",
+    feature = "cil",
+    feature = "jvm"
+))]
+use std::io;
 use std::{
-    collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
+#[cfg(any(feature = "archive", feature = "native"))]
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
+#[cfg(any(feature = "archive", feature = "native"))]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "archive")]
 use zip::{ZipReadOptions, read::Config as ZipConfig, unstable::read::ZipIterable};
 
+#[cfg(feature = "full")]
 use crate::apfs::{self, ApfsFileReport, ApfsReport, ApfsStatus};
+#[cfg(feature = "cil")]
 use crate::clr::{self, ClrControlFlowPage, ClrInstructionPage, ClrMethodPage};
+#[cfg(feature = "dex")]
 use crate::dex::{self, DexInspection, DexIssue, DexStatus};
+#[cfg(feature = "full")]
 use crate::dmg::{self, DmgInspection};
+#[cfg(feature = "native")]
 use crate::dyld_cache::{self, DyldCacheInspection};
+#[cfg(feature = "native")]
 use crate::dyld_view::{self, DyldView};
+#[cfg(feature = "native")]
 use crate::fileset_view::{self, FilesetView};
+#[cfg(feature = "full")]
 use crate::hfs::{self, HfsCursor, HfsPage, HfsVolume};
+#[cfg(feature = "native")]
 use crate::image::{Image, ImageInfo};
+#[cfg(feature = "native")]
 use crate::img4::{self, Img4Info};
+#[cfg(feature = "full")]
 use crate::img4_decode::{self, DecodeOutcome, DecodedPayload};
+#[cfg(feature = "full")]
 use crate::iso9660::{self, DiscEntry, DiscPage, DiscStatus, Layout};
-use crate::jvm::{self, JvmClass, JvmError, JvmInstructionPage};
+#[cfg(feature = "jvm")]
+use crate::jvm::{self, JvmClass, JvmError, JvmInstructionPage, JvmSwitchPage};
+#[cfg(feature = "native")]
 use crate::macho_fileset::{self, MachFilesetInspection};
+#[cfg(feature = "native")]
 use crate::macho_slice_view::{self, MachoSliceView};
+#[cfg(feature = "full")]
 use crate::orbis_pkg::{self, OrbisPkgEntry, OrbisPkgInfo, OrbisPkgStatus};
+#[cfg(feature = "full")]
 use crate::playstation_pkg::{self, PlayStationPkgInfo};
+#[cfg(feature = "full")]
 use crate::playstation_sfo::{self, PlayStationSfoInfo};
+#[cfg(feature = "full")]
 use crate::ps_tim;
+#[cfg(feature = "full")]
 use crate::ps_vag;
+#[cfg(feature = "native")]
 use crate::psx;
+#[cfg(feature = "full")]
 use crate::slb2::{self, Slb2Info};
+#[cfg(feature = "wasm")]
 use crate::wasm::{self, WasmModulePage};
-use crate::{xbe, xdvdfs};
+#[cfg(feature = "native")]
+use crate::xbe;
+#[cfg(feature = "full")]
+use crate::xdvdfs;
 
+#[cfg(feature = "full")]
 mod embedded_media;
+#[cfg(feature = "full")]
 mod ps_tim_media;
+#[cfg(feature = "full")]
 mod ps_vag_media;
+#[cfg(feature = "full")]
 pub use ps_tim_media::{
     DEFAULT_TIM_PNG_BYTES, DEFAULT_TIM_SCAN_BYTES, DEFAULT_TIM_SCAN_LIMIT, MaterializedTim,
     TimScanPage, decode_ps_tim, scan_ps_tim,
 };
+#[cfg(feature = "full")]
 pub use ps_vag_media::{
     DEFAULT_VAG_SCAN_BYTES, DEFAULT_VAG_SCAN_LIMIT, DEFAULT_VAG_WAV_BYTES, MaterializedVag,
     VagScanPage, decode_ps_vag, scan_ps_vag,
@@ -68,6 +116,8 @@ pub enum ArtifactKind {
     MachOSliceView,
     Wasm,
     Dex,
+    AndroidXml,
+    AndroidResources,
     Img4,
     Slb2,
     OrbisPkg,
@@ -92,6 +142,8 @@ pub enum ArtifactKind {
     CoffObject,
     /// A 16-bit NE executable after an MZ stub (Windows 3.x, OS/2 1.x).
     Ne,
+    /// A DOS real-mode MZ program without a newer executable header.
+    DosMz,
     /// An LE linear executable (Windows 3.x/9x VxD, OS/2 2.x).
     Le,
     /// A 32-bit LX executable (OS/2 2.x and later).
@@ -99,6 +151,7 @@ pub enum ArtifactKind {
     Unknown,
 }
 
+#[cfg(feature = "archive")]
 #[derive(Serialize)]
 pub struct ArchiveEntry {
     pub index: usize,
@@ -109,6 +162,7 @@ pub struct ArchiveEntry {
     pub headers: ZipMemberHeaders,
 }
 
+#[cfg(feature = "archive")]
 #[derive(Serialize)]
 pub struct ZipMemberHeaders {
     pub local_header_offset: u64,
@@ -118,6 +172,7 @@ pub struct ZipMemberHeaders {
     pub declared_crc32: u32,
 }
 
+#[cfg(feature = "archive")]
 fn zip_member_headers(entry: &zip::read::ZipFileEntry<'_>) -> ZipMemberHeaders {
     // Keep the encoded method number even when there is no decoder in this build.
     #[allow(deprecated)]
@@ -131,6 +186,7 @@ fn zip_member_headers(entry: &zip::read::ZipFileEntry<'_>) -> ZipMemberHeaders {
     }
 }
 
+#[cfg(feature = "archive")]
 #[derive(Serialize)]
 pub struct ArchiveInfo {
     pub total_entries: usize,
@@ -163,100 +219,146 @@ pub struct ArtifactInfo {
     pub path: String,
     pub size: u64,
     pub kind: ArtifactKind,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageInfo>,
+    #[cfg(feature = "native")]
     /// Present when the file has a native executable magic but its headers
     /// could not be parsed, or when its code is declared encrypted. The
     /// recognized `kind` is still an observation. No image layout is inferred.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_status: Option<ImageUnavailable>,
+    #[cfg(feature = "archive")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive: Option<ArchiveInfo>,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fat: Option<FatInfo>,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub macho_fileset: Option<MachFilesetInspection>,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fileset_view: Option<FilesetView>,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub macho_slice_view: Option<MachoSliceView>,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub img4: Option<Img4Info>,
+    #[cfg(feature = "full")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slb2: Option<Slb2Info>,
+    #[cfg(feature = "full")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orbis_pkg: Option<OrbisPkgInfo>,
+    #[cfg(feature = "full")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playstation_pkg: Option<PlayStationPkgInfo>,
+    #[cfg(feature = "full")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playstation_sfo: Option<PlayStationSfoInfo>,
+    #[cfg(feature = "full")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dmg: Option<DmgInspection>,
+    #[cfg(feature = "full")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encrypted_dmg: Option<EncryptedDmgHeader>,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dyld_cache: Option<DyldCacheInspection>,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dyld_view: Option<DyldView>,
+    #[cfg(feature = "full")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hfs: Option<HfsVolume>,
+    #[cfg(feature = "full")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub apfs: Option<ApfsReport>,
+    #[cfg(feature = "full")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub iso9660: Option<DiscPage>,
+    #[cfg(feature = "full")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xdvdfs: Option<xdvdfs::DiscPage>,
+    #[cfg(feature = "native")]
     /// A PlayStation Vita SELF or SCE ELF module.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vita: Option<crate::vita::inspect::Page>,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xbe: Option<XbePage>,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gba: Option<Box<crate::gba::GbaReport>>,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r5900_elf: Option<R5900ElfPage>,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ps3_ppu_elf: Option<crate::image::PpuElfPage>,
+    #[cfg(feature = "native")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ps3_spu_elf: Option<SpuElfPage>,
+    #[cfg(feature = "native")]
     /// ARM64X, ARM64EC or x86 CHPE metadata of a hybrid PE image.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pe_hybrid: Option<crate::image::pe_hybrid::PeHybridReport>,
+    #[cfg(feature = "full")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ps_tim: Option<ps_tim::TimInfo>,
+    #[cfg(feature = "full")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ps_vag: Option<ps_vag::VagInfo>,
+    #[cfg(feature = "wasm")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wasm: Option<WasmModulePage>,
+    #[cfg(feature = "dex")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dex: Option<DexInspection>,
+    #[cfg(feature = "full")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub android: Option<AndroidInspection>,
+    #[cfg(feature = "jvm")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jvm: Option<JvmReport<JvmClass>>,
+    #[cfg(feature = "cil")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clr: Option<ClrReport<ClrMethodPage>>,
+    #[cfg(feature = "full")]
     /// Members of an `ar` static archive or import library.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ar_archive: Option<crate::ar_archive::ArPage>,
+    #[cfg(feature = "native")]
     /// How a relocatable object (ELF `ET_REL`, COFF object) is analyzed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relocatable: Option<RelocatableNote>,
+    #[cfg(feature = "native")]
     /// Headers and tables of a Wii U executable or library.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wiiu_rpx: Option<crate::wiiu_rpx::RpxInfo>,
+    #[cfg(feature = "native")]
     /// Set for a resource-only PE image (such as a `.mui` file): it has no
     /// code to analyse, and the message names the resources command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_only: Option<&'static str>,
+    #[cfg(feature = "native")]
     /// The observed PE header identity (see `pe_header`). Not serialized
     /// with the rest: `inspect` prints its summary, or the whole report on
     /// request, through [`crate::pe_header::shape`].
     #[serde(skip)]
     pub pe_header: Option<crate::pe_header::PeHeaderReport>,
+    #[cfg(feature = "native")]
     /// The header fields of an NE, LE or LX executable, which is unsupported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legacy_executable: Option<crate::pe_header::legacy::LegacyExecutable>,
+    #[cfg(feature = "native")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dos_mz: Option<crate::dos::MzHeader>,
 }
 
+#[cfg(feature = "native")]
 /// A relocatable object has no image layout until it is linked. `status`
 /// is `laid_out_on_analysis` when zword lays it out (see `elf_rel` and
 /// `coff_obj`) and `unsupported` otherwise.
@@ -267,6 +369,7 @@ pub struct RelocatableNote {
     pub message: String,
 }
 
+#[cfg(feature = "native")]
 /// An explicit state for a recognized native image that cannot be analyzed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImageUnavailable {
@@ -275,6 +378,7 @@ pub struct ImageUnavailable {
     pub reason: String,
 }
 
+#[cfg(feature = "native")]
 #[derive(Serialize)]
 pub struct R5900ElfPage {
     pub status: &'static str,
@@ -287,6 +391,7 @@ pub struct R5900ElfPage {
     pub next_offset: Option<usize>,
 }
 
+#[cfg(feature = "native")]
 #[derive(Serialize)]
 pub struct R5900CodeRegion {
     pub start: u64,
@@ -294,6 +399,7 @@ pub struct R5900CodeRegion {
     pub start_file_offset: u64,
 }
 
+#[cfg(feature = "native")]
 #[derive(Serialize)]
 pub struct SpuElfPage {
     pub native_status: &'static str,
@@ -305,6 +411,7 @@ pub struct SpuElfPage {
     pub next_offset: Option<usize>,
 }
 
+#[cfg(feature = "native")]
 impl SpuElfPage {
     fn new(image: &Image, offset: usize, limit: usize) -> Result<Self> {
         let checked = image.cell_code_ranges();
@@ -331,6 +438,7 @@ impl SpuElfPage {
     }
 }
 
+#[cfg(feature = "native")]
 fn elf_code_regions(
     image: &Image,
     ranges: &[std::ops::Range<u64>],
@@ -351,6 +459,7 @@ fn elf_code_regions(
         .collect()
 }
 
+#[cfg(feature = "native")]
 impl R5900ElfPage {
     fn new(image: &Image, elf_flags: u32, offset: usize, limit: usize) -> Result<Self> {
         let checked = image.r5900_code_ranges();
@@ -380,6 +489,7 @@ impl R5900ElfPage {
     }
 }
 
+#[cfg(feature = "native")]
 #[derive(Serialize)]
 pub struct XbePage {
     pub status: &'static str,
@@ -395,6 +505,7 @@ pub struct XbePage {
     pub next_offset: Option<usize>,
 }
 
+#[cfg(feature = "native")]
 impl XbePage {
     fn new(
         mut header: xbe::XbeInfo,
@@ -453,6 +564,7 @@ impl XbePage {
     }
 }
 
+#[cfg(feature = "native")]
 impl ImageUnavailable {
     fn unsupported(reason: String) -> Self {
         Self {
@@ -462,12 +574,14 @@ impl ImageUnavailable {
     }
 }
 
+#[cfg(feature = "native")]
 #[derive(Serialize)]
 pub struct EncryptedDmgHeader {
     pub file_offset: u64,
     pub signature: &'static str,
 }
 
+#[cfg(feature = "cil")]
 #[derive(Serialize)]
 pub struct ClrReport<T> {
     pub status: &'static str,
@@ -477,6 +591,7 @@ pub struct ClrReport<T> {
     pub message: Option<String>,
 }
 
+#[cfg(feature = "jvm")]
 #[derive(Serialize)]
 pub struct JvmReport<T> {
     pub status: &'static str,
@@ -486,6 +601,7 @@ pub struct JvmReport<T> {
     pub message: Option<String>,
 }
 
+#[cfg(feature = "archive")]
 #[derive(Serialize)]
 pub struct MaterializedEntry {
     pub archive: String,
@@ -498,20 +614,25 @@ pub struct MaterializedEntry {
     /// Where a ZIP member's bytes were read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<ZipMemberSource>,
+    #[cfg(feature = "full")]
     /// Where an `ar` archive member's bytes were read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ar_member: Option<crate::ar_archive::ArMember>,
+    #[cfg(feature = "full")]
     /// How the member maps to original optical image sectors.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disc_member: Option<DiscMemberSource>,
+    #[cfg(feature = "full")]
     /// Original sector geometry and record of an Xbox disc member.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xdvdfs_member: Option<XdvdfsMemberSource>,
+    #[cfg(feature = "full")]
     /// Original visible entry, table row, and metadata prefix in a PS4 CNT package.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orbis_pkg_member: Option<OrbisPkgEntry>,
 }
 
+#[cfg(feature = "archive")]
 #[derive(Serialize)]
 pub struct ZipMemberSource {
     pub headers: ZipMemberHeaders,
@@ -519,6 +640,7 @@ pub struct ZipMemberSource {
     pub stored_size: u64,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 pub struct DiscMemberSource {
     pub layout: Layout,
@@ -527,6 +649,7 @@ pub struct DiscMemberSource {
     pub entry: DiscEntry,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 pub struct XdvdfsMemberSource {
     pub layout: xdvdfs::Layout,
@@ -534,6 +657,7 @@ pub struct XdvdfsMemberSource {
     pub entry: xdvdfs::DiscEntry,
 }
 
+#[cfg(feature = "native")]
 #[derive(Serialize)]
 pub struct MaterializedSlice {
     pub container: String,
@@ -545,6 +669,7 @@ pub struct MaterializedSlice {
     pub source_offset: u64,
 }
 
+#[cfg(feature = "native")]
 #[derive(Serialize)]
 pub struct MaterializedImg4Payload {
     pub offset: u64,
@@ -554,6 +679,7 @@ pub struct MaterializedImg4Payload {
     pub kind: ArtifactKind,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 pub struct MaterializedDecodedImg4Payload {
     pub path: PathBuf,
@@ -563,6 +689,7 @@ pub struct MaterializedDecodedImg4Payload {
     pub decoded: DecodedPayload,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 pub struct MaterializedXaAudio {
     pub path: PathBuf,
@@ -572,6 +699,7 @@ pub struct MaterializedXaAudio {
     pub decoded: crate::xa_audio::DecodeReport,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 pub struct MaterializedDmgVolume {
     pub path: PathBuf,
@@ -581,6 +709,7 @@ pub struct MaterializedDmgVolume {
     pub volume: dmg::DmgVolume,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 pub struct MaterializedHfsFile {
     pub path: PathBuf,
@@ -590,6 +719,7 @@ pub struct MaterializedHfsFile {
     pub locator: HfsCursor,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 pub struct MaterializedApfsFile {
     pub path: PathBuf,
@@ -598,9 +728,11 @@ pub struct MaterializedApfsFile {
     pub kind: ArtifactKind,
 }
 
+#[cfg(feature = "full")]
 #[derive(Debug)]
 struct ApfsFileUnavailable(ApfsFileReport);
 
+#[cfg(feature = "full")]
 impl std::fmt::Display for ApfsFileUnavailable {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str(
@@ -612,36 +744,62 @@ impl std::fmt::Display for ApfsFileUnavailable {
     }
 }
 
+#[cfg(feature = "full")]
 impl std::error::Error for ApfsFileUnavailable {}
 
+#[cfg(any(feature = "archive", feature = "native"))]
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(feature = "archive", feature = "native"))]
 const GENERATED_TEMP_DIRECTORY: &str = ".zword-generated-tmp";
+#[cfg(any(feature = "archive", feature = "native"))]
 const MAX_GENERATED_TEMP_ENTRIES: usize = 512;
 const MAX_ARCHIVE_PAGE_SIZE: usize = 1_000;
-const MAX_APK_ARCHIVE_ENTRIES: usize = 1_000_000;
+#[cfg(feature = "archive")]
+pub(crate) const MAX_APK_ARCHIVE_ENTRIES: usize = 1_000_000;
+#[cfg(feature = "archive")]
 const MAX_APK_DEX_MEMBERS: usize = 1_000;
 const ENCRYPTED_DMG_MAGIC: &str = "encrcdsa";
+#[cfg(feature = "archive")]
 const MAX_MEMBER_PATH_BYTES: usize = 4_096;
-const MAX_MATERIALIZED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+#[cfg(any(feature = "archive", feature = "native"))]
+pub(crate) const MAX_MATERIALIZED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+#[cfg(feature = "dex")]
+/// Compatibility budget for callers explicitly requesting a contiguous Vec.
+/// Analysis uses dex::DexFile, which does not allocate the image as one buffer.
 pub const MAX_DEX_BYTES: u64 = 64 * 1024 * 1024;
-const DEX_INPUT_LIMIT: &str = "DEX input exceeds the 64 MiB inspection limit";
+#[cfg(feature = "dex")]
+const DEX_INPUT_LIMIT: &str =
+    "DEX exceeds the contiguous buffer budget. Use dex::DexFile::open for paged access.";
+#[cfg(feature = "jvm")]
 pub(crate) const MAX_CLASS_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(feature = "jvm")]
 const CLASS_INPUT_LIMIT: &str = "Java class input exceeds the 64 MiB inspection limit";
+#[cfg(feature = "cil")]
 const MAX_CLR_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(feature = "cil")]
 const CLR_INPUT_LIMIT: &str = "Managed PE input exceeds the 64 MiB inspection limit";
 
+pub(crate) const JMOD_MAGIC: &[u8; 4] = b"JM\x01\x00";
+
 fn has_zip_magic(bytes: &[u8]) -> bool {
+    // JMOD 1.0 uses a four-byte prefix before the ZIP. Keep the whole
+    // input in the ZIP reader so member offsets stay file-relative.
+    let bytes = bytes.strip_prefix(JMOD_MAGIC).unwrap_or(bytes);
     matches!(
         bytes.get(..4),
         Some(b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
     )
 }
 
+#[cfg(not(feature = "full"))]
+type DiscLayout = ();
+#[cfg(feature = "full")]
 enum DiscLayout {
     Iso9660(Layout),
     Xdvdfs(xdvdfs::Layout),
 }
 
+#[cfg(feature = "full")]
 fn detect_disc(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLayout>)> {
     use xdvdfs::DescriptorMatch;
 
@@ -665,50 +823,100 @@ pub fn kind(path: &Path) -> Result<ArtifactKind> {
     Ok(classify(&mut file, length)?.0)
 }
 
+// A resource envelope has weak magic. Require the fixed header size and
+// either a matching outer length or the start of a string pool.
+fn android_resource_kind(prefix: &[u8], length: u64) -> Option<ArtifactKind> {
+    let (kind, header) = match prefix.get(..4)? {
+        [2, 0, 12, 0] => (ArtifactKind::AndroidResources, 12),
+        [3, 0, 8, 0] => (ArtifactKind::AndroidXml, 8),
+        _ => return None,
+    };
+    let size = u32::from_le_bytes(prefix.get(4..8)?.try_into().ok()?);
+    let pool = prefix.get(header..header + 4) == Some(&[1, 0, 28, 0]);
+    (size as usize >= header && size.is_multiple_of(4) && (u64::from(size) == length || pool))
+        .then_some(kind)
+}
+
 fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLayout>)> {
     let mut head = [0_u8; 36];
     let n = file.read(&mut head)?;
     let bytes = &head[..n];
     // Before the signatures of two bytes: the first word of a ROM is a
     // branch, whose displacement may spell one.
+    #[cfg(feature = "native")]
     let gba = bytes.get(3) == Some(&crate::gba::ENTRY_OPCODE)
         && crate::gba::probe(file, length)?.is_some();
+    #[cfg(feature = "native")]
     file.seek(SeekFrom::Start(n as u64))?;
-    let kind = if gba {
-        ArtifactKind::Gba
-    } else if bytes.starts_with(b"\x7fELF") {
-        ArtifactKind::Elf
-    } else if bytes.starts_with(b"MZ") {
-        use crate::pe_header::legacy::{self, LegacyFormat};
-        match legacy::probe(file)? {
-            Some((LegacyFormat::Ne, _)) => ArtifactKind::Ne,
-            Some((LegacyFormat::Le, _)) => ArtifactKind::Le,
-            Some((LegacyFormat::Lx, _)) => ArtifactKind::Lx,
-            None => ArtifactKind::Pe,
+    #[cfg(feature = "native")]
+    if gba {
+        return Ok((ArtifactKind::Gba, None));
+    }
+    if bytes.starts_with(b"\x7fELF") {
+        return Ok((ArtifactKind::Elf, None));
+    }
+    if bytes.starts_with(b"MZ") {
+        #[cfg(not(feature = "native"))]
+        return Ok((ArtifactKind::Pe, None));
+        #[cfg(feature = "native")]
+        {
+            use crate::pe_header::legacy::{self, LegacyFormat};
+            return Ok((
+                match legacy::probe(file)? {
+                    Some((LegacyFormat::Ne, _)) => ArtifactKind::Ne,
+                    Some((LegacyFormat::Le, _)) => ArtifactKind::Le,
+                    Some((LegacyFormat::Lx, _)) => ArtifactKind::Lx,
+                    None if crate::dos::probe(file, length)?.is_some() => ArtifactKind::DosMz,
+                    None => ArtifactKind::Pe,
+                },
+                None,
+            ));
         }
-    } else if bytes.starts_with(psx::MAGIC) {
-        ArtifactKind::PsxExe
-    } else if crate::vita::probe(bytes) == Some(crate::vita::Kind::SelfFile) {
-        ArtifactKind::VitaSelf
-    } else if bytes.starts_with(xbe::MAGIC) {
-        ArtifactKind::Xbe
-    } else if bytes.starts_with(b"\0asm") {
-        ArtifactKind::Wasm
-    } else if bytes.starts_with(slb2::MAGIC) {
-        ArtifactKind::Slb2
-    } else if bytes.starts_with(orbis_pkg::MAGIC) {
-        ArtifactKind::OrbisPkg
-    } else if bytes.starts_with(playstation_pkg::MAGIC) {
-        ArtifactKind::PlayStationPkg
-    } else if bytes.starts_with(playstation_sfo::MAGIC) {
-        ArtifactKind::PlayStationSfo
-    } else if bytes.starts_with(ENCRYPTED_DMG_MAGIC.as_bytes()) {
-        ArtifactKind::EncryptedDmg
-    } else if dex::recognizes(bytes) {
-        ArtifactKind::Dex
-    } else if has_zip_magic(bytes) {
-        ArtifactKind::Zip
-    } else if bytes.starts_with(b"\xca\xfe\xba\xbe") {
+    }
+    #[cfg(feature = "native")]
+    if bytes.starts_with(psx::MAGIC) {
+        return Ok((ArtifactKind::PsxExe, None));
+    }
+    #[cfg(feature = "native")]
+    if crate::vita::probe(bytes) == Some(crate::vita::Kind::SelfFile) {
+        return Ok((ArtifactKind::VitaSelf, None));
+    }
+    #[cfg(feature = "native")]
+    if bytes.starts_with(xbe::MAGIC) {
+        return Ok((ArtifactKind::Xbe, None));
+    }
+    if bytes.starts_with(b"\0asm") {
+        return Ok((ArtifactKind::Wasm, None));
+    }
+    #[cfg(feature = "full")]
+    if bytes.starts_with(slb2::MAGIC) {
+        return Ok((ArtifactKind::Slb2, None));
+    }
+    #[cfg(feature = "full")]
+    if bytes.starts_with(orbis_pkg::MAGIC) {
+        return Ok((ArtifactKind::OrbisPkg, None));
+    }
+    #[cfg(feature = "full")]
+    if bytes.starts_with(playstation_pkg::MAGIC) {
+        return Ok((ArtifactKind::PlayStationPkg, None));
+    }
+    #[cfg(feature = "full")]
+    if bytes.starts_with(playstation_sfo::MAGIC) {
+        return Ok((ArtifactKind::PlayStationSfo, None));
+    }
+    if bytes.starts_with(ENCRYPTED_DMG_MAGIC.as_bytes()) {
+        return Ok((ArtifactKind::EncryptedDmg, None));
+    }
+    if bytes.starts_with(b"dex\n") || bytes.starts_with(b"cdex") {
+        return Ok((ArtifactKind::Dex, None));
+    }
+    if let Some(kind) = android_resource_kind(bytes, length) {
+        return Ok((kind, None));
+    }
+    if has_zip_magic(bytes) {
+        return Ok((ArtifactKind::Zip, None));
+    }
+    if bytes.starts_with(b"\xca\xfe\xba\xbe") {
         // Java class files share this magic with big-endian fat Mach-O. A
         // plausible class header wins only when the bounded fat table fails
         // validation; actual universal images retain their existing path.
@@ -716,18 +924,28 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
             && (45..=100).contains(&u16::from_be_bytes([head[6], head[7]]))
             && u16::from_be_bytes([head[8], head[9]]) != 0;
         file.seek(SeekFrom::Start(0))?;
-        if class_header && inspect_fat_macho(file, 0, 0).is_err() {
-            ArtifactKind::JavaClass
-        } else {
-            ArtifactKind::MachO
-        }
-    } else if macho_fileset::has_magic(bytes) {
-        ArtifactKind::MachOFileset
-    } else if fileset_view::has_magic(bytes) {
-        ArtifactKind::MachOFilesetView
-    } else if macho_slice_view::has_magic(bytes) {
-        ArtifactKind::MachOSliceView
-    } else if bytes.len() >= 4
+        return Ok((
+            if class_header && inspect_fat_macho(file, 0, 0).is_err() {
+                ArtifactKind::JavaClass
+            } else {
+                ArtifactKind::MachO
+            },
+            None,
+        ));
+    }
+    #[cfg(feature = "native")]
+    if macho_fileset::has_magic(bytes) {
+        return Ok((ArtifactKind::MachOFileset, None));
+    }
+    #[cfg(feature = "native")]
+    if fileset_view::has_magic(bytes) {
+        return Ok((ArtifactKind::MachOFilesetView, None));
+    }
+    #[cfg(feature = "native")]
+    if macho_slice_view::has_magic(bytes) {
+        return Ok((ArtifactKind::MachOSliceView, None));
+    }
+    if bytes.len() >= 4
         && matches!(
             &bytes[..4],
             b"\xfe\xed\xfa\xce"
@@ -739,44 +957,72 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
                 | b"\xbf\xba\xfe\xca"
         )
     {
-        ArtifactKind::MachO
-    } else if dyld_cache::has_magic(bytes) {
-        ArtifactKind::DyldCache
-    } else if dyld_view::has_magic(bytes) {
-        ArtifactKind::DyldCacheView
-    } else if crate::raw_firmware::has_view_magic(bytes) {
-        ArtifactKind::RawFirmwareView
-    } else if ps_tim::signature(bytes) && standalone_tim(file, length)? {
-        ArtifactKind::PsTim
-    } else if ps_vag::signature(bytes) && standalone_vag(file, length)? {
-        ArtifactKind::PsVag
-    } else if img4::probe(file, 0, length)?.is_some() {
-        ArtifactKind::Img4
-    } else if dmg::probe(file)? {
-        ArtifactKind::Dmg
-    } else if apfs::is_apfs(bytes) {
-        ArtifactKind::Apfs
-    } else if hfs::probe(file, 0, length)?.is_some() {
-        ArtifactKind::HfsVolume
-    } else if crate::ar_archive::has_magic(bytes) {
-        ArtifactKind::ArArchive
-    } else if {
+        return Ok((ArtifactKind::MachO, None));
+    }
+    #[cfg(feature = "native")]
+    if dyld_cache::has_magic(bytes) {
+        return Ok((ArtifactKind::DyldCache, None));
+    }
+    #[cfg(feature = "native")]
+    if dyld_view::has_magic(bytes) {
+        return Ok((ArtifactKind::DyldCacheView, None));
+    }
+    #[cfg(feature = "native")]
+    if crate::raw_firmware::has_view_magic(bytes) {
+        return Ok((ArtifactKind::RawFirmwareView, None));
+    }
+    #[cfg(feature = "full")]
+    if ps_tim::signature(bytes) && standalone_tim(file, length)? {
+        return Ok((ArtifactKind::PsTim, None));
+    }
+    #[cfg(feature = "full")]
+    if ps_vag::signature(bytes) && standalone_vag(file, length)? {
+        return Ok((ArtifactKind::PsVag, None));
+    }
+    #[cfg(feature = "native")]
+    if img4::probe(file, 0, length)?.is_some() {
+        return Ok((ArtifactKind::Img4, None));
+    }
+    #[cfg(feature = "full")]
+    if dmg::probe(file)? {
+        return Ok((ArtifactKind::Dmg, None));
+    }
+    #[cfg(feature = "full")]
+    if apfs::is_apfs(bytes) {
+        return Ok((ArtifactKind::Apfs, None));
+    }
+    #[cfg(feature = "full")]
+    if hfs::probe(file, 0, length)?.is_some() {
+        return Ok((ArtifactKind::HfsVolume, None));
+    }
+    #[cfg(feature = "full")]
+    if crate::ar_archive::has_magic(bytes) {
+        return Ok((ArtifactKind::ArArchive, None));
+    }
+    #[cfg(feature = "native")]
+    if {
         let mut head = [0_u8; 64];
         file.seek(SeekFrom::Start(0))?;
         let read = file.read(&mut head)?;
         crate::coff_obj::probe(&head[..read], length).is_some()
     } {
-        ArtifactKind::CoffObject
-    } else {
-        return detect_disc(file, length);
-    };
-    Ok((kind, None))
+        return Ok((ArtifactKind::CoffObject, None));
+    }
+    #[cfg(feature = "full")]
+    {
+        detect_disc(file, length)
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        Ok((ArtifactKind::Unknown, None))
+    }
 }
 
 pub fn inspect(path: &Path, limit: usize) -> Result<ArtifactInfo> {
     inspect_page(path, 0, limit)
 }
 
+#[cfg(feature = "full")]
 fn standalone_tim(file: &mut File, length: u64) -> Result<bool> {
     match ps_tim::inspect(file, 0, length) {
         Ok(info) => Ok(info.end_offset == length),
@@ -785,6 +1031,7 @@ fn standalone_tim(file: &mut File, length: u64) -> Result<bool> {
     }
 }
 
+#[cfg(feature = "full")]
 fn standalone_vag(file: &mut File, length: u64) -> Result<bool> {
     match ps_vag::inspect(file, 0, length) {
         Ok(info) => Ok(info.end_offset == length),
@@ -793,6 +1040,7 @@ fn standalone_vag(file: &mut File, length: u64) -> Result<bool> {
     }
 }
 
+#[cfg(feature = "archive")]
 /// The members of a ZIP-family archive whose names contain `text` (ASCII
 /// case ignored), paged among the matches. `total_entries` counts matches;
 /// each row keeps the member's own index for `materialize_member`.
@@ -840,6 +1088,7 @@ pub fn archive_members_containing(
     })
 }
 
+#[cfg(feature = "archive")]
 /// Page standard root DEX members of an Android ZIP archive in multidex
 /// load order. Each row retains its original central-directory index for
 /// materialization. Duplicate names make selection ambiguous even when a
@@ -904,7 +1153,8 @@ pub fn apk_dex_members(path: &Path, offset: usize, limit: usize) -> Result<Archi
     })
 }
 
-fn apk_dex_ordinal(name: &str) -> Option<u32> {
+#[cfg(feature = "archive")]
+pub(crate) fn apk_dex_ordinal(name: &str) -> Option<u32> {
     let number = name.strip_prefix("classes")?.strip_suffix(".dex")?;
     if number.is_empty() {
         return Some(1);
@@ -915,7 +1165,59 @@ fn apk_dex_ordinal(name: &str) -> Option<u32> {
     number.parse().ok().filter(|&ordinal| ordinal >= 2)
 }
 
+#[cfg(feature = "full")]
+#[derive(Serialize)]
+pub struct AndroidInspection {
+    pub status: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xml: Option<crate::android_resources::xml::Summary>,
+}
+
+#[cfg(feature = "full")]
+fn inspect_android(
+    file: &mut File,
+    kind: ArtifactKind,
+    len: u64,
+) -> Result<Option<AndroidInspection>> {
+    use crate::android_resources::{ResourceStatus, xml};
+    let (status, message, xml) = match kind {
+        ArtifactKind::AndroidResources => (
+            "partial",
+            "Resource table header only. Use android-resources or android_resources for verified table rows.".to_owned(),
+            None,
+        ),
+        ArtifactKind::AndroidXml if len > xml::MAX_INPUT_BYTES as u64 => (
+            "unsupported", "Android XML exceeds the 16 MiB input limit".to_owned(), None,
+        ),
+        ArtifactKind::AndroidXml => {
+            file.seek(SeekFrom::Start(0))?;
+            let mut data = Vec::with_capacity(len as usize);
+            file.take(len).read_to_end(&mut data)?;
+            match xml::summary(&data) {
+                Ok(summary) => (
+                    match summary.status {
+                        ResourceStatus::Complete => "complete",
+                        ResourceStatus::Partial => "partial",
+                    },
+                    "Binary XML structure and direct declarations. Use android-xml or android_xml for typed events.".to_owned(),
+                    Some(summary),
+                ),
+                Err(error) => ("failed", format!("{error:#}"), None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(AndroidInspection {
+        status,
+        message,
+        xml,
+    }))
+}
+
 pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<ArtifactInfo> {
+    #[cfg(not(any(zword_analyzer, feature = "archive")))]
+    let _ = offset;
     if limit > MAX_ARCHIVE_PAGE_SIZE {
         bail!("archive page limit exceeds {MAX_ARCHIVE_PAGE_SIZE}");
     }
@@ -923,15 +1225,21 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     let metadata = file.metadata()?;
     let file_len = metadata.len();
     let (kind, disc) = classify(&mut file, file_len)?;
+    #[cfg(not(feature = "full"))]
+    let _ = disc;
+    #[cfg(feature = "full")]
     let ps_tim = (kind == ArtifactKind::PsTim)
         .then(|| ps_tim::inspect(&mut file, 0, file_len))
         .transpose()?;
+    #[cfg(feature = "full")]
     let ps_vag = (kind == ArtifactKind::PsVag)
         .then(|| ps_vag::inspect(&mut file, 0, file_len))
         .transpose()?;
     // A recognized magic with unparseable headers is an explicit unsupported
     // state of this artifact. It is not a failure of the inspection request.
+    #[cfg(feature = "native")]
     let mut image_status = None;
+    #[cfg(feature = "native")]
     let fat = if kind == ArtifactKind::MachO {
         match inspect_fat_macho(&mut File::open(path)?, offset, limit) {
             Ok(fat) => fat,
@@ -946,12 +1254,19 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     } else {
         None
     };
+    #[cfg(feature = "native")]
     let mut xbe = None;
+    #[cfg(feature = "native")]
     let mut gba = None;
+    #[cfg(feature = "native")]
     let mut r5900_elf = None;
+    #[cfg(feature = "native")]
     let mut ps3_ppu_elf = None;
+    #[cfg(feature = "native")]
     let mut ps3_spu_elf = None;
+    #[cfg(feature = "native")]
     let mut pe_hybrid = None;
+    #[cfg(feature = "native")]
     let image = match kind {
         ArtifactKind::Gba => {
             let header = crate::gba::probe(&mut file, file_len)?
@@ -988,6 +1303,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         ArtifactKind::Elf
         | ArtifactKind::Pe
         | ArtifactKind::Ne
+        | ArtifactKind::DosMz
         | ArtifactKind::MachO
         | ArtifactKind::PsxExe
             if fat.is_none() && image_status.is_none() =>
@@ -1029,6 +1345,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         }
         _ => None,
     };
+    #[cfg(feature = "archive")]
     let archive = if kind == ArtifactKind::Zip {
         let file = File::open(path)?;
         let mut zip = ZipIterable::try_new(file, ZipConfig::default())?;
@@ -1064,11 +1381,13 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     } else {
         None
     };
+    #[cfg(feature = "native")]
     let img4 = if kind == ArtifactKind::Img4 {
         Some(img4::inspect(path, 0, limit.min(64))?)
     } else {
         None
     };
+    #[cfg(feature = "full")]
     let slb2 = if kind == ArtifactKind::Slb2 {
         Some(slb2::inspect(
             &mut File::open(path)?,
@@ -1079,59 +1398,72 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     } else {
         None
     };
+    #[cfg(feature = "full")]
     let orbis_pkg = (kind == ArtifactKind::OrbisPkg)
         .then(|| orbis_pkg::inspect(&mut file, file_len, offset, limit))
         .transpose()?;
+    #[cfg(feature = "full")]
     let playstation_pkg = (kind == ArtifactKind::PlayStationPkg)
         .then(|| playstation_pkg::inspect(&mut file, file_len, offset, limit))
         .transpose()?;
+    #[cfg(feature = "full")]
     let playstation_sfo = (kind == ArtifactKind::PlayStationSfo)
         .then(|| playstation_sfo::inspect(&mut file, file_len, offset, limit))
         .transpose()?;
+    #[cfg(feature = "full")]
     let dmg = if kind == ArtifactKind::Dmg {
         Some(dmg::inspect(&mut File::open(path)?)?)
     } else {
         None
     };
+    #[cfg(feature = "full")]
     let encrypted_dmg = (kind == ArtifactKind::EncryptedDmg).then_some(EncryptedDmgHeader {
         file_offset: 0,
         signature: ENCRYPTED_DMG_MAGIC,
     });
+    #[cfg(feature = "native")]
     let dyld_cache = if kind == ArtifactKind::DyldCache {
         Some(dyld_cache::inspect(path, offset as u64, limit)?)
     } else {
         None
     };
+    #[cfg(feature = "native")]
     let dyld_view = if kind == ArtifactKind::DyldCacheView {
         dyld_view::read(path)?
     } else {
         None
     };
+    #[cfg(feature = "native")]
     let macho_fileset = if kind == ArtifactKind::MachOFileset {
         Some(macho_fileset::inspect(path, offset, limit)?)
     } else {
         None
     };
+    #[cfg(feature = "native")]
     let fileset_view = if kind == ArtifactKind::MachOFilesetView {
         fileset_view::read(path)?
     } else {
         None
     };
+    #[cfg(feature = "native")]
     let macho_slice_view = if kind == ArtifactKind::MachOSliceView {
         macho_slice_view::read(path)?
     } else {
         None
     };
+    #[cfg(feature = "full")]
     let hfs = if kind == ArtifactKind::HfsVolume {
         Some(open_hfs_volume(path)?.1)
     } else {
         None
     };
+    #[cfg(feature = "full")]
     let apfs = if kind == ArtifactKind::Apfs {
         Some(apfs::inspect(&mut File::open(path)?)?)
     } else {
         None
     };
+    #[cfg(feature = "full")]
     let (iso9660, xdvdfs) = match disc {
         Some(DiscLayout::Iso9660(layout)) => (
             Some(iso9660::inspect(
@@ -1145,22 +1477,25 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         ),
         None => (None, None),
     };
+    #[cfg(feature = "wasm")]
     let wasm = if kind == ArtifactKind::Wasm {
         Some(wasm::inspect(path, offset, limit)?)
     } else {
         None
     };
+    #[cfg(feature = "dex")]
     let dex = if kind == ArtifactKind::Dex {
-        Some(match open_dex_bytes(path) {
+        Some(match dex::DexFile::open(path) {
             Ok(bytes) => dex::inspect(&bytes, offset, limit, offset, limit),
             Err(error) if error.kind() == io::ErrorKind::Unsupported => DexInspection {
                 status: DexStatus::Unsupported,
                 issue: Some(DexIssue {
                     offset: None,
-                    message: DEX_INPUT_LIMIT,
+                    message: dex::FORMAT_LIMIT,
                 }),
                 coverage: "DEX magic only",
                 header: None,
+                logical_headers: None,
                 classes: None,
                 methods: None,
             },
@@ -1169,6 +1504,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     } else {
         None
     };
+    #[cfg(feature = "jvm")]
     let jvm = if kind == ArtifactKind::JavaClass {
         Some(jvm_report(path, |bytes| {
             jvm::inspect_jvm(bytes, offset, limit)
@@ -1176,6 +1512,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     } else {
         None
     };
+    #[cfg(feature = "full")]
     let ar_archive = if kind == ArtifactKind::ArArchive {
         match crate::ar_archive::page(&mut File::open(path)?, offset, limit) {
             Ok(page) => Some(page),
@@ -1190,7 +1527,9 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     } else {
         None
     };
+    #[cfg(feature = "native")]
     let relocatable = relocatable_note(path, kind)?;
+    #[cfg(feature = "native")]
     let vita = if matches!(kind, ArtifactKind::VitaSelf | ArtifactKind::Elf) {
         crate::vita::inspect::inspect(path, offset, limit)?
     } else {
@@ -1198,24 +1537,34 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     };
     // The entry field of an SCE ELF locates the module information; it is not
     // a code address.
+    #[cfg(feature = "native")]
     let image = image.map(|mut image| {
         image.entry = image.entry.filter(|_| vita.is_none());
         image
     });
     // Whether the segments of an SCE ELF can be read as those of a plain ELF
     // says nothing: a module is analyzed through its laid-out image.
+    #[cfg(feature = "native")]
     if let Some(page) = &vita {
         image_status = page.reason.as_ref().map(|reason| ImageUnavailable {
             status: page.status,
             reason: reason.clone(),
         });
     }
+    #[cfg(feature = "native")]
     let wiiu_rpx = if kind == ArtifactKind::Elf {
         let mut file = File::open(path)?;
         crate::wiiu_rpx::inspect(&mut file, metadata.len())?
     } else {
         None
     };
+    #[cfg(feature = "native")]
+    let dos_mz = if kind == ArtifactKind::DosMz {
+        crate::dos::probe(&mut file, file_len)?
+    } else {
+        None
+    };
+    #[cfg(feature = "native")]
     let legacy_executable = match kind {
         ArtifactKind::Ne | ArtifactKind::Le | ArtifactKind::Lx => {
             let mut file = File::open(path)?;
@@ -1234,15 +1583,20 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         }
         _ => None,
     };
+    #[cfg(feature = "native")]
     let pe_header = if kind == ArtifactKind::Pe {
         Some(crate::pe_header::read(path)?)
     } else {
         None
     };
-    let clr = if image
+    #[cfg(all(feature = "cil", feature = "native"))]
+    let managed = image
         .as_ref()
-        .is_some_and(|image| image.cli_directory.is_some())
-    {
+        .is_some_and(|image| image.cli_directory.is_some());
+    #[cfg(all(feature = "cil", not(feature = "native")))]
+    let managed = kind == ArtifactKind::Pe && clr::is_managed_file(&mut file)?;
+    #[cfg(feature = "cil")]
+    let clr = if managed {
         Some(clr_report(
             path,
             |bytes| clr::inspect(bytes, offset, limit),
@@ -1255,51 +1609,95 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         path: path.display().to_string(),
         size: metadata.len(),
         kind,
+        #[cfg(feature = "native")]
         image,
+        #[cfg(feature = "native")]
         image_status,
+        #[cfg(feature = "archive")]
         archive,
+        #[cfg(feature = "native")]
         fat,
+        #[cfg(feature = "native")]
         macho_fileset,
+        #[cfg(feature = "native")]
         fileset_view,
+        #[cfg(feature = "native")]
         macho_slice_view,
+        #[cfg(feature = "native")]
         img4,
+        #[cfg(feature = "full")]
         slb2,
+        #[cfg(feature = "full")]
         orbis_pkg,
+        #[cfg(feature = "full")]
         playstation_pkg,
+        #[cfg(feature = "full")]
         playstation_sfo,
+        #[cfg(feature = "full")]
         dmg,
+        #[cfg(feature = "full")]
         encrypted_dmg,
+        #[cfg(feature = "native")]
         dyld_cache,
+        #[cfg(feature = "native")]
         dyld_view,
+        #[cfg(feature = "full")]
         hfs,
+        #[cfg(feature = "full")]
         apfs,
+        #[cfg(feature = "full")]
         iso9660,
+        #[cfg(feature = "full")]
         xdvdfs,
+        #[cfg(feature = "native")]
         vita,
+        #[cfg(feature = "native")]
         xbe,
+        #[cfg(feature = "native")]
         gba,
+        #[cfg(feature = "native")]
         r5900_elf,
+        #[cfg(feature = "native")]
         ps3_ppu_elf,
+        #[cfg(feature = "native")]
         ps3_spu_elf,
+        #[cfg(feature = "native")]
         pe_hybrid,
+        #[cfg(feature = "full")]
         ps_tim,
+        #[cfg(feature = "full")]
         ps_vag,
+        #[cfg(feature = "wasm")]
         wasm,
+        #[cfg(feature = "dex")]
         dex,
+        #[cfg(feature = "full")]
+        android: inspect_android(&mut file, kind, file_len)?,
+        #[cfg(feature = "jvm")]
         jvm,
+        #[cfg(feature = "cil")]
         clr,
+        #[cfg(feature = "full")]
         ar_archive,
+        #[cfg(feature = "native")]
         relocatable,
+        #[cfg(feature = "native")]
         wiiu_rpx,
+        #[cfg(feature = "native")]
         resource_only: (kind == ArtifactKind::Pe
             && crate::pe_resources::code_presence(path)
                 == Some(crate::pe_resources::CodePresence::ResourceOnly))
         .then_some(crate::pe_resources::RESOURCE_ONLY_MESSAGE),
+        #[cfg(feature = "native")]
         pe_header,
+        #[cfg(feature = "native")]
         legacy_executable,
+        #[cfg(feature = "native")]
+        dos_mz,
     })
 }
 
+#[cfg(feature = "native")]
 /// How zword analyzes a relocatable object, read from its header.
 fn relocatable_note(path: &Path, kind: ArtifactKind) -> Result<Option<RelocatableNote>> {
     if !matches!(kind, ArtifactKind::Elf | ArtifactKind::CoffObject) {
@@ -1352,6 +1750,7 @@ fn relocatable_note(path: &Path, kind: ArtifactKind) -> Result<Option<Relocatabl
     }))
 }
 
+#[cfg(feature = "native")]
 /// Whether an error is an operating-system I/O failure, as opposed to a
 /// malformed or truncated input. A short read is a property of the input.
 fn is_io_failure(error: &anyhow::Error) -> bool {
@@ -1368,11 +1767,13 @@ fn is_io_failure(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Read a bounded standalone DEX into the parser's address space.
+#[cfg(feature = "dex")]
+/// Read a small DEX into a contiguous Vec. Prefer [dex::DexFile] for analysis.
 pub fn open_dex_bytes(path: &Path) -> io::Result<Vec<u8>> {
     read_bounded(path, MAX_DEX_BYTES, DEX_INPUT_LIMIT)
 }
 
+#[cfg(feature = "jvm")]
 pub fn read_jvm_method(
     path: &Path,
     method_index: usize,
@@ -1384,6 +1785,37 @@ pub fn read_jvm_method(
     })
 }
 
+#[cfg(feature = "jvm")]
+/// Read one switch at an instruction boundary in an imported class.
+pub fn read_jvm_switch_cases(
+    path: &Path,
+    method_index: usize,
+    offset: usize,
+    case_offset: usize,
+    limit: usize,
+) -> Result<JvmReport<JvmSwitchPage>> {
+    let mut report = jvm_report(path, |bytes| {
+        jvm::switch_cases(bytes, method_index, offset, case_offset, limit)
+    })?;
+    if let Some(page) = &report.data {
+        if page.invalid_targets != 0 {
+            report.status = "failed";
+            report.message = Some(format!(
+                "{} switch destinations are outside instruction boundaries",
+                page.invalid_targets
+            ));
+        } else if let Some(issue) = &page.error {
+            report.status = match issue {
+                JvmError::Unsupported(_) => "unsupported",
+                JvmError::Malformed(_) => "failed",
+            };
+            report.message = Some(issue.to_string());
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(feature = "cil")]
 pub fn read_cil_instructions(
     path: &Path,
     token: u32,
@@ -1397,6 +1829,7 @@ pub fn read_cil_instructions(
     )
 }
 
+#[cfg(feature = "cil")]
 pub fn read_cil_control_flow(
     path: &Path,
     token: u32,
@@ -1410,6 +1843,7 @@ pub fn read_cil_control_flow(
     )
 }
 
+#[cfg(feature = "cil")]
 fn clr_report<T>(
     path: &Path,
     inspect: impl FnOnce(&[u8]) -> Result<T>,
@@ -1440,6 +1874,7 @@ fn clr_report<T>(
     })
 }
 
+#[cfg(feature = "jvm")]
 fn jvm_report<T>(
     path: &Path,
     inspect: impl FnOnce(&[u8]) -> std::result::Result<T, JvmError>,
@@ -1469,6 +1904,7 @@ fn jvm_report<T>(
     })
 }
 
+#[cfg(any(feature = "dex", feature = "jvm", feature = "cil"))]
 fn read_bounded(path: &Path, maximum: u64, message: &'static str) -> io::Result<Vec<u8>> {
     let file = File::open(path)?;
     if file.metadata()?.len() > maximum {
@@ -1482,6 +1918,7 @@ fn read_bounded(path: &Path, maximum: u64, message: &'static str) -> io::Result<
     Ok(bytes)
 }
 
+#[cfg(feature = "full")]
 fn open_hfs_volume(path: &Path) -> Result<(File, HfsVolume)> {
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
@@ -1491,6 +1928,7 @@ fn open_hfs_volume(path: &Path) -> Result<(File, HfsVolume)> {
     Ok((file, volume))
 }
 
+#[cfg(feature = "full")]
 pub fn inspect_hfs_catalog(
     path: &Path,
     cursor: Option<HfsCursor>,
@@ -1500,6 +1938,7 @@ pub fn inspect_hfs_catalog(
     Ok(hfs::inventory(&mut file, &volume, cursor, limit)?)
 }
 
+#[cfg(feature = "full")]
 /// Copy the selected catalog data fork into an immutable content-addressed file.
 pub fn materialize_hfs_file(
     path: &Path,
@@ -1527,6 +1966,7 @@ pub fn materialize_hfs_file(
     })
 }
 
+#[cfg(feature = "full")]
 /// Stream the selected APFS data fork into the content-addressed output directory.
 pub fn materialize_apfs_file(
     path: &Path,
@@ -1565,6 +2005,7 @@ pub fn materialize_apfs_file(
     ))
 }
 
+#[cfg(feature = "native")]
 /// Stream the exact IM4P octet-string bytes. The wrapper defines the source range.
 pub fn materialize_img4_payload(
     path: &Path,
@@ -1592,6 +2033,7 @@ pub fn materialize_img4_payload(
     })
 }
 
+#[cfg(feature = "full")]
 /// Read the observed file and channel numbers in an encoded CD-XA stream.
 pub fn inspect_xa_audio(path: &Path) -> Result<crate::xa_audio::Catalog> {
     Ok(crate::xa_audio::inspect(&mut io::BufReader::new(
@@ -1599,6 +2041,7 @@ pub fn inspect_xa_audio(path: &Path) -> Result<crate::xa_audio::Catalog> {
     ))?)
 }
 
+#[cfg(feature = "full")]
 /// Decode one selected channel of a supported XA stream to a PCM WAV child.
 pub fn decode_xa_audio(
     path: &Path,
@@ -1635,6 +2078,7 @@ pub fn decode_xa_audio(
     })
 }
 
+#[cfg(feature = "full")]
 /// Expand a supported plaintext IM4P stream into a content-addressed child.
 pub fn decode_img4_payload(
     path: &Path,
@@ -1671,6 +2115,7 @@ pub fn decode_img4_payload(
     })
 }
 
+#[cfg(feature = "native")]
 /// Check a Mach-O's universal table without opening a thin image.
 pub(crate) fn is_universal_macho(path: &Path) -> Result<bool> {
     match inspect_fat_macho(&mut File::open(path)?, 0, 0) {
@@ -1685,8 +2130,10 @@ fn inspect_fat_macho(file: &mut File, page_offset: usize, limit: usize) -> Resul
 }
 
 const MAX_FAT_SLICES: usize = 4096;
+#[cfg(feature = "native")]
 pub(crate) const MAX_MACHO_FAT_TABLE_BYTES: usize = 8 + MAX_FAT_SLICES * 32;
 
+#[cfg(feature = "native")]
 /// Select one slice only after checking that every declared range is disjoint.
 pub(crate) fn read_macho_slice(file: &mut File, index: usize) -> Result<FatSlice> {
     file.rewind()?;
@@ -1694,6 +2141,7 @@ pub(crate) fn read_macho_slice(file: &mut File, index: usize) -> Result<FatSlice
     read_macho_slice_table(file, length, index)
 }
 
+#[cfg(feature = "native")]
 /// A captured fat table need only contain the header and entries. Check
 /// every slice range against the length of the complete parent.
 pub(crate) fn read_macho_slice_table(
@@ -1709,6 +2157,7 @@ pub(crate) fn read_macho_slice_table(
         .context("slice index out of range")
 }
 
+#[cfg(feature = "native")]
 /// Every slice of a universal Mach-O, after checking that every declared
 /// range is disjoint, as [`read_macho_slice`] checks before selecting one.
 pub(crate) fn read_macho_slices(file: &mut File) -> Result<Vec<FatSlice>> {
@@ -1842,6 +2291,7 @@ fn read_u64(bytes: &[u8], little: bool) -> u64 {
     }
 }
 
+#[cfg(feature = "archive")]
 /// Stream one ZIP member into a content-addressed file without trusting member paths.
 /// Select a child of an archive, disc image, or visible PS4 CNT package.
 pub fn materialize_entry(
@@ -1856,6 +2306,7 @@ pub fn materialize_entry(
     if max_bytes > MAX_MATERIALIZED_BYTES {
         bail!("materialization limit exceeds {MAX_MATERIALIZED_BYTES} bytes");
     }
+    #[cfg(feature = "full")]
     {
         let mut magic = [0_u8; 8];
         let mut probe = File::open(archive_path)?;
@@ -1929,6 +2380,49 @@ pub fn materialize_entry(
         }
         selected.context("ZIP entry index out of range")?
     };
+    materialize_selected_zip(archive_path, &mut file, entry, index, output_dir, max_bytes)
+}
+
+#[cfg(feature = "archive")]
+/// The entry must come from this same descriptor's directory with local
+/// header consistency enabled. APK traversal can share that directory.
+pub(crate) fn materialize_selected_zip(
+    archive_path: &Path,
+    file: &mut File,
+    entry: zip::read::ZipFileEntry<'_>,
+    index: usize,
+    output_dir: &Path,
+    max_bytes: u64,
+) -> Result<MaterializedEntry> {
+    materialize_selected_zip_with(
+        archive_path,
+        file,
+        entry,
+        index,
+        max_bytes,
+        |reader, expected| {
+            let (path, size, id) = persist_stream(reader, output_dir, expected)?;
+            Ok((path, size, id, ()))
+        },
+    )
+    .map(|(child, ())| child)
+}
+
+#[cfg(feature = "archive")]
+/// Share exactly the same ZIP decoding, limits and physical coordinates
+/// with store clients that can reuse a previously verified input.
+pub(crate) fn materialize_selected_zip_with<T>(
+    archive_path: &Path,
+    file: &mut File,
+    entry: zip::read::ZipFileEntry<'_>,
+    index: usize,
+    max_bytes: u64,
+    persist: impl FnOnce(&mut dyn Read, u64) -> Result<(PathBuf, u64, String, T)>,
+) -> Result<(MaterializedEntry, T)> {
+    ensure!(
+        (1..=MAX_MATERIALIZED_BYTES).contains(&max_bytes),
+        "invalid ZIP materialization limit"
+    );
     if entry.is_dir() {
         bail!("ZIP entry {index} is a directory");
     }
@@ -1941,7 +2435,7 @@ pub fn materialize_entry(
     }
     let expected_size = entry.size();
     let headers = zip_member_headers(&entry);
-    let mut entry = entry.with_reader(&mut file, ZipReadOptions::default())?;
+    let mut entry = entry.with_reader(file, ZipReadOptions::default())?;
     let source = ZipMemberSource {
         headers,
         stored_offset: entry
@@ -1949,8 +2443,9 @@ pub fn materialize_entry(
             .context("ZIP member has no verified data offset")?,
         stored_size: entry.compressed_size(),
     };
-    let (final_path, size, sha256) = persist_stream(&mut entry, output_dir, expected_size)?;
-    Ok(MaterializedEntry {
+    let (final_path, size, sha256, state) = persist(&mut entry, expected_size)?;
+    ensure!(size == expected_size, "decoded ZIP member size mismatch");
+    let child = MaterializedEntry {
         archive: archive_path.display().to_string(),
         entry_index: index,
         entry_name,
@@ -1959,15 +2454,22 @@ pub fn materialize_entry(
         sha256,
         kind: kind(&final_path)?,
         source: Some(source),
+        #[cfg(feature = "full")]
         ar_member: None,
+        #[cfg(feature = "full")]
         disc_member: None,
+        #[cfg(feature = "full")]
         xdvdfs_member: None,
+        #[cfg(feature = "full")]
         orbis_pkg_member: None,
-    })
+    };
+    Ok((child, state))
 }
 
+#[cfg(feature = "archive")]
 pub use materialize_entry as materialize_zip_entry;
 
+#[cfg(feature = "full")]
 fn materialize_orbis_pkg_member(
     archive_path: &Path,
     mut file: File,
@@ -2030,6 +2532,7 @@ fn materialize_orbis_pkg_member(
     })
 }
 
+#[cfg(feature = "full")]
 /// Copy one member of an `ar` static archive or import library out.
 fn materialize_ar_member(
     archive_path: &Path,
@@ -2061,6 +2564,7 @@ fn materialize_ar_member(
     })
 }
 
+#[cfg(feature = "full")]
 fn materialize_disc_member(
     image: &Path,
     mut file: File,
@@ -2112,6 +2616,7 @@ fn materialize_disc_member(
     })
 }
 
+#[cfg(feature = "full")]
 fn materialize_xdvdfs_member(
     image: &Path,
     mut file: File,
@@ -2161,6 +2666,7 @@ fn materialize_xdvdfs_member(
     })
 }
 
+#[cfg(feature = "native")]
 /// Stream one architecture slice out of a universal Mach-O image.
 pub fn materialize_macho_slice(
     path: &Path,
@@ -2195,6 +2701,7 @@ pub fn materialize_macho_slice(
     })
 }
 
+#[cfg(feature = "full")]
 /// Decode one UDIF block map into a content-addressed child, publishing only
 /// after its entire extent has been decoded and hashed.
 pub fn materialize_dmg_volume(
@@ -2223,8 +2730,9 @@ pub fn materialize_dmg_volume(
     })
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 pub(crate) fn persist_stream(
-    input: &mut impl Read,
+    input: &mut (impl Read + ?Sized),
     output_dir: &Path,
     expected_size: u64,
 ) -> Result<(PathBuf, u64, String)> {
@@ -2245,6 +2753,7 @@ pub(crate) fn persist_stream(
     Ok((path, size, digest))
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 /// Shared with the Apple platform operations (cryptex_agent) that stream children.
 pub(crate) struct ArtifactWriter {
     file: File,
@@ -2253,6 +2762,7 @@ pub(crate) struct ArtifactWriter {
     limit: u64,
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 impl Write for ArtifactWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.limit - self.size {
@@ -2269,6 +2779,7 @@ impl Write for ArtifactWriter {
     }
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 pub(crate) fn persist_generated<T>(
     output_dir: &Path,
     limit: u64,
@@ -2429,6 +2940,7 @@ pub(crate) fn persist_generated<T>(
     Ok((final_path, size, sha256, generated))
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 /// Remove a writer's own staging file, then release its lease.
 ///
 /// The name goes while the writer still holds the lock it took when it
@@ -2450,6 +2962,7 @@ fn retire_generated(file: File, temporary: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 /// Remove a staging name: whether this call removed it. A name already gone
 /// is not an error. On Windows a sharing violation (another program, such
 /// as a virus scanner, holding the file without sharing deletion) or a
@@ -2471,10 +2984,12 @@ fn remove_generated_name(path: &Path) -> io::Result<bool> {
     }
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 /// How long a Windows sharing violation or delete-pending denial on a
 /// staging file is waited out before it is reported.
 const GENERATED_TRANSIENT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[cfg(any(feature = "archive", feature = "native"))]
 /// Whether an error on a staging file can be transient: on Windows a
 /// sharing or lock violation (32, 33), or "Access is denied" (5), which is
 /// also what opening or removing a delete-pending file gives. Nowhere else.
@@ -2490,6 +3005,7 @@ fn transient_generated_error(error: &io::Error) -> bool {
     }
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 /// What a macOS refusal of a generated output path says: which object and
 /// path, and what kind of directory is accepted. The reason follows it.
 #[cfg(target_os = "macos")]
@@ -2500,6 +3016,7 @@ fn generated_refusal(role: &str, path: &Path) -> String {
     )
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 fn prepare_generated_directory(path: &Path) -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     crate::macos_path_trust::admit_original_path(
@@ -2522,6 +3039,7 @@ fn prepare_generated_directory(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 fn prepare_generated_temporary_directory(output_dir: &Path) -> Result<PathBuf> {
     let path = output_dir.join(GENERATED_TEMP_DIRECTORY);
     match crate::store::create_private_directory(&path) {
@@ -2551,6 +3069,7 @@ fn prepare_generated_temporary_directory(output_dir: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 fn generated_temporary_path(directory: &Path) -> PathBuf {
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -2562,6 +3081,7 @@ fn generated_temporary_path(directory: &Path) -> PathBuf {
     ))
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 fn managed_generated_name(name: &str) -> bool {
     let Some(body) = name
         .strip_prefix("entry-v2-")
@@ -2574,6 +3094,7 @@ fn managed_generated_name(name: &str) -> bool {
         && fields.all(|field| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 fn open_generated_for_cleanup(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
@@ -2590,6 +3111,7 @@ fn open_generated_for_cleanup(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 fn retry_generated_admission_open(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
@@ -2604,6 +3126,7 @@ fn retry_generated_admission_open(error: &io::Error) -> bool {
     false
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 fn generated_admission_lock(directory: &Path) -> Result<File> {
     let path = directory.join(".generated-admission.lock");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -2670,6 +3193,7 @@ fn generated_admission_lock(directory: &Path) -> Result<File> {
     }
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 /// The admission lock already excludes other scanners. On Windows a shared
 /// lock conflicts with the writer's exclusive lease but lets readers use
 /// the published hard link if the writer retired the name after our open.
@@ -2680,6 +3204,7 @@ fn try_lock_generated_candidate(file: &File) -> Result<(), fs::TryLockError> {
     file.try_lock()
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 /// Remove the staging files in `directory` that no writer holds: each is
 /// opened and removed only once its lock is taken, which a writer holds from
 /// before its file is named in a scan (creation is under the admission lock
@@ -2753,6 +3278,7 @@ fn cleanup_abandoned_generated(directory: &Path) -> Result<usize> {
     Ok(removed)
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 /// Open a staging file the cleanup found, or `None` when it is gone or busy.
 /// A sharing violation means another program holds it: it is left for a
 /// later cleanup. "Access is denied" can mean a writer's removal left it
@@ -2776,6 +3302,7 @@ fn open_abandoned_candidate(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn generated_euid() -> u32 {
@@ -2783,6 +3310,7 @@ fn generated_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 #[cfg(unix)]
 fn validate_generated_directory(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -2837,6 +3365,7 @@ fn validate_generated_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 fn verify_published_inode(file: &File, path: &Path, size: u64, digest: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -2882,6 +3411,7 @@ fn verify_published_inode(file: &File, path: &Path, size: u64, digest: &str) -> 
     Ok(())
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn windows_file_id(file: &File) -> Result<(u64, [u8; 16])> {
@@ -2907,6 +3437,7 @@ fn windows_file_id(file: &File) -> Result<(u64, [u8; 16])> {
     Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 fn verify_materialized(path: &Path, size: u64, digest: &str) -> Result<()> {
     if !fs::symlink_metadata(path)?.is_file() {
         bail!("existing materialized artifact is not a regular file");
@@ -2942,6 +3473,7 @@ fn verify_materialized(path: &Path, size: u64, digest: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(feature = "archive", feature = "native"))]
 fn verify_materialized_after_publish(path: &Path, size: u64, digest: &str) -> Result<()> {
     #[cfg(not(windows))]
     return verify_materialized(path, size, digest);
@@ -2966,7 +3498,7 @@ fn verify_materialized_after_publish(path: &Path, size: u64, digest: &str) -> Re
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full"))]
 fn temporary_path(directory: &Path) -> PathBuf {
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     #[cfg(windows)]
@@ -2976,6 +3508,7 @@ fn temporary_path(directory: &Path) -> PathBuf {
     directory.join(format!(".zword-entry-{}-{counter}.tmp", std::process::id()))
 }
 
+#[cfg(feature = "full")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -161,6 +161,11 @@ pub struct PeExceptionScopeEvidence {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub termination_callbacks: Vec<PeExceptionTermination>,
     pub witnesses: Vec<PeExceptionScopeWitness>,
+    /// Unique mapped HandlerType.dispOfHandler targets whose return
+    /// continuations have not been established. These are separate catch
+    /// routines, never successor blocks of the ordinary execution path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fh3_unresolved_catches: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fh4: Option<PeFh4Evidence>,
 }

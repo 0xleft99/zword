@@ -101,6 +101,7 @@ const MAX_FUNCTION_TABLES: usize = 64;
 /// rejected in every one of the [`MAX_REFINEMENTS`] rounds counts once per
 /// round, so this allows 32 such jumps in one function.
 const MAX_REJECTED_TABLES: usize = 4 * MAX_FUNCTION_TABLES;
+pub(crate) const MAX_SELECTION_ATTEMPTS: usize = MAX_FUNCTION_TABLES + MAX_REJECTED_TABLES;
 /// Prefix of the warning left when [`MAX_REJECTED_TABLES`] stopped
 /// jump-table recovery in a function.
 const TABLE_PROPOSALS_WARNING_PREFIX: &str = "jump-table recovery stopped: ";
@@ -272,6 +273,7 @@ pub(crate) enum InstructionSet {
     Power(crate::power::Variant),
     Sparc(crate::sparc::Variant),
     Avr,
+    Retro(crate::retro::Cpu),
     Xtensa,
     Mips(crate::mips64::Variant),
     M68k(crate::m68k::Cpu),
@@ -295,7 +297,7 @@ impl InstructionSet {
             "x86_64" => Some(Self::X86),
             "i386" if matches!(format, "elf" | "pe" | crate::xbe::FORMAT) => Some(Self::X86_32),
             // A 16-bit NE module is 16-bit x86 code, segmented.
-            crate::ne::ARCHITECTURE if format == crate::ne::FORMAT => Some(Self::X86_16),
+            crate::ne::ARCHITECTURE if crate::dos::segmented(format) => Some(Self::X86_16),
             // Raw ARM32 firmware views (raw_firmware) decode like ARM ELF code.
             "arm" if matches!(format, "elf" | "raw_firmware" | crate::gba::FORMAT) => {
                 Some(Self::Arm32(ArmMode::Arm))
@@ -327,7 +329,9 @@ impl InstructionSet {
             }
             // Raw 68000-family images (raw_firmware views with a load address).
             architecture if format == "raw_firmware" => {
-                crate::m68k::Cpu::for_architecture(architecture).map(Self::M68k)
+                crate::m68k::Cpu::for_architecture(architecture)
+                    .map(Self::M68k)
+                    .or_else(|| crate::retro::Cpu::parse(architecture).map(Self::Retro))
             }
             architecture
                 if format == "elf"
@@ -354,7 +358,7 @@ impl InstructionSet {
             | Self::Sparc(_)
             // 32-bit AVR instructions (`lds`, `sts`, `jmp`, `call`).
             | Self::Avr => 4,
-            Self::Xtensa => 3,
+            Self::Xtensa | Self::Retro(_) => 3,
             Self::Mips(_) => 4,
             Self::M68k(_) => crate::m68k::MAX_INSTRUCTION_BYTES,
             // Power10 prefixed instructions are 8 bytes.
@@ -388,6 +392,7 @@ impl InstructionSet {
             Self::Power(variant) => variant.address_space_end(),
             Self::Sparc(variant) => variant.address_space_end(),
             Self::Avr => crate::avr::PROGRAM_END,
+            Self::Retro(_) => 1 << 16,
             Self::Xtensa => 1 << 32,
             Self::Mips(variant) => variant.address_space_end(),
             Self::M68k(_) => crate::m68k::ADDRESS_SPACE_END,
@@ -548,6 +553,7 @@ pub(crate) enum DecodedInstruction {
     Power(crate::power::Compact),
     Sparc(crate::sparc::Compact),
     Avr(crate::avr::Compact),
+    Retro(crate::retro::Compact),
     Xtensa(crate::xtensa::Compact),
     /// MIPS32/MIPS64 (`crate::mips64`): the decode, its length and the
     /// variant (for register names and address wrap).
@@ -570,6 +576,7 @@ impl DecodedInstruction {
             Self::Power(compact) => usize::from(compact.len),
             Self::Sparc(compact) => usize::from(compact.len),
             Self::Avr(compact) => usize::from(compact.len),
+            Self::Retro(compact) => usize::from(compact.len),
             Self::Xtensa(compact) => usize::from(compact.len),
             Self::M68k(compact) => usize::from(compact.len),
             Self::Mips(_, len, _) => *len,
@@ -591,6 +598,7 @@ impl DecodedInstruction {
             Self::Power(compact) => compact.next_ip(address),
             Self::Sparc(compact) => compact.next_ip(address),
             Self::Avr(compact) => compact.next_ip(address),
+            Self::Retro(compact) => compact.next_ip(address),
             Self::Xtensa(compact) => compact.next_ip(address),
             Self::M68k(compact) => compact.next_ip(address),
             Self::Mips(_, len, variant) => variant.advance(address, *len as u64),
@@ -615,6 +623,7 @@ impl DecodedInstruction {
             Self::Power(compact) => compact.flow(),
             Self::Sparc(compact) => compact.flow(),
             Self::Avr(compact) => compact.flow(),
+            Self::Retro(compact) => compact.flow(),
             Self::Xtensa(compact) => compact.flow(),
             Self::M68k(compact) => compact.flow(),
             Self::Mips(Some(instruction), _, _) => Some(crate::mips64::flow_control(instruction)),
@@ -659,6 +668,7 @@ impl DecodedInstruction {
             Self::Power(compact) => compact.target,
             Self::Sparc(compact) => compact.target,
             Self::Avr(compact) => compact.target(),
+            Self::Retro(compact) => compact.target(),
             Self::Xtensa(compact) => compact.target(),
             Self::M68k(compact) => compact.target(),
             Self::Mips(Some(instruction), _, _) => instruction.target,
@@ -677,6 +687,7 @@ impl DecodedInstruction {
             Self::Power(compact) => compact.unknown_flow(),
             Self::Sparc(compact) => compact.unknown_flow(),
             Self::Avr(compact) => compact.unknown_flow(),
+            Self::Retro(compact) => compact.unknown_flow(),
             Self::Xtensa(compact) => compact.unknown_flow(),
             Self::M68k(compact) => compact.unknown_flow(),
             Self::Mips(None, 4, _) => true,
@@ -774,6 +785,7 @@ impl DecodedInstruction {
             Self::Power(compact) => compact.text(),
             Self::Sparc(compact) => compact.text(),
             Self::Avr(compact) => compact.text(),
+            Self::Retro(compact) => compact.text(),
             Self::Xtensa(compact) => compact.text(),
             Self::M68k(compact) => compact.text(),
             Self::Mips(Some(instruction), _, variant) => instruction.text(variant.names()),
@@ -825,6 +837,12 @@ pub(crate) enum InstructionDecoder<'a> {
         ip: u64,
         position: usize,
         variant: crate::sparc::Variant,
+    },
+    Retro {
+        remaining: &'a [u8],
+        ip: u64,
+        position: usize,
+        cpu: crate::retro::Cpu,
     },
     Avr {
         remaining: &'a [u8],
@@ -974,6 +992,12 @@ impl<'a> InstructionDecoder<'a> {
                 position: 0,
                 variant,
             },
+            InstructionSet::Retro(cpu) => Self::Retro {
+                remaining: bytes,
+                ip,
+                position: 0,
+                cpu,
+            },
             InstructionSet::Avr => Self::Avr {
                 remaining: bytes,
                 ip,
@@ -1034,7 +1058,9 @@ impl<'a> InstructionDecoder<'a> {
         bytes: &'a [u8],
         ip: u64,
     ) -> Self {
-        let profile = if image.info.format == "elf" {
+        let profile = if image.uses_raw_arm32_decoder() {
+            DecodeProfile::Raw
+        } else if image.info.format == "elf" {
             DecodeProfile::Hints
         } else {
             DecodeProfile::Parallel
@@ -1057,6 +1083,7 @@ impl<'a> InstructionDecoder<'a> {
             | Self::Power { remaining, .. }
             | Self::Sparc { remaining, .. }
             | Self::Avr { remaining, .. }
+            | Self::Retro { remaining, .. }
             | Self::Xtensa { remaining, .. }
             | Self::M68k { remaining, .. } => !remaining.is_empty(),
             Self::Mips64 { remaining, .. } => !remaining.is_empty(),
@@ -1074,6 +1101,7 @@ impl<'a> InstructionDecoder<'a> {
             | Self::Power { position, .. }
             | Self::Sparc { position, .. }
             | Self::Avr { position, .. }
+            | Self::Retro { position, .. }
             | Self::Xtensa { position, .. }
             | Self::M68k { position, .. } => *position,
             Self::Mips64 { position, .. } => *position,
@@ -1091,6 +1119,7 @@ impl<'a> InstructionDecoder<'a> {
             | Self::Power { ip, .. }
             | Self::Sparc { ip, .. }
             | Self::Avr { ip, .. }
+            | Self::Retro { ip, .. }
             | Self::Xtensa { ip, .. }
             | Self::M68k { ip, .. } => *ip,
             Self::Mips64 { ip, .. } => *ip,
@@ -1212,6 +1241,19 @@ impl<'a> InstructionDecoder<'a> {
                 *position += len;
                 *ip = compact.next_ip(*ip);
                 DecodedInstruction::Avr(compact)
+            }
+            Self::Retro {
+                remaining,
+                ip,
+                position,
+                cpu,
+            } => {
+                let compact = crate::retro::Compact::decode(*cpu, *ip, remaining);
+                let len = usize::from(compact.len).min(remaining.len());
+                *remaining = &remaining[len..];
+                *position += len;
+                *ip = compact.next_ip(*ip);
+                DecodedInstruction::Retro(compact)
             }
             Self::Xtensa {
                 remaining,
@@ -1462,6 +1504,10 @@ mod mips_delay;
 mod noreturn_closure;
 mod own_names;
 mod pe32_handlers;
+mod pe_fh3;
+mod pe_fh4;
+pub use pe_fh4::PeFh4Test;
+mod pe_scope;
 mod pe_seh;
 mod slot_targets;
 mod sparc_delay;
@@ -1477,6 +1523,11 @@ pub(crate) use macho_cleanup::{MACHO_DETACHED_WARNING_PREFIX, MACHO_PAD_ENTRY_WA
 pub(crate) use mips_delay::{
     BEFORE_SLOT as MIPS_BEFORE_SLOT, LOCAL_CALL as MIPS_LOCAL_CALL, SLOT_END as MIPS_SLOT_END,
 };
+pub use pe_fh3::{
+    PeFh3CatchExit, PeFh3Evidence, PeFh3Handler, PeFh3IpState, PeFh3Outcome, PeFh3Scope,
+    PeFh3State, PeFh3TryBlock,
+};
+pub use pe_scope::{PeCAction, PeCFilter, PeCScopeEvidence, PeCScopeRow};
 #[cfg(test)]
 pub(crate) use pe_seh::HANDLER_KINDS_IN_CURRENT;
 pub(crate) use pe_seh::{CONTINUATION_ENTRY_WARNING, DETACHED_WARNING_PREFIX};
@@ -2290,6 +2341,9 @@ mod darwin_syscalls {
 }
 
 trait CodeSource {
+    fn dos_image(&self) -> Option<&Image> {
+        None
+    }
     fn is_executable_address(&self, address: u64) -> bool;
     fn read_code(&self, address: u64, max_len: usize) -> Result<Vec<u8>>;
 
@@ -2321,6 +2375,10 @@ trait CodeSource {
 
     fn arm32_location(&self, _address: u64) -> Option<ArmLocation> {
         None
+    }
+
+    fn uses_raw_arm32_decoder(&self) -> bool {
+        false
     }
 
     fn arm32_mode_boundary(&self, _address: u64) -> Option<u64> {
@@ -2358,6 +2416,9 @@ trait CodeSource {
 }
 
 impl CodeSource for Image {
+    fn dos_image(&self) -> Option<&Image> {
+        crate::dos::is_real_mode(&self.info.format).then_some(self)
+    }
     fn calls_function_behind(&self, isa: InstructionSet, bytes: &[u8], next: u64) -> bool {
         calls_function_behind(self, isa, bytes, next)
     }
@@ -2393,6 +2454,10 @@ impl CodeSource for Image {
 
     fn arm32_location(&self, address: u64) -> Option<ArmLocation> {
         self.arm32_location(address)
+    }
+
+    fn uses_raw_arm32_decoder(&self) -> bool {
+        Image::uses_raw_arm32_decoder(self)
     }
 
     fn arm32_mode_boundary(&self, address: u64) -> Option<u64> {
@@ -2601,6 +2666,9 @@ pub(crate) enum AnalysisProfile {
     /// `___stack_chk_fail` is bound. No function is analyzed under it: the store
     /// names the graphs apart (`store::MACHO_STACK_FAILURE_ANALYZER`).
     MachoStackFailure,
+    /// Like MachoStackFailure, but for newly prepared x86-64 plans
+    /// that also check segmented loads and finite table selectors.
+    SelectedMachoStackFailure,
     /// The same for a plan of sweep v88 from before that name, which goes on
     /// under the name it began with.
     PreMachoStackFailure,
@@ -2709,6 +2777,13 @@ pub(crate) enum AnalysisProfile {
     /// Identical to `Current` for every other format and architecture; the
     /// graphs keep the analyzer names they had.
     PreOutputs026,
+    /// The x86-64 graphs of 0.2.6 before checking segment overrides and
+    /// admitting sparse switch selectors. Retain its no-return closure.
+    /// On PE this is the last analyzer before open-ended relative tables.
+    PreSelectedX64,
+    /// The first marked ELF A64 plans used finite selector proofs,
+    /// before the cross-block proof for an invariant table address.
+    SelectedTables,
     /// `Current` as Mach-O arm64 sweeps from v110 to v147 (v117 and v147
     /// among them) and one-function commands before v148 saved it: the
     /// compact unwind index is read with strictly increasing function
@@ -2844,6 +2919,7 @@ impl AnalysisProfile {
                 | Self::PreXbeKernelImports
                 | Self::MachoEarlyStackFailure
                 | Self::MachoStackFailure
+                | Self::SelectedMachoStackFailure
                 | Self::PreMachoStackFailure
                 | Self::PrePeFh4Rethrows
                 | Self::PrePeUnwindInCode
@@ -2859,6 +2935,8 @@ impl AnalysisProfile {
                 | Self::PreArm32ApcsFrames
                 | Self::PreOutputs025
                 | Self::PreOutputs026
+                | Self::PreSelectedX64
+                | Self::SelectedTables
                 | Self::PreMachoUnwindRows
                 | Self::PreDarwinSyscalls
                 | Self::PreClampedTables
@@ -2890,6 +2968,7 @@ impl AnalysisProfile {
             | Self::PreXbeKernelImports
             | Self::MachoEarlyStackFailure
             | Self::MachoStackFailure
+            | Self::SelectedMachoStackFailure
             | Self::PreMachoStackFailure
             | Self::PrePeFh4Rethrows
             | Self::PrePeUnwindInCode
@@ -2905,6 +2984,8 @@ impl AnalysisProfile {
             | Self::PreArm32ApcsFrames
             | Self::PreOutputs025
             | Self::PreOutputs026
+            | Self::PreSelectedX64
+            | Self::SelectedTables
             | Self::PreMachoUnwindRows
             | Self::PreDarwinSyscalls
             | Self::PreClampedTables
@@ -2958,6 +3039,8 @@ impl AnalysisProfile {
             Self::Current
             | Self::PreOutputs025
             | Self::PreOutputs026
+            | Self::PreSelectedX64
+            | Self::SelectedTables
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
             | Self::PreUnguardedTables
@@ -3477,7 +3560,10 @@ fn analyze_function_for(
     // `PreOutputs025` and `PreOutputs026` are what `Current` was.
     if matches!(
         profile,
-        AnalysisProfile::Current | AnalysisProfile::PreOutputs025 | AnalysisProfile::PreOutputs026
+        AnalysisProfile::Current
+            | AnalysisProfile::PreOutputs025
+            | AnalysisProfile::PreOutputs026
+            | AnalysisProfile::SelectedTables
     ) && graph.format == "elf"
         && matches!(graph.architecture.as_str(), "aarch64" | "arm")
         && !image.elf_sweep_states_returns()
@@ -3496,12 +3582,33 @@ fn analyze_whole_function(
     inferred_arm_mode: Option<ArmMode>,
     code_only: bool,
 ) -> Result<FunctionGraph> {
+    // An unmarked AArch64 plan arrives as PreOutputs026 or earlier.
+    // An unmarked x86-64 plan with bit 89 keeps the no-return closure
+    // added in 0.2.6, but neither of the new dispatch rules.
+    let pe_x64_current = profile == AnalysisProfile::Current
+        && image.info.format == "pe"
+        && image.info.architecture == "x86_64";
+    let selected_tables = matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::SelectedTables
+    ) && takes_selected_tables(&image.info.format, &image.info.architecture);
+    // Earlier marked plans know only the finite selector proof. Test
+    // before normalising those profiles for the shared dispatch rules.
+    let hoisted_a64 = profile == AnalysisProfile::Current
+        && image.info.format == "elf"
+        && image.info.architecture == "aarch64";
+    let profile = match profile {
+        AnalysisProfile::PreSelectedX64 => AnalysisProfile::Current,
+        profile => profile,
+    };
     // Only `Current` itself has the rules of 0.2.6. Plans without semantic
     // bit 89 arrive as `PreOutputs026` or an earlier profile.
     let outputs_026 = profile == AnalysisProfile::Current
         && takes_outputs_026(&image.info.format, &image.info.architecture);
     let profile = match profile {
-        AnalysisProfile::PreOutputs026 => AnalysisProfile::Current,
+        AnalysisProfile::PreOutputs026 | AnalysisProfile::SelectedTables => {
+            AnalysisProfile::Current
+        }
         profile => profile,
     };
     // Only `Current` itself reads the ELF x86-64 tables no guard bounds
@@ -3771,6 +3878,9 @@ fn analyze_whole_function(
     // their graphs keep the tables they were made with.
     let unoptimized_dispatch = crate::jump_table::DispatchForms {
         clamped: clamped_tables,
+        selected: selected_tables,
+        pe_x64_current,
+        hoisted_a64,
         legacy_shifted_immediates,
         unguarded: intel_macho_tables
             || (unguarded_tables
@@ -3937,11 +4047,21 @@ pub(crate) fn dispatch_forms(
         shifted: intel_macho || matches!(profile, AnalysisProfile::Current) && (elf || pe),
         legacy_shifted_immediates: false,
         clamped: false,
+        selected: false,
+        pe_x64_current: false,
+        hoisted_a64: false,
         // Only `Current` itself reads them, decided before the profiles
         // that are `Current` here are reduced to it (`analyze_whole_function`).
         unguarded: false,
         macho: false,
     }
+}
+
+pub(crate) fn takes_selected_tables(format: &str, architecture: &str) -> bool {
+    matches!(
+        (format, architecture),
+        ("macho" | "elf" | "pe", "aarch64") | ("macho" | "elf", "x86_64")
+    )
 }
 
 /// Whether an analysis under `profile` reads the jump tables of `image`, a
@@ -4713,7 +4833,10 @@ fn analyze_function_as(
     if annotate_imports {
         annotate_pe_imports(image, &mut graph, isa);
     }
-    if image.info.format == crate::ne::FORMAT {
+    if matches!(
+        image.info.format.as_str(),
+        crate::ne::FORMAT | crate::dos::MZ
+    ) {
         annotate_ne_relocations(image, &mut graph);
     }
     if xbe_kernel_imports {
@@ -4731,8 +4854,9 @@ fn analyze_function_as(
     }
     // The analysis of a callee for its own summary (`callee_keeps`) records
     // none of its callees' summaries.
-    if function_bounds && !code_only && !callee_keeps::in_summary() {
-        annotate_callee_preserves(image, &mut graph, isa, record_preserved_writes);
+    let summarize_calls = function_bounds && !code_only && !callee_keeps::in_summary();
+    if summarize_calls && !unoptimized_dispatch.pe_x64_current {
+        annotate_callee_preserves(image, &mut graph, isa, record_preserved_writes, false);
     }
     if matches!(
         analysis_profile,
@@ -4760,6 +4884,7 @@ fn analyze_function_as(
             decode_profile,
             prove_fh4_rethrows,
             unwind_in_code,
+            unoptimized_dispatch.pe_x64_current,
         );
     } else if pe_exception_scopes && graph.format == "pe" && isa == InstructionSet::X86 {
         pe_seh::append(
@@ -4769,6 +4894,12 @@ fn analyze_function_as(
             verified_local_handlers,
             matches!(analysis_profile, AnalysisProfile::Current),
         );
+    }
+    // PE x64 includes the separately decoded catch routines in the
+    // bounded direct-call summary. No register or memory state is
+    // transported across the exception edge.
+    if summarize_calls && unoptimized_dispatch.pe_x64_current {
+        annotate_callee_preserves(image, &mut graph, isa, record_preserved_writes, true);
     }
     if recover_go_panic
         && isa == InstructionSet::Aarch64
@@ -4851,6 +4982,7 @@ fn annotate_callee_preserves(
     graph: &mut FunctionGraph,
     isa: InstructionSet,
     record_preserved_writes: bool,
+    pe_outputs: bool,
 ) {
     if !matches!(isa, InstructionSet::X86 | InstructionSet::Aarch64) {
         return;
@@ -4895,13 +5027,39 @@ fn annotate_callee_preserves(
         }
     }
     targets.extend(slot_calls.iter().map(|call| call.target));
-    if targets.is_empty() {
+    // The ordinary targets always get first choice of the budget.
+    let detached = || {
+        graph
+            .exception_cleanup
+            .iter()
+            .filter(|_| pe_outputs)
+            .flat_map(|cleanup| &cleanup.blocks)
+            .flat_map(|block| &block.instructions)
+    };
+    let mut additional = BTreeSet::new();
+    if pe_outputs && targets.len() < crate::callee_effects::MAX_SUMMARIZED_CALLEES {
+        for record in detached() {
+            if record.flow == "call"
+                && !record.successors.is_empty()
+                && let Some(target) = direct_record_target(isa, record)
+                && !targets.contains(&target)
+                && image.is_executable_address(target)
+            {
+                additional.insert(target);
+            }
+        }
+    }
+    if targets.is_empty() && additional.is_empty() {
         return;
     }
 
     // Only registers named by the caller can be read after a call. Flags
     // are implicit; they count even when no instruction spells their names.
-    let words = || instructions().flat_map(|record| callee_words(&record.text));
+    let words = || {
+        instructions()
+            .chain(detached())
+            .flat_map(|record| callee_words(&record.text))
+    };
     // The registers named, one bit each: the scan stops once all `every`
     // are named, as the rest of the text can name no other.
     let named_of = |register_of: fn(&[u8]) -> Option<u32>, every: u32| {
@@ -4951,11 +5109,26 @@ fn annotate_callee_preserves(
     let mut written = BTreeMap::new();
     let mut overwrites = BTreeMap::new();
     let key = crate::callee_effects::image_key(image);
+    let bases = pe_outputs.then(|| crate::jump_table::remap_call_bases(image, graph));
     for target in targets
         .into_iter()
+        .chain(additional)
         .take(crate::callee_effects::MAX_SUMMARIZED_CALLEES)
     {
-        let summary = crate::callee_effects::summarize(image, key, target);
+        let mut summary = if pe_outputs {
+            crate::callee_effects::summarize_pe_outputs(image, key, target)
+        } else {
+            crate::callee_effects::summarize(image, key, target)
+        };
+        if let Some(extra) = bases.as_ref().and_then(|bases| bases.get(&target)) {
+            for &root in extra {
+                if !summary.kept.contains(&root)
+                    && !summary.written.iter().any(|written| written == root)
+                {
+                    summary.kept.push(root);
+                }
+            }
+        }
         // A callee with nothing to list is left out, as the warnings leave
         // out an empty list.
         let kept_named: Vec<String> = summary
@@ -5469,6 +5642,19 @@ fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
         for record in &mut block.instructions {
             // A far call (`9a`) or far jump (`ea`) with its inline 4-byte
             // pointer: the pointer begins one byte into the instruction.
+            let dos = image.info.format == crate::dos::MZ;
+            if dos
+                && let [0xb8..=0xbf, lo, hi] = record.bytes.as_slice()
+                && image.dos_segment_word(record.address, 3) == Some(record.address + 1)
+            {
+                let target = crate::ne::NeRelocation::Internal {
+                    address: crate::dos::address(u16::from_le_bytes([*lo, *hi]), 0),
+                };
+                let mut relocation = ne_relocation_transfer(record.address + 1, &target);
+                relocation.target.table = crate::pe_metadata::PeImportTable::DosSegment;
+                record.pe_import = Some(Box::new(relocation));
+                continue;
+            }
             let bytes = record.bytes.as_str();
             if record.size != 5 || !(bytes.starts_with("9a") || bytes.starts_with("ea")) {
                 continue;
@@ -5477,7 +5663,11 @@ fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
             let Some(target) = relocations.get(&pointer) else {
                 continue;
             };
-            record.pe_import = Some(Box::new(ne_relocation_transfer(pointer, target)));
+            let mut transfer = ne_relocation_transfer(pointer, target);
+            if dos {
+                transfer.target.table = crate::pe_metadata::PeImportTable::DosFarPointer;
+            }
+            record.pe_import = Some(Box::new(transfer));
         }
     }
 }
@@ -5711,15 +5901,43 @@ fn refine(
             let proposed = analyze(&tables, &noreturn).ok().and_then(|candidate| {
                 let guards = tables
                     .iter()
-                    .map(|table| verified_dispatch(&candidate, table, true, reentry_image))
+                    .map(|table| {
+                        let shared = crate::jump_table::shared_pe_dispatch(
+                            image,
+                            &candidate,
+                            table,
+                            unoptimized_dispatch,
+                        );
+                        if let Some(guards) = verified_dispatch(
+                            &candidate,
+                            shared.as_ref().unwrap_or(table),
+                            true,
+                            reentry_image,
+                        ) {
+                            return Some((guards, shared));
+                        }
+                        let recovered = crate::jump_table::refreshed_pe_prefix(&candidate, table)?;
+                        let guards =
+                            verified_dispatch(&candidate, &recovered, true, reentry_image)?;
+                        Some((guards, Some(recovered)))
+                    })
                     .collect::<Option<Vec<_>>>()?;
                 Some((candidate, guards))
             });
             if let Some((candidate, guards)) = proposed {
-                for (table, guards) in tables.iter_mut().zip(guards) {
+                let mut refresh = false;
+                for (table, (guards, replacement)) in tables.iter_mut().zip(guards) {
+                    if let Some(recovered) = replacement {
+                        *table = recovered;
+                        refresh = true;
+                    }
                     table.evidence.reentry_guards = guards;
                 }
-                graph = candidate;
+                graph = if refresh {
+                    analyze(&tables, &noreturn)?
+                } else {
+                    candidate
+                };
                 changed = true;
             } else {
                 tables.pop();
@@ -5761,19 +5979,60 @@ fn refine(
     // unresolved. A kept table takes the assumptions of its recovery on the
     // final graph (a path through a call may now lead to the dispatch).
     let mut settled = tables.is_empty();
+    let mut retry_after_tail = unoptimized_dispatch.pe_x64_current;
     for _ in 0..=MAX_FUNCTION_TABLES + 1 {
         if settled {
             break;
         }
-        let current = infer_dispatches(
-            image,
-            &graph,
-            analysis_profile,
-            go.is_some(),
-            pe_unwind,
-            unoptimized_dispatch,
-            true,
-        );
+        let read_tables = |candidate: &FunctionGraph| {
+            infer_dispatches(
+                image,
+                candidate,
+                analysis_profile,
+                go.is_some(),
+                pe_unwind,
+                unoptimized_dispatch,
+                true,
+            )
+        };
+        let mut current = read_tables(&graph);
+        // A direct call in a newly reached case can also name a function
+        // previously traversed via a tail jump. An unknown transfer in
+        // that *other* function invalidates the first mask proof. Retry
+        // once with the normal tail boundary, only for a declared start
+        // at the restored caller frame. All original tables must survive.
+        if retry_after_tail
+            && tables.iter().any(|table| {
+                table.evidence.default_address.is_none()
+                    && table.evidence.encoding == "x86_64_rip_relative_i32"
+                    && current.iter().any(|candidate| {
+                        candidate.jump_address == table.jump_address
+                            && candidate.evidence.encoding == crate::jump_table::PE_PREFIX
+                            && candidate.evidence.entries == table.evidence.entries
+                    })
+            })
+        {
+            retry_after_tail = false;
+            let mut endings = noreturn.clone();
+            endings.extend(
+                tail_jumps(image, &graph, isa)
+                    .into_iter()
+                    .filter(|(_, note)| note.ends_with(DECLARED_START)),
+            );
+            if endings.len() > noreturn.len()
+                && let Ok(shorter) = analyze(&tables, &endings)
+            {
+                let checked = read_tables(&shorter);
+                if tables
+                    .iter()
+                    .all(|old| checked.iter().any(|again| same_dispatch(again, old)))
+                {
+                    graph = shorter;
+                    noreturn = endings;
+                    current = checked;
+                }
+            }
+        }
         let mut changed = false;
         tables.retain_mut(|table| {
             // A case of an i386 table may lead back to its jump through a
@@ -6467,6 +6726,11 @@ fn infer_dispatches(
     let bounded_dispatch =
         has_go_table && (extended || matches!(profile, AnalysisProfile::PreExtendedDispatch));
     match (image.info.format.as_str(), image.info.architecture.as_str()) {
+        (crate::dos::MZ | crate::dos::COM, crate::ne::ARCHITECTURE)
+            if profile == AnalysisProfile::Current =>
+        {
+            crate::dos::switches::infer_all(image, graph)
+        }
         ("elf" | "pe" | "macho", "x86_64") => {
             use crate::jump_table::PeSwitchProfile;
             let pe_profile = match profile {
@@ -6485,7 +6749,12 @@ fn infer_dispatches(
             )
         }
         ("elf" | "macho" | "pe", "aarch64") => {
-            let mut tables = crate::aarch64_jump_table::infer_all(image, graph, bounded_dispatch);
+            let mut tables = crate::aarch64_jump_table::infer_all(
+                image,
+                graph,
+                bounded_dispatch,
+                unoptimized_dispatch.hoisted_a64,
+            );
             if bounded_dispatch {
                 tables.extend(crate::aarch64_jump_table::infer_bounded_absolute(
                     image, graph, extended,
@@ -6500,6 +6769,14 @@ fn infer_dispatches(
                         tables.push(dispatch);
                     }
                 }
+            }
+            if unoptimized_dispatch.selected {
+                crate::aarch64_jump_table::infer_selected(
+                    image,
+                    graph,
+                    &mut tables,
+                    MAX_SELECTION_ATTEMPTS,
+                );
             }
             tables
         }
@@ -6530,10 +6807,9 @@ fn same_dispatch(a: &crate::jump_table::Dispatch, b: &crate::jump_table::Dispatc
         && x.index_remap == y.index_remap
         && x.selector_proof == y.selector_proof
         && x.entries.len() == y.entries.len()
-        && x.entries
-            .iter()
-            .zip(&y.entries)
-            .all(|(p, q)| p.target_address == q.target_address && p.bytes == q.bytes)
+        && x.entries.iter().zip(&y.entries).all(|(p, q)| {
+            p.index == q.index && p.target_address == q.target_address && p.bytes == q.bytes
+        })
 }
 
 fn record_bytes<'a>(record: &InstructionRecord, buffer: &'a mut [u8; 15]) -> Option<&'a [u8]> {
@@ -7514,6 +7790,7 @@ fn after_call(
             | InstructionSet::Riscv(_)
             | InstructionSet::Sparc(_)
             | InstructionSet::Avr
+            | InstructionSet::Retro(_)
             | InstructionSet::Xtensa
             | InstructionSet::Mips(_)
             | InstructionSet::M68k(_) => {
@@ -7922,7 +8199,7 @@ fn examine_no_return(
                     | InstructionSet::Cell(_)
                     | InstructionSet::Sparc(_) => false,
                     // `break` stops the core only under a debugger.
-                    InstructionSet::Avr => false,
+                    InstructionSet::Avr | InstructionSet::Retro(_) => false,
                     // `ill` and `ill.n` (illegal by definition).
                     InstructionSet::Xtensa => {
                         matches!(&*record.bytes.as_str(), "000000" | "6df0")
@@ -8107,6 +8384,18 @@ fn verified_dispatch(
     relaxed: bool,
     reentry_image: Option<(&Image, PeUnwindRule)>,
 ) -> Option<Vec<crate::jump_table::ReentryGuardEvidence>> {
+    verified_dispatch_with_joins(graph, dispatch, relaxed, reentry_image, &|_| false)
+}
+
+// The PE continuation traversal stops at each known ordinary instruction.
+// Only such verified boundaries may be accepted as external successors.
+fn verified_dispatch_with_joins(
+    graph: &FunctionGraph,
+    dispatch: &crate::jump_table::Dispatch,
+    relaxed: bool,
+    reentry_image: Option<(&Image, PeUnwindRule)>,
+    join: &dyn Fn(u64) -> bool,
+) -> Option<Vec<crate::jump_table::ReentryGuardEvidence>> {
     let acceptable = graph.status == AnalysisStatus::Complete
         || (relaxed
             && graph.warnings.iter().all(|warning| {
@@ -8126,17 +8415,34 @@ fn verified_dispatch(
             .binary_search_by_key(&address, |block| block.start)
             .is_ok()
     };
-    let jump = graph
+    let (owner_block, jump) = graph
         .blocks
         .iter()
-        .filter_map(|block| block.instructions.last())
-        .find(|record| record.address == dispatch.jump_address && record.jump_table.is_some())?;
+        .filter_map(|block| Some((block, block.instructions.last()?)))
+        .find(|(_, record)| {
+            record.address == dispatch.jump_address && record.jump_table.is_some()
+        })?;
+    // Recheck the actual addresses after following the proposed rows. One
+    // destination can have turned out to be in the middle of another case.
+    if dispatch.evidence.encoding == crate::jump_table::PE_PREFIX
+        && !crate::jump_table::check_pe_prefix(graph, owner_block, jump, &dispatch.evidence)
+    {
+        return None;
+    }
     let end = jump.address.checked_add(u64::from(jump.size))?;
     let protected = dispatch.protected_start..end;
     let alternate_entry = dispatch
         .evidence
         .alternate_guard_address
         .and_then(|alternate| {
+            // The PE reader validates both conditional branches, including
+            // distinct continuations for the two out-of-range paths.
+            if reentry_image.is_some()
+                && (dispatch.evidence.index_remap.is_some()
+                    || dispatch.evidence.encoding == "x86_64_rip_relative_i32")
+            {
+                return crate::jump_table::shared_entry(graph, &dispatch.evidence);
+            }
             let primary_guard = graph
                 .blocks
                 .iter()
@@ -8154,16 +8460,35 @@ fn verified_dispatch(
     {
         return None;
     }
-    let mut reentries = Vec::new();
+    let rounded = dispatch.evidence.encoding == crate::jump_table::PE_ROUNDED
+        && dispatch.evidence.alternate_guard_address.is_some();
+    let mut reentries = if rounded {
+        // Inclusive shortcuts jump directly into a shared vector tail.
+        // Recompute every bound and the base on the expanded graph.
+        reentry_image?;
+        crate::jump_table::check_shared_rounded(graph, owner_block, jump, &dispatch.evidence)?;
+        dispatch.evidence.reentry_guards.clone()
+    } else {
+        Vec::new()
+    };
     let mut owner = None;
     for block in &graph.blocks {
-        if !block.successors.iter().copied().all(is_block_start) {
+        if !block
+            .successors
+            .iter()
+            .copied()
+            .all(|ip| is_block_start(ip) || join(ip))
+        {
             return None;
         }
         for record in &block.instructions {
             for &target in &record.successors {
                 if !protected.contains(&target)
                     || alternate_entry == Some((record.address, target))
+                    || (rounded
+                        && reentries.iter().any(|edge| {
+                            edge.guard_address == record.address && edge.reentry_address == target
+                        }))
                     || ((record.address == graph.entry
                         || record.address == dispatch.compare_address
                         || crate::i386_jump_table::starts_range(dispatch, record.address)
@@ -8705,6 +9030,7 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
     let mut calls = BTreeMap::<u64, u64>::new();
     let mut warnings = Vec::new();
     let mut partial = false;
+    let mut reported_dos_emu = false;
     // Linux system calls ended as calls that do not return.
     let mut linux_exit_calls = Vec::new();
     // Darwin `exit` system calls ended as calls that do not return.
@@ -8748,6 +9074,7 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                 | AnalysisProfile::PreArm32Parallel
         );
     let arm32_profile = match profile {
+        _ if source.uses_raw_arm32_decoder() => DecodeProfile::Raw,
         // A frame return is trusted where the function's own frame push
         // is in sight (`arm32_apcs`).
         AnalysisProfile::Current | AnalysisProfile::PreAarch64CalleeWrites
@@ -8809,6 +9136,8 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
 
         let mut cursor = start;
         let mut thumb_it = ThumbItState::default();
+        let dos = source.dos_image();
+        let mut services = crate::dos::Services::default();
         // Where the next record above this path begins, once one below the
         // highest was looked for. The path itself adds none behind it.
         let mut free_until = 0;
@@ -8974,7 +9303,15 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                 }
 
                 let instruction = decoder.decode();
-                let length = instruction.len();
+                let emulated = if let (Some(image), InstructionDecoder::X86(cpu)) =
+                    (dos, &mut decoder)
+                    && bytes.get(position) == Some(&0xcd)
+                {
+                    crate::dos::Emulated::consume(image, cpu, bytes, position, current)
+                } else {
+                    None
+                };
+                let length = emulated.map_or_else(|| instruction.len(), |e| e.size);
                 if length == 0 || position + length > bytes.len() {
                     partial = true;
                     push_warning(&mut warnings, format!("decoder stopped at 0x{current:x}"));
@@ -9006,14 +9343,37 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                     stop_path = true;
                     break;
                 }
-                let next = instruction.next_ip(current);
+                let next = if emulated.is_some() {
+                    decoder.ip()
+                } else {
+                    instruction.next_ip(current)
+                };
                 let source_bytes = &bytes[position..position + length];
-                let original_flow =
-                    if is_power && source.calls_function_behind(isa, source_bytes, next) {
-                        Some(FlowControl::Call)
-                    } else {
-                        instruction.flow()
-                    };
+                let interrupt = if let Some(emu) = emulated {
+                    partial = true;
+                    if !reported_dos_emu {
+                        reported_dos_emu = true;
+                        push_warning(&mut warnings, crate::dos::view::WARNING.to_owned());
+                    }
+                    services.step(&emu.instruction, current)
+                } else if let (Some(im), DecodedInstruction::X86(insn)) = (dos, &instruction) {
+                    services.observe(im, insn, current)
+                } else {
+                    None
+                };
+                let far = || {
+                    dos.filter(|_| matches!(source_bytes, [0x9a | 0xea, _, _, _, _]))
+                        .and_then(|image| image.dos_far_target(current))
+                };
+                let original_flow = if emulated.is_some()
+                    || interrupt.is_some_and(crate::dos::Interrupt::resumes)
+                {
+                    Some(FlowControl::Next)
+                } else if is_power && source.calls_function_behind(isa, source_bytes, next) {
+                    Some(FlowControl::Call)
+                } else {
+                    instruction.flow()
+                };
                 let (slot, flow, it_start, invalid_it) = if enable_thumb_it || gba_mode.is_some() {
                     let original_flow = match gba_mode {
                         Some(mode) => original_flow
@@ -9131,7 +9491,7 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                             "next"
                         }
                         FlowControl::Call => {
-                            let target = instruction.direct_target(current);
+                            let target = instruction.direct_target(current).or_else(far);
                             if let Some(target) = target {
                                 calls.insert(current, target);
                                 if let Some(mode) = instruction.arm_target_mode()
@@ -9214,7 +9574,10 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                         }
                         FlowControl::UnconditionalBranch => {
                             let switched_to = switched.map(|(target, _)| target);
-                            if let Some(target) = instruction.direct_target(current).or(switched_to)
+                            if let Some(target) = instruction
+                                .direct_target(current)
+                                .or(switched_to)
+                                .or_else(far)
                             {
                                 successors.push(target);
                             } else {
@@ -9263,6 +9626,15 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                                 );
                                 successors.sort_unstable();
                                 successors.dedup();
+                                if dispatch.evidence.encoding == crate::jump_table::PE_PREFIX {
+                                    partial = true;
+                                    push_warning(
+                                        &mut warnings,
+                                        format!(
+                                            "unresolved indirect branch at 0x{current:x} outside the verified table prefix"
+                                        ),
+                                    );
+                                }
                                 jump_table = Some(Box::new(dispatch.evidence.clone()));
                             } else if let Some(target) =
                                 register_branches::target::<RENDER_TEXT>(current)
@@ -9432,10 +9804,17 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                         }
                         FlowControl::Interrupt | FlowControl::Exception => {
                             partial = true;
-                            push_warning(
-                                &mut warnings,
-                                format!("interrupt or exception at 0x{current:x}"),
-                            );
+                            let mut warning = format!("interrupt or exception at 0x{current:x}");
+                            if let Some(int) = interrupt
+                                && let Some(hint) = crate::dos::interrupt_hint(
+                                    int.vector,
+                                    &bytes[position + length..],
+                                )
+                            {
+                                warning.push_str(", ");
+                                warning.push_str(&hint);
+                            }
+                            push_warning(&mut warnings, warning);
                             stop = true;
                             "trap"
                         }
@@ -9496,7 +9875,11 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                     address: current,
                     size: length as u32,
                     bytes: RecordBytes::new(source_bytes),
-                    text: if RENDER_TEXT && (!DEFER_TEXT || original_flow.is_none()) {
+                    text: if RENDER_TEXT && let Some(emu) = emulated {
+                        let implied = DecodedInstruction::X86(emu.instruction)
+                            .text_with(&mut formatter, &mut text_scratch);
+                        format!("int {:#x} ; assumed x87 {implied}", emu.vector)
+                    } else if RENDER_TEXT && (!DEFER_TEXT || original_flow.is_none()) {
                         instruction.text_with(&mut formatter, &mut text_scratch)
                     } else {
                         String::new()
@@ -10354,6 +10737,16 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// of stored and derived artifacts that need a real graph.
 #[cfg(test)]
 pub(crate) fn test_x64_graph(bytes: &[u8], base: u64, entry: u64) -> FunctionGraph {
+    test_x64_graph_with_limit(bytes, base, entry, 64)
+}
+
+#[cfg(test)]
+pub(crate) fn test_x64_graph_with_limit(
+    bytes: &[u8],
+    base: u64,
+    entry: u64,
+    max_instructions: usize,
+) -> FunctionGraph {
     struct Bytes(Vec<u8>, u64);
 
     impl CodeSource for Bytes {
@@ -10371,7 +10764,7 @@ pub(crate) fn test_x64_graph(bytes: &[u8], base: u64, entry: u64) -> FunctionGra
         &Bytes(bytes.to_vec(), base),
         entry,
         Limits {
-            max_instructions: 64,
+            max_instructions,
             max_blocks: 16,
         },
         InstructionSet::X86,

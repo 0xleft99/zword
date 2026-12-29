@@ -6,8 +6,9 @@ use crate::dex::{self, DalvikReferences, DexDefinedMethod, DexMethodId, DexName,
 use object::read::elf::{FileHeader, ProgramHeader, SectionHeader, Sym};
 use object::{LittleEndian, ReadRef, elf};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 
-const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ELF_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TABLE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SECTIONS: u16 = 4096;
 const MAX_SEGMENTS: u16 = 1024;
@@ -59,6 +60,9 @@ pub struct DeclaredSignature {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoaderEvidence {
     pub method_index: u32,
+    /// Version 1 retained the initializer index without its checked prototype.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initializer: Option<DexMethodId>,
     pub library: String,
     pub code_file_offset: usize,
     pub code_bytes: Vec<u8>,
@@ -70,7 +74,11 @@ pub struct LoaderEvidence {
 pub struct NativeCandidate {
     pub abi: String,
     pub symbol: String,
+    /// Code address normalized for the native analysis entry.
     pub address: String,
+    /// Original ELF value when ARM bit zero selects Thumb at the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_value: Option<String>,
     pub size: u64,
     pub symbol_file_offset: u64,
     pub symbol_name_file_offset: u64,
@@ -91,49 +99,116 @@ fn failed(reason: &'static str) -> Refusal {
 /// Build evidence from the selected, already verified DEX and ELF bytes.
 /// The caller authenticates archive origins and ensures both members share
 /// the same parent. A complete result does not select a runtime implementation.
-pub fn build(dex_bytes: &[u8], elf_bytes: &[u8], input: BindingInput<'_>) -> BindingEvidence {
-    let mut evidence = BindingEvidence {
-        status: BindingStatus::Complete,
+pub fn build<'a>(
+    dex_bytes: impl Into<dex::DexBytes<'a>>,
+    elf_bytes: &[u8],
+    input: BindingInput<'_>,
+) -> BindingEvidence {
+    if elf_bytes.len() > MAX_ELF_BYTES {
+        return unbound().refused(unsupported("selected JNI input exceeds the byte budget"));
+    }
+    prepare(
+        dex_bytes.into(),
+        input.dex_member,
+        input.class_index,
+        input.method_index,
+    )
+    .bind(elf_bytes, input.elf_member)
+}
+
+fn unbound() -> BindingEvidence {
+    BindingEvidence {
+        status: BindingStatus::Unsupported,
         diagnostic: None,
         runtime_resolution: RuntimeResolution::Unknown,
         declaration: None,
         loader: None,
         candidate: None,
         android_ioctl: None,
-    };
-    if let Err(Refusal(status, reason)) = build_selected(dex_bytes, elf_bytes, input, &mut evidence)
-    {
-        evidence.status = status;
-        evidence.diagnostic = Some(reason.into());
     }
-    evidence
+}
+
+impl BindingEvidence {
+    fn refused(mut self, Refusal(status, reason): Refusal) -> Self {
+        self.status = status;
+        self.diagnostic = Some(reason.into());
+        self
+    }
+}
+
+/// One checked declaration may have an export in several ABI libraries.
+/// Only a matched ELF export can promote the evidence to complete.
+pub(crate) struct Prepared {
+    pub(crate) evidence: BindingEvidence,
+    names: Option<ExportNames>,
+}
+
+impl Prepared {
+    pub(crate) fn bind(&self, elf_bytes: &[u8], member: &str) -> BindingEvidence {
+        let mut evidence = self.evidence.clone();
+        let (Some(names), Some(loader)) = (&self.names, &evidence.loader) else {
+            return evidence;
+        };
+        if elf_bytes.len() > MAX_ELF_BYTES {
+            return evidence.refused(unsupported("selected JNI input exceeds the byte budget"));
+        }
+        let found = selected_abi(member, &loader.library)
+            .and_then(|(abi, machine)| export_at(elf_bytes, abi, machine, names.clone()));
+        match found {
+            Ok(candidate) => {
+                evidence.android_ioctl = android_jni_ioctl::prove(elf_bytes, &candidate);
+                evidence.candidate = Some(candidate);
+                evidence.status = BindingStatus::Complete;
+                evidence
+            }
+            Err(reason) => evidence.refused(reason),
+        }
+    }
+}
+
+pub(crate) fn prepare(
+    dex_bytes: dex::DexBytes<'_>,
+    dex_member: &str,
+    class_index: usize,
+    method_index: u32,
+) -> Prepared {
+    let mut evidence = unbound();
+    match build_selected(
+        dex_bytes,
+        dex_member,
+        class_index,
+        method_index,
+        &mut evidence,
+    ) {
+        Ok(names) => Prepared {
+            evidence,
+            names: Some(names),
+        },
+        Err(reason) => Prepared {
+            evidence: evidence.refused(reason),
+            names: None,
+        },
+    }
 }
 
 fn canonical_dex_member(member: &str) -> bool {
-    member == "classes.dex"
-        || member
-            .strip_prefix("classes")
-            .and_then(|suffix| suffix.strip_suffix(".dex"))
-            .is_some_and(|number| {
-                !number.starts_with('0')
-                    && number.bytes().all(|byte| byte.is_ascii_digit())
-                    && number.parse::<u32>().is_ok_and(|value| value >= 2)
-            })
+    crate::artifact::apk_dex_ordinal(member).is_some()
 }
 
 fn build_selected(
-    dex_bytes: &[u8],
-    elf_bytes: &[u8],
-    input: BindingInput<'_>,
+    dex_bytes: dex::DexBytes<'_>,
+    dex_member: &str,
+    class_index: usize,
+    method_index: u32,
     evidence: &mut BindingEvidence,
-) -> Result<(), Refusal> {
-    if dex_bytes.len() > MAX_INPUT_BYTES || elf_bytes.len() > MAX_INPUT_BYTES {
+) -> Result<ExportNames, Refusal> {
+    if dex_bytes.len() as u64 > dex::FORMAT_BYTES {
         return Err(unsupported("selected JNI input exceeds the byte budget"));
     }
-    if !canonical_dex_member(input.dex_member) {
+    if !canonical_dex_member(dex_member) {
         return Err(unsupported("expected a canonical root classes*.dex member"));
     }
-    let class = dex::jni_class_methods(dex_bytes, input.class_index, input.method_index).map_err(
+    let class = dex::jni_class_methods(dex_bytes, class_index, method_index).map_err(
         |(status, issue)| match status {
             DexStatus::Unsupported => unsupported(issue.message),
             _ => failed(issue.message),
@@ -152,18 +227,22 @@ fn build_selected(
         ));
     }
 
-    let refs = DalvikReferences::parse(dex_bytes).map_err(failed)?;
-    refs.method(input.method_index, chosen.encoded_method_offset)
+    let refs =
+        DalvikReferences::at_header(dex_bytes, chosen.method.dex_header_offset).map_err(failed)?;
+    refs.method(method_index, chosen.encoded_method_offset)
         .map_err(failed)?;
-    let declaration = declared_signature(input.class_index, class.class_def_offset, chosen)?;
+    let declaration = declared_signature(class_index, class.class_def_offset, chosen)?;
     let method_name = &chosen.method.name.value;
     let class_name = &chosen.method.class_descriptor.value;
     evidence.declaration = Some(declaration);
-    let symbol = named_export(class_name, method_name)
+    let short = named_export(class_name, method_name)
         .ok_or_else(|| unsupported("unsupported JNI class or method spelling"))?;
-    if class.overloaded {
-        return Err(unsupported("overloaded JNI short name is ambiguous"));
-    }
+    let long = long_export(&short, &chosen.method);
+    let names = ExportNames {
+        short,
+        long,
+        overloaded: class.overloaded,
+    };
 
     if class.multiple_initializers {
         return Err(unsupported("multiple class initializers are ambiguous"));
@@ -172,17 +251,14 @@ fn build_selected(
         .initializer
         .as_ref()
         .ok_or_else(|| unsupported("class lacks a direct constant library initializer"))?;
-    let loader = constant_loader(dex_bytes, &refs, input.class_index, initializer)?;
-    let abi = selected_abi(input.elf_member, &loader.library);
+    let loader = constant_loader(dex_bytes, &refs, class_index, initializer)?;
     evidence.loader = Some(loader);
-    let (abi, machine) = abi?;
-    let candidate = export_at(elf_bytes, abi, machine, symbol)?;
-    evidence.android_ioctl = android_jni_ioctl::prove(elf_bytes, &candidate);
-    evidence.candidate = Some(candidate);
-    Ok(())
+    Ok(names)
 }
 
-fn jni_primitive(descriptor: &str) -> Option<&'static str> {
+/// The caller verifies the descriptors and shorty in the declaring pool.
+/// Nested arrays are arrays of references, including int[][] and byte[][].
+pub(crate) fn jni_type(descriptor: &str) -> Option<&'static str> {
     match descriptor {
         "V" => Some("void"),
         "Z" => Some("jboolean"),
@@ -193,6 +269,19 @@ fn jni_primitive(descriptor: &str) -> Option<&'static str> {
         "J" => Some("jlong"),
         "F" => Some("jfloat"),
         "D" => Some("jdouble"),
+        "[Z" => Some("jbooleanArray"),
+        "[B" => Some("jbyteArray"),
+        "[C" => Some("jcharArray"),
+        "[S" => Some("jshortArray"),
+        "[I" => Some("jintArray"),
+        "[J" => Some("jlongArray"),
+        "[F" => Some("jfloatArray"),
+        "[D" => Some("jdoubleArray"),
+        "Ljava/lang/String;" => Some("jstring"),
+        "Ljava/lang/Class;" => Some("jclass"),
+        "Ljava/lang/Throwable;" => Some("jthrowable"),
+        value if value.starts_with('L') && value.ends_with(';') => Some("jobject"),
+        value if value.starts_with("[L") || value.starts_with("[[") => Some("jobjectArray"),
         _ => None,
     }
 }
@@ -215,8 +304,8 @@ fn declared_signature(
     {
         return Err(unsupported("incomplete DEX prototype or name"));
     }
-    let ret = jni_primitive(&id.return_descriptor.value)
-        .ok_or_else(|| unsupported("selected JNI proof supports primitive types"))?;
+    let ret = jni_type(&id.return_descriptor.value)
+        .ok_or_else(|| unsupported("unrecognized JNI return type"))?;
     let mut parameters = vec!["JNIEnv*"];
     parameters.push(if method.access_flags & 8 != 0 {
         "jclass"
@@ -226,9 +315,9 @@ fn declared_signature(
     let mut prototype = String::from("(");
     for parameter in &id.parameter_types {
         let descriptor = &parameter.descriptor.value;
-        let kind = jni_primitive(descriptor)
+        let kind = jni_type(descriptor)
             .filter(|_| descriptor != "V")
-            .ok_or_else(|| unsupported("selected JNI proof supports primitive argument types"))?;
+            .ok_or_else(|| unsupported("unrecognized JNI parameter type"))?;
         prototype.push_str(descriptor);
         parameters.push(kind);
     }
@@ -244,41 +333,72 @@ fn declared_signature(
     })
 }
 
+#[derive(Clone)]
+struct ExportNames {
+    short: String,
+    long: Option<String>,
+    overloaded: bool,
+}
+
+// JNI names are escaped per UTF-16 code unit. Do not admit an unescaped
+// leading digit 0..3 where it could be taken as part of an escape.
+fn escape_into(export: &mut String, name: &str) -> Option<()> {
+    let mut after_separator = true;
+    for unit in name.encode_utf16() {
+        match unit {
+            0x30..=0x33 if after_separator => return None,
+            0x30..=0x39 | 0x41..=0x5a | 0x61..=0x7a => export.push(char::from(unit as u8)),
+            0x2f => export.push('_'),
+            0x5f => export.push_str("_1"),
+            0x3b => export.push_str("_2"),
+            0x5b => export.push_str("_3"),
+            _ => write!(export, "_0{unit:04x}").ok()?,
+        }
+        if export.len() > 512 {
+            return None;
+        }
+        after_separator = unit == 0x2f;
+    }
+    Some(())
+}
+
 fn named_export(class: &str, method: &str) -> Option<String> {
     let class = class.strip_prefix('L')?.strip_suffix(';')?;
-    let identifiable = |name: &str| {
-        name.as_bytes()
-            .first()
-            .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$'))
-    };
-    if !identifiable(method) || !class.split('/').all(identifiable) || method.contains('/') {
+    if class.split('/').any(str::is_empty)
+        || method.is_empty()
+        || method.contains(['/', ';', '[', '.', '<', '>', '\0'])
+    {
         return None;
     }
-    let mut export = String::from("Java_");
-    for (i, part) in [class, method].into_iter().enumerate() {
-        if i != 0 {
-            export.push('_');
-        }
-        for byte in part.bytes() {
-            match byte {
-                b'/' => export.push('_'),
-                b'_' => export.push_str("_1"),
-                b'$' => export.push_str("_00024"),
-                byte if byte.is_ascii_alphanumeric() => export.push(char::from(byte)),
-                _ => return None,
-            }
-        }
+    let mut name = String::from("Java_");
+    escape_into(&mut name, class)?;
+    name.push('_');
+    escape_into(&mut name, method)?;
+    Some(name)
+}
+
+fn long_export(short: &str, id: &DexMethodId) -> Option<String> {
+    let mut name = format!("{short}__");
+    for parameter in &id.parameter_types {
+        escape_into(&mut name, &parameter.descriptor.value)?;
     }
-    (export.len() <= 512).then_some(export)
+    (name.len() <= 512).then_some(name)
 }
 
 fn constant_loader(
-    bytes: &[u8],
+    bytes: dex::DexBytes<'_>,
     refs: &DalvikReferences<'_>,
     class: usize,
     initializer: &DexDefinedMethod,
 ) -> Result<LoaderEvidence, Refusal> {
     let m = &initializer.method;
+    refs.check_definition(m).map_err(|reason| {
+        if reason == dex::REFERENCE_BUDGET {
+            unsupported(reason)
+        } else {
+            failed(reason)
+        }
+    })?;
     if !matches!(initializer.kind, dex::DexMethodKind::Direct)
         || initializer.access_flags & 0x10008 != 0x10008
         || m.parameter_count != 0
@@ -320,10 +440,8 @@ fn constant_loader(
     }
     let register = literal.opcode_unit >> 8;
     let args = bytes
-        .get(invoke.file_offset + 4..invoke.file_offset + 6)
-        .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
-        .map(u16::from_le_bytes)
-        .ok_or_else(|| failed("missing Dalvik invoke register bytes"))?;
+        .u16(invoke.file_offset + 4)
+        .map_err(|_| failed("missing Dalvik invoke register bytes"))?;
     let same_register = match invoke.opcode_unit as u8 {
         0x71 => (invoke.opcode_unit >> 12) == 1 && (args & 15) == register,
         0x77 => (invoke.opcode_unit >> 8) == 1 && args == register,
@@ -376,9 +494,13 @@ fn constant_loader(
     let code_end = code_start + 2 * item.instruction_code_units;
     Ok(LoaderEvidence {
         method_index: m.index,
+        initializer: Some(m.clone()),
         library: literal.value.clone(),
         code_file_offset: code_start,
-        code_bytes: bytes[code_start..code_end].to_vec(),
+        code_bytes: bytes
+            .window(code_start..code_end)
+            .map_err(|(_, issue)| failed(issue.message))?
+            .into_owned(),
         literal,
         callee,
     })
@@ -394,10 +516,18 @@ fn selected_abi<'a>(member: &'a str, library: &str) -> Result<(&'a str, elf::Mac
             "ELF member does not match the exact library literal",
         ));
     }
+    abi_machine(abi)
+        .map(|m| (abi, m))
+        .ok_or_else(|| unsupported("ABI is outside the selected static JNI proof"))
+}
+
+pub(crate) fn abi_machine(abi: &str) -> Option<elf::Machine> {
     match abi {
-        "arm64-v8a" => Ok((abi, elf::EM_AARCH64)),
-        "x86_64" => Ok((abi, elf::EM_X86_64)),
-        _ => Err(unsupported("ABI is outside the selected static JNI proof")),
+        "arm64-v8a" => Some(elf::EM_AARCH64),
+        "armeabi-v7a" => Some(elf::EM_ARM),
+        "x86" => Some(elf::EM_386),
+        "x86_64" => Some(elf::EM_X86_64),
+        _ => None,
     }
 }
 
@@ -405,16 +535,29 @@ fn export_at(
     bytes: &[u8],
     abi: &str,
     machine: elf::Machine,
-    name: String,
+    names: ExportNames,
+) -> Result<NativeCandidate, Refusal> {
+    match (machine, bytes.get(..6)) {
+        (elf::EM_ARM | elf::EM_386, Some(b"\x7fELF\x01\x01")) => {
+            elf_export::<elf::FileHeader32<LittleEndian>>(bytes, abi, machine, names)
+        }
+        (elf::EM_AARCH64 | elf::EM_X86_64, Some(b"\x7fELF\x02\x01")) => {
+            elf_export::<elf::FileHeader64<LittleEndian>>(bytes, abi, machine, names)
+        }
+        _ => Err(unsupported(
+            "ELF class or byte order does not match the selected ABI",
+        )),
+    }
+}
+
+fn elf_export<Elf: FileHeader<Endian = LittleEndian>>(
+    bytes: &[u8],
+    abi: &str,
+    machine: elf::Machine,
+    names: ExportNames,
 ) -> Result<NativeCandidate, Refusal> {
     let endian = LittleEndian;
-    if bytes.get(..6) != Some(b"\x7fELF\x02\x01") {
-        return Err(unsupported(
-            "selected library is not a little-endian ELF64 image",
-        ));
-    }
-    let header = elf::FileHeader64::<LittleEndian>::parse(bytes)
-        .map_err(|_| failed("invalid ELF64 header"))?;
+    let header = Elf::parse(bytes).map_err(|_| failed("invalid ELF header"))?;
     if !header.is_little_endian()
         || header.e_machine(endian) != machine
         || header.e_type(endian) != elf::ET_DYN
@@ -447,45 +590,63 @@ fn export_at(
         .get(table.sh_link(endian) as usize)
         .filter(|section| section.sh_type(endian) == elf::SHT_STRTAB)
         .ok_or_else(|| failed("invalid dynamic symbol string table"))?;
-    if table.sh_size(endian) > MAX_TABLE_BYTES || strings.sh_size(endian) > MAX_TABLE_BYTES {
+    let table_size: u64 = table.sh_size(endian).into();
+    let names_size: u64 = strings.sh_size(endian).into();
+    let table_offset: u64 = table.sh_offset(endian).into();
+    let names_offset: u64 = strings.sh_offset(endian).into();
+    if table_size > MAX_TABLE_BYTES || names_size > MAX_TABLE_BYTES {
         return Err(unsupported(
             "ELF dynamic symbol or string table exceeds the JNI proof limit",
         ));
     }
-    let row_size = std::mem::size_of::<elf::Sym64<LittleEndian>>() as u64;
-    if table.sh_entsize(endian) != row_size || !table.sh_size(endian).is_multiple_of(row_size) {
+    let row_size = std::mem::size_of::<Elf::Sym>() as u64;
+    if table.sh_entsize(endian).into() != row_size || !table_size.is_multiple_of(row_size) {
         return Err(failed("invalid dynamic symbol entry size"));
     }
     let rows = bytes
-        .read_slice_at::<elf::Sym64<LittleEndian>>(
-            table.sh_offset(endian),
-            (table.sh_size(endian) / row_size) as usize,
-        )
+        .read_slice_at::<Elf::Sym>(table_offset, (table_size / row_size) as usize)
         .map_err(|_| failed("invalid original dynamic symbol bytes"))?;
     let string_bytes = bytes
-        .read_bytes_at(strings.sh_offset(endian), strings.sh_size(endian))
+        .read_bytes_at(names_offset, names_size)
         .map_err(|_| failed("invalid original dynamic string bytes"))?;
-    let mut found = None;
+    let mut short = None;
+    let mut long = None;
+    let mut duplicate_long = false;
     for (index, symbol) in rows.iter().enumerate() {
         let name_index = symbol.st_name(endian) as usize;
         let rest = string_bytes
             .get(name_index..)
             .filter(|rest| !rest.is_empty())
             .ok_or_else(|| failed("invalid dynamic symbol name offset"))?;
-        if rest
-            .strip_prefix(name.as_bytes())
-            .is_none_or(|suffix| suffix.first() != Some(&0))
-        {
-            continue;
-        }
-        if found.replace((index, name_index, symbol)).is_some() {
-            return Err(unsupported("ambiguous exact JNI dynamic symbol name"));
+        let exact = |name: &str| {
+            rest.strip_prefix(name.as_bytes())
+                .is_some_and(|suffix| suffix.first() == Some(&0))
+        };
+        let value = (index, name_index, symbol);
+        if exact(&names.short) {
+            if short.replace(value).is_some() || names.overloaded {
+                return Err(unsupported("ambiguous exact JNI short name"));
+            }
+        } else if names.long.as_deref().is_some_and(exact) {
+            duplicate_long |= long.replace(value).is_some();
         }
     }
-    let (index, name_index, symbol) =
-        found.ok_or_else(|| unsupported("no exact short JNI export in the selected library"))?;
-    let address = symbol.st_value(endian);
-    let size = symbol.st_size(endian);
+    // The VM attempts the short spelling before the parameter-qualified
+    // one. Ambiguity at the preferred spelling cannot be resolved statically.
+    let (name, (index, name_index, symbol)) = match (short, long, names.long) {
+        (Some(found), _, _) => (names.short, found),
+        (None, Some(found), Some(name)) if !duplicate_long => (name, found),
+        (None, Some(_), _) => return Err(unsupported("ambiguous exact JNI long name")),
+        (None, None, None) => return Err(unsupported("JNI long name exceeds the proof limits")),
+        _ => return Err(unsupported("no exact JNI export in the selected library")),
+    };
+    let value: u64 = symbol.st_value(endian).into();
+    let address = if machine == elf::EM_ARM {
+        value & !1
+    } else {
+        value
+    };
+    let size: u64 = symbol.st_size(endian).into();
     let section = symbol
         .st_shndx(endian)
         .index()
@@ -507,10 +668,10 @@ fn export_at(
             && section.sh_link(endian) as usize == table_index
     });
     if let Some(version) = versions.next() {
-        let version_at = version
-            .sh_offset(endian)
+        let version_offset: u64 = version.sh_offset(endian).into();
+        let version_at = version_offset
             .checked_add(2 * index as u64)
-            .filter(|_| 2 * (index as u64 + 1) <= version.sh_size(endian))
+            .filter(|_| 2 * (index as u64 + 1) <= version.sh_size(endian).into())
             .ok_or_else(|| failed("invalid JNI symbol version row"))?;
         if versions.next().is_some()
             || bytes
@@ -534,15 +695,15 @@ fn export_at(
         ));
     }
     let section_delta = address
-        .checked_sub(section.sh_addr(endian))
+        .checked_sub(section.sh_addr(endian).into())
         .filter(|delta| {
             delta
                 .checked_add(size)
-                .is_some_and(|end| end <= section.sh_size(endian))
+                .is_some_and(|end| end <= section.sh_size(endian).into())
         })
         .ok_or_else(|| unsupported("JNI symbol extent is outside its original code section"))?;
-    let code_file_offset = section
-        .sh_offset(endian)
+    let section_offset: u64 = section.sh_offset(endian).into();
+    let code_file_offset = section_offset
         .checked_add(section_delta)
         .ok_or_else(|| failed("JNI code offset overflows"))?;
     let segments = header
@@ -552,10 +713,11 @@ fn export_at(
         .iter()
         .filter(|seg| seg.p_type(endian) == elf::PT_LOAD && seg.p_flags(endian).contains(elf::PF_X))
         .filter_map(|seg| {
-            let delta = address.checked_sub(seg.p_vaddr(endian))?;
+            let delta = address.checked_sub(seg.p_vaddr(endian).into())?;
             let end = delta.checked_add(size)?;
-            (end <= seg.p_filesz(endian) && end <= seg.p_memsz(endian))
-                .then(|| seg.p_offset(endian).checked_add(delta))
+            let offset: u64 = seg.p_offset(endian).into();
+            (end <= seg.p_filesz(endian).into() && end <= seg.p_memsz(endian).into())
+                .then(|| offset.checked_add(delta))
                 .flatten()
         });
     if mapped.next() != Some(code_file_offset) || mapped.next().is_some() {
@@ -570,9 +732,10 @@ fn export_at(
         abi: abi.into(),
         symbol: name,
         address: format!("0x{address:x}"),
+        symbol_value: (value != address).then(|| format!("0x{value:x}")),
         size,
-        symbol_file_offset: table.sh_offset(endian) + row_size * index as u64,
-        symbol_name_file_offset: strings.sh_offset(endian) + name_index as u64,
+        symbol_file_offset: table_offset + row_size * index as u64,
+        symbol_name_file_offset: names_offset + name_index as u64,
         code_file_offset,
         entry_bytes: code[..code.len().min(16)].to_vec(),
     })
@@ -581,6 +744,65 @@ fn export_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_static_initializer_with_a_bad_shorty_cannot_prove_a_binding() {
+        let mut bytes = dex::tests::fixture();
+        // This prototype still returns void, but its shorty now refers to "a".
+        bytes[136..140].copy_from_slice(&2u32.to_le_bytes());
+        let mut init = dex::class_methods(&bytes, 0, 0, 1)
+            .methods
+            .unwrap()
+            .items
+            .remove(0);
+        init.access_flags |= 0x10000;
+        let refs = DalvikReferences::parse(&bytes).unwrap();
+        assert!(matches!(
+            constant_loader((&bytes).into(), &refs, 0, &init),
+            Err(Refusal(BindingStatus::Failed, reason)) if reason.contains("shorty")
+        ));
+    }
+
+    #[test]
+    fn native_overloads_require_distinguishable_arguments() {
+        let mut bytes = dex::tests::fixture();
+        // An ordinary Java method of the same name does not need a JNI export.
+        bytes[160..164].copy_from_slice(&2u32.to_le_bytes());
+        assert!(!dex::jni_class_methods(&bytes, 0, 1).unwrap().overloaded);
+        // Two native declarations with identical parameters would collide
+        // even at the long spelling, independent of method ID and receiver.
+        bytes[221..224].copy_from_slice(&[0x89, 2, 0]);
+        assert!(matches!(dex::jni_class_methods(&bytes, 0, 1),
+            Err((DexStatus::Unsupported, issue)) if issue.message.contains("ambiguous")));
+    }
+
+    #[test]
+    fn references_arrays_and_parameter_qualified_exports_follow_jni() {
+        for (descriptor, expected) in [
+            ("[I", "jintArray"),
+            ("[[B", "jobjectArray"),
+            ("[Ljava/lang/String;", "jobjectArray"),
+            ("Ljava/lang/String;", "jstring"),
+            ("Ljava/lang/Class;", "jclass"),
+            ("Ljava/lang/Throwable;", "jthrowable"),
+            ("Ltest/Name;", "jobject"),
+        ] {
+            assert_eq!(jni_type(descriptor), Some(expected));
+        }
+        let mut name = String::new();
+        escape_into(&mut name, "[Ljava/lang/String;[[B").unwrap();
+        assert_eq!(name, "_3Ljava_lang_String_2_3_3B");
+        assert_eq!(
+            named_export("Ltest/Name;", "a_\u{1f642}").as_deref(),
+            Some("Java_test_Name_a_1_0d83d_0de42")
+        );
+        assert!(named_export("Ltest/1Name;", "a").is_none());
+        assert!(named_export("Ltest/Class;", "2a").is_none());
+        assert!(named_export("Ltest/Class;", "<init>").is_none());
+        assert!(named_export("Ltest/Class;", &"_".repeat(256)).is_none());
+        assert!(selected_abi("lib/armeabi-v7a/libprobe.so", "probe").is_ok());
+        assert!(selected_abi("lib/x86/libprobe.so", "probe").is_ok());
+    }
 
     #[test]
     fn canonical_members_and_jni_short_names() {

@@ -539,6 +539,17 @@ pub(crate) fn stored_input_has_older_packing(directory: &Path) -> Option<bool> {
     of_stored_input(directory, file_declares_older_packing)
 }
 
+/// Only the ARM32 discovery extension reads these 4-byte interworking
+/// pointers. Keep the 8-byte ELF reader and its versioned keys unchanged.
+pub(crate) fn stored_arm32_packing(directory: &Path) -> Option<bool> {
+    of_stored_input(directory, |path| {
+        Some(
+            file_tags(path)?
+                .is_some_and(|file| !file.wide && file.machine == 40 && file.tags.declares()),
+        )
+    })
+}
+
 /// The answer of `ask` for the input in an object directory: `input.bin`, or
 /// a repair copy the store wrote beside it.
 pub(crate) fn of_stored_input<T>(directory: &Path, ask: fn(&Path) -> Option<T>) -> Option<T> {

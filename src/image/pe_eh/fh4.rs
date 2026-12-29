@@ -55,6 +55,10 @@ pub(crate) struct UnwindAction {
 pub(crate) struct CatchContinuation {
     pub target: u64,
     pub catch_function: u64,
+    pub try_record: u64,
+    pub states: Range<u32>,
+    pub qualifiers: u32,
+    pub descriptor_rva: Option<u64>,
     /// IP-to-state intervals whose states lie in this catch's try range.
     /// Empty if the metadata does not establish an owner-local interval.
     pub protected_ranges: Vec<Range<u64>>,
@@ -139,6 +143,26 @@ pub(super) fn parse_with<'bytes, 'code>(
     owner: Range<u64>,
     read_metadata: impl Fn(u64, u64) -> Option<(u64, &'bytes [u8])>,
     read_code: impl Fn(u64, u64) -> Option<(u64, &'code [u8])>,
+    object_destructors: bool,
+) -> Parsed<Fh4Data> {
+    parse_checked(
+        info_rva,
+        base,
+        owner,
+        read_metadata,
+        |rva| read_code(rva, 1).is_some_and(|(_, bytes)| bytes.len() == 1),
+        object_destructors,
+    )
+}
+
+/// The original parser and pinned replay use identical row decoding. A
+/// replay accepts only code addresses already witnessed by that graph.
+pub(crate) fn parse_checked<'bytes>(
+    info_rva: u64,
+    base: u64,
+    owner: Range<u64>,
+    read_metadata: impl Fn(u64, u64) -> Option<(u64, &'bytes [u8])>,
+    read_code: impl Fn(u64) -> bool,
     object_destructors: bool,
 ) -> Parsed<Fh4Data> {
     if owner.start < base || owner.start >= owner.end || info_rva == 0 {
@@ -283,16 +307,22 @@ pub(super) fn parse_with<'bytes, 'code>(
         if !map.continuations.is_empty() && ranges.is_empty() {
             out.note("FH4 catch has no verified protected state interval");
         }
-        for (target, catch_function, evidence) in map.continuations {
+        for entry in map.continuations {
             if out.catch_continuations.len() == MAX_TARGET_ROWS {
                 out.note("FH4 catch continuations exceed their row limit");
                 return Ok(out);
             }
             out.catch_continuations.push(CatchContinuation {
-                target,
-                catch_function,
+                target: entry.target,
+                catch_function: entry.handler,
+                try_record: base
+                    .checked_add(block.record)
+                    .ok_or("FH4 try record address overflows")?,
+                states: block.low..block.high + 1,
+                qualifiers: entry.qualifiers,
+                descriptor_rva: entry.descriptor_rva,
                 protected_ranges: ranges.clone(),
-                evidence,
+                evidence: entry.evidence,
             });
         }
     }
@@ -308,7 +338,7 @@ struct UnwindMap {
 
 fn parse_unwind(
     mut cursor: Cursor<'_, '_>,
-    read_code: OriginalReader<'_, '_>,
+    read_code: &dyn Fn(u64) -> bool,
     object_destructors: bool,
 ) -> Parsed<UnwindMap> {
     let count = cursor.count()?;
@@ -383,6 +413,7 @@ fn parse_unwind(
 }
 
 struct TryRow {
+    record: u64,
     low: u32,
     high: u32,
     handlers: u64,
@@ -395,6 +426,7 @@ fn parse_try_map(
     let count = cursor.count()?;
     let mut rows = Vec::with_capacity(count);
     for _ in 0..count {
+        let record = cursor.position;
         let low = cursor.uint()?;
         let high = cursor.uint()?;
         let catch_high = cursor.uint()?;
@@ -407,6 +439,7 @@ fn parse_try_map(
             return Err("invalid FH4 try-state range");
         }
         rows.push(TryRow {
+            record,
             low,
             high,
             handlers,
@@ -451,8 +484,16 @@ fn parse_ip(
     Ok((ranges, cursor.witnesses()?))
 }
 
+struct CatchTarget {
+    target: u64,
+    handler: u64,
+    qualifiers: u32,
+    descriptor_rva: Option<u64>,
+    evidence: ScopeEvidence,
+}
+
 struct CatchMap {
-    continuations: Vec<(u64, u64, ScopeEvidence)>,
+    continuations: Vec<CatchTarget>,
     functions: Vec<u64>,
     catches_without_continuations: Vec<u64>,
     witnesses: Vec<ScopeEvidence>,
@@ -462,7 +503,7 @@ struct CatchMap {
 fn parse_catch_map(
     mut cursor: Cursor<'_, '_>,
     owner: &Range<u64>,
-    read_code: OriginalReader<'_, '_>,
+    read_code: &dyn Fn(u64) -> bool,
 ) -> Parsed<CatchMap> {
     let count = cursor.count()?;
     let mut continuations = Vec::new();
@@ -476,12 +517,8 @@ fn parse_catch_map(
         if flags & 0xc0 != 0 || returns == 3 {
             return Err("unsupported FH4 catch-row flags");
         }
-        if flags & 1 != 0 {
-            cursor.uint()?; // Catch qualifiers.
-        }
-        if flags & 2 != 0 {
-            cursor.rva()?; // TypeDescriptor RVA.
-        }
+        let qualifiers = if flags & 1 != 0 { cursor.uint()? } else { 0 };
+        let descriptor_rva = (flags & 2 != 0).then(|| cursor.rva()).transpose()?;
         if flags & 4 != 0 {
             cursor.uint()?; // Catch object displacement.
         }
@@ -517,7 +554,13 @@ fn parse_catch_map(
             if continuations.len() == MAX_TARGET_ROWS {
                 partial.insert("FH4 catch continuations exceed their row limit");
             } else {
-                continuations.push((target, catch, cursor.evidence(start, cursor.position)?));
+                continuations.push(CatchTarget {
+                    target,
+                    handler: catch,
+                    qualifiers,
+                    descriptor_rva,
+                    evidence: cursor.evidence(start, cursor.position)?,
+                });
             }
         }
     }
@@ -530,8 +573,8 @@ fn parse_catch_map(
     })
 }
 
-fn code_address<'bytes>(base: u64, rva: u64, read_code: OriginalReader<'_, 'bytes>) -> Option<u64> {
-    if rva == 0 || read_code(rva, 1)?.1.len() != 1 {
+fn code_address(base: u64, rva: u64, read_code: &dyn Fn(u64) -> bool) -> Option<u64> {
+    if rva == 0 || !read_code(rva) {
         return None;
     }
     base.checked_add(rva)

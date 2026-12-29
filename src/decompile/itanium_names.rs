@@ -181,7 +181,7 @@ use super::calls::{
 };
 use super::literals::{FunctionValue, ImportPointer, LiteralSource, StringWindow, WindowAnswer};
 use super::names::AddressName;
-use super::printer_names::printer_name;
+use super::printer_names::itanium_printer_name as printer_name;
 use super::profile::SemanticProfile;
 use crate::ir::CallConvention;
 use std::sync::Arc;
@@ -322,11 +322,14 @@ const MAX_TABLE_NAME_BYTES: usize = 1024;
 /// spelling.
 pub(crate) const NAME_WORK: u64 = 50_000;
 
-/// Whether pseudocode of an image prints decoded names: the graphs that
-/// select bit 98 (`profile::select_rendering`). A search by a printed name
-/// looks for decoded spellings only there.
+/// Formats where the current renderer can request full Itanium decoding.
+/// The release dispatcher still restricts older profiles to ELF x86-64.
 pub(crate) fn printed_for(format: &str, architecture: &str) -> bool {
-    format == "elf" && architecture == "x86_64"
+    match format {
+        "elf" => matches!(architecture, "x86_64" | "arm" | "aarch64"),
+        "macho" => matches!(architecture, "x86_64" | "aarch64"),
+        _ => false,
+    }
 }
 
 /// Whether `text` can be the decoded spelling of a name ([`identifier`]):
@@ -654,6 +657,16 @@ impl LiteralSource for ItaniumNames<'_> {
         self.inner.constant_literals()?.string_window(address, max)
     }
 
+    fn thumb_displacement(&self, slot: u64) -> Option<u32> {
+        self.inner.constant_literals()?.thumb_displacement(slot)
+    }
+
+    fn thumb_string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+        self.inner
+            .constant_literals()?
+            .thumb_string_window(address, max)
+    }
+
     fn layer_string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
         self.inner
             .constant_literals()?
@@ -673,6 +686,10 @@ impl LiteralSource for ItaniumNames<'_> {
 
     fn import_pointer(&self, slot: u64) -> Option<&ImportPointer> {
         self.inner.constant_literals()?.import_pointer(slot)
+    }
+
+    fn cf_string_pointer(&self, slot: u64) -> Option<u64> {
+        self.inner.constant_literals()?.cf_string_pointer(slot)
     }
 
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
@@ -695,6 +712,10 @@ impl LiteralSource for ItaniumNames<'_> {
 impl CalleeSource for ItaniumNames<'_> {
     fn arm32_vfp_arguments(&self) -> bool {
         self.inner.arm32_vfp_arguments()
+    }
+
+    fn arm32_base_pcs(&self) -> bool {
+        self.inner.arm32_base_pcs()
     }
 
     fn arm32_output_layout(&self) -> bool {
@@ -921,6 +942,30 @@ impl CalleeSource for ItaniumNames<'_> {
         self.inner.saved_vector_registers(entry)
     }
 
+    fn pe_register_outputs(&self, entry: u64) -> u8 {
+        self.inner.pe_register_outputs(entry)
+    }
+
+    fn pe_saved_vectors(&self, address: u64) -> u8 {
+        self.inner.pe_saved_vectors(address)
+    }
+    fn pe_throw_stub(&self, address: u64) -> bool {
+        self.inner.pe_throw_stub(address)
+    }
+    fn pe_throw_types(&self, address: u64) -> Option<Vec<u64>> {
+        self.inner.pe_throw_types(address)
+    }
+    fn pe_catch_type(&self, descriptor: u64) -> Option<String> {
+        self.inner.pe_catch_type(descriptor)
+    }
+    fn pe_code_pointer(&self, slot: u64) -> Option<u64> {
+        self.inner.pe_code_pointer(slot)
+    }
+
+    fn pe_zeroed_prefix(&self, entry: u64) -> u8 {
+        self.inner.pe_zeroed_prefix(entry)
+    }
+
     fn result_address(&self, address: u64, own: bool) -> Option<super::result_addresses::Answer> {
         self.inner.result_address(address, own)
     }
@@ -967,6 +1012,10 @@ impl CalleeSource for ItaniumNames<'_> {
 
     fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
         self.inner.closed_argument_reads(address, convention)
+    }
+
+    fn itanium_register_counts(&self, address: u64) -> u8 {
+        self.inner.itanium_register_counts(address)
     }
 
     fn call_pointers(&self, address: u64) -> u16 {

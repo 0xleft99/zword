@@ -327,6 +327,8 @@ const IN_PROCESS: &[&str] = &[
 const ATTACHED: &[&str] = &["sweep_job_status", "cancel_sweep", "dex_sweep_progress"];
 const STICKY: &[&str] = &["start_sweep", "run_dex_sweep_slice"];
 const LONG: &[&str] = &[
+    "analyze_android_apk",
+    "analyze_apple_bundle",
     "import_artifact",
     "prepare_binary",
     "prepare_sweep",
@@ -499,6 +501,14 @@ fn routing(
     Some((class, route))
 }
 
+/// A worker runs the full request handler, including the page budget
+/// and labels. The forwarding server must not reserve those bytes again.
+pub(crate) fn will_forward(request: &CallToolRequestParams) -> bool {
+    POOL.get().is_some_and(|(_, hooks)| {
+        routing(&request.name, request.arguments.as_ref(), *hooks).is_some()
+    })
+}
+
 /// The dispatch hook of `call_tool`: run the call in a worker when the
 /// server has a pool and the tool is isolated. `None`: run it here.
 pub(crate) async fn forward(
@@ -664,6 +674,14 @@ mod tests {
     fn tools_route_by_what_they_read() {
         let route = |name: &str, arguments: Value| routing(name, arguments.as_object(), false);
         assert_eq!(route("debug_open", json!({})), None);
+        assert_eq!(
+            route("analyze_android_apk", json!({"path": "sample.apk"})),
+            Some((Class::Long, Route::Analysis))
+        );
+        assert_eq!(
+            route("analyze_apple_bundle", json!({"path": "example.ipa"})),
+            Some((Class::Long, Route::Analysis))
+        );
         assert_eq!(route("list_store", json!({})), None);
         assert_eq!(
             route("decompile", json!({"path": "a"})),

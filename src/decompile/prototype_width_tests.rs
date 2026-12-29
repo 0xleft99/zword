@@ -57,6 +57,7 @@ fn compare(bytes: &[u8], name: &'static str) -> (String, Output) {
         current.profile.id ^ status.profile.id,
         (1 << 60)
             | (1 << 89)
+            | profile::OUTPUT_REVISION_3
             | (1 << 93)
             | (1 << 94)
             | (1 << 96)

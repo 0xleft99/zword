@@ -535,6 +535,7 @@ fn standalone(kind: ArtifactKind, path: &Path) -> Result<bool> {
     Ok(match kind {
         ArtifactKind::Elf
         | ArtifactKind::Pe
+        | ArtifactKind::DosMz
         | ArtifactKind::PsxExe
         | ArtifactKind::Gba
         | ArtifactKind::Xbe => true,
@@ -1078,6 +1079,11 @@ mod tests {
             truncated_origins: Vec::new(),
             summary: None,
             calls: Vec::new(),
+            memory: Vec::new(),
+            strings: Vec::new(),
+            switches: Vec::new(),
+            fixed_table_jumps: Vec::new(),
+            routines: Vec::new(),
             assumptions: Vec::new(),
             issues: Vec::new(),
             omitted_issues: 0,

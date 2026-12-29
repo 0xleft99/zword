@@ -45,7 +45,9 @@
 //! recorded continuation, an FH3 FuncInfo outside the narrow decoded shape,
 //! a `__finally` or cleanup callback inside the owner, a callback that is
 //! not accounted for. A continuation this module cannot cut out of the
-//! graph, or whose routine is itself partial, is a reason too.
+//! graph, or whose routine is itself partial, is a reason too. Revision
+//! one also shows an independently bounded FH3 catch funclet. Even then
+//! no state or control edge is inferred between the two routines.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -81,6 +83,16 @@ fn cleanup(graph: &FunctionGraph) -> Option<&ExceptionCleanup> {
     .then_some(cleanup)
 }
 
+/// A validated FH3 callback is useful by itself even when it returns
+/// a continuation we cannot follow. Never draw a normal edge to it.
+pub(super) fn fh3_catches(graph: &FunctionGraph) -> &[u64] {
+    cleanup(graph)
+        .filter(|cleanup| cleanup.evidence.call_sites.is_empty())
+        .and_then(|cleanup| cleanup.evidence.pe_scope_table.as_ref())
+        .filter(|scope| scope.kind == "fh3_catch" && scope.fh4.is_none())
+        .map_or(&[], |scope| scope.fh3_unresolved_catches.as_slice())
+}
+
 /// The continuation addresses the handler data names, in address order.
 fn addresses(cleanup: &ExceptionCleanup) -> BTreeSet<u64> {
     let evidence = &cleanup.evidence;
@@ -96,7 +108,60 @@ fn addresses(cleanup: &ExceptionCleanup) -> BTreeSet<u64> {
                 .flat_map(|fh4| &fh4.catch_continuations)
                 .map(|catch| catch.continuation_address),
         )
+        .chain(
+            evidence
+                .pe_scope_table
+                .iter()
+                .filter(|scope| !scope.fh3_unresolved_catches.is_empty())
+                .filter_map(|_| evidence.pe_fh3())
+                .flat_map(|fh| fh.continuations().collect::<Vec<_>>()),
+        )
         .collect()
+}
+
+/// An attached catch is a routine of its own. The proven observation
+/// is what happens at its end if its ordinary calls return. Runtime
+/// dispatch and the parent's restored state remain open.
+pub(super) fn fh3_gaps(graph: &FunctionGraph, revised: bool) -> Vec<(u64, String)> {
+    use crate::analysis::PeFh3Outcome;
+    let handlers = fh3_catches(graph);
+    if handlers.is_empty() {
+        return Vec::new();
+    }
+    let fh = if revised {
+        cleanup(graph).and_then(|c| c.evidence.pe_fh3())
+    } else {
+        None
+    };
+    let selected = fh.is_some() && handlers.contains(&graph.entry);
+    let mut gaps = Vec::new();
+    for &address in handlers {
+        if selected && address != graph.entry {
+            continue;
+        }
+        let exit = fh
+            .as_ref()
+            .and_then(|f| f.catch_exits.iter().find(|c| c.handler_address == address));
+        let reason = match exit.map(|e| &e.outcome) {
+            Some(PeFh3Outcome::ReturnsAddress {
+                address: resume,
+                definition,
+            }) => format!(
+                "FH3 catch handler at 0x{address:x} returns 0x{resume:x} in RAX (defined at 0x{definition:x}) on normal exit. Runtime dispatch and the restored frame state are unknown."
+            ),
+            Some(PeFh3Outcome::Trap) => format!(
+                "FH3 catch handler at 0x{address:x} ends in a trap if its calls return. The exceptional transfer is unknown."
+            ),
+            None if graph.entry == address => format!(
+                "FH3 catch handler at 0x{address:x} returns to the exception runtime. The parent continuation is unknown."
+            ),
+            None => format!(
+                "FH3 catch handler at 0x{address:x} is a separate routine. Its continuation in this function is unknown."
+            ),
+        };
+        gaps.push((address, reason));
+    }
+    gaps
 }
 
 /// Whether the graph is a PE32+ x86-64 function that the graph analysis
@@ -164,11 +229,11 @@ pub(super) fn warnings(graph: &FunctionGraph) -> Vec<String> {
     warnings
 }
 
-/// What a section renders: a PE continuation, or a Mach-O arm64 cleanup
-/// landing pad (semantic profile bit 71).
+/// A PE continuation or handler, or a Mach-O arm64 cleanup landing pad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Continuation,
+    Fh3Handler,
     LandingPad,
 }
 
@@ -177,6 +242,7 @@ impl Kind {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Continuation => "exception continuation",
+            Self::Fh3Handler => "FH3 catch handler",
             Self::LandingPad => "landing pad",
         }
     }
@@ -186,7 +252,7 @@ impl Kind {
     /// pad those the Itanium C++ ABI and libunwind define at its entry.
     pub(super) fn defined_live_ins(self) -> Option<&'static [&'static str]> {
         match self {
-            Self::Continuation => None,
+            Self::Continuation | Self::Fh3Handler => None,
             Self::LandingPad => Some(&LANDING_PAD_LIVE_INS),
         }
     }
@@ -341,6 +407,46 @@ pub(super) fn pad_sections(graph: &FunctionGraph) -> Vec<Section> {
     build_sections(graph, cleanup, &pads, &warnings, Kind::LandingPad)
 }
 
+/// A callback here has its own runtime row, one detached block and
+/// a plain return. The return value belongs to the exception runtime.
+pub(super) fn fh3_sections(graph: &FunctionGraph, revised: bool) -> Vec<Section> {
+    let handlers = fh3_catches(graph);
+    if handlers.is_empty() {
+        return Vec::new();
+    }
+    let Some(cleanup) = cleanup(graph) else {
+        return Vec::new();
+    };
+    let entries = cleanup
+        .blocks
+        .iter()
+        .filter(|block| {
+            handlers.contains(&block.start)
+                && block.successors.is_empty()
+                && block
+                    .instructions
+                    .last()
+                    .is_some_and(|last| last.flow == "return" && last.bytes == "c3")
+        })
+        .take(8)
+        .map(|block| block.start)
+        .collect();
+    // A direct callee's post-call facts depend on that callee's bytes,
+    // not on the parent's incoming frame. No ordinary-body warnings
+    // about local control flow apply to the separate routine.
+    let summaries: Vec<_> = graph
+        .warnings
+        .iter()
+        .filter(|w| {
+            revised
+                && (w.starts_with(crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX)
+                    || w.starts_with(crate::callee_effects::CALLEE_WRITES_WARNING_PREFIX))
+        })
+        .cloned()
+        .collect();
+    build_sections(graph, cleanup, &entries, &summaries, Kind::Fh3Handler)
+}
+
 /// The continuations of `graph`, in address order. Empty unless
 /// `has_continuations`.
 pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
@@ -388,10 +494,16 @@ fn build_sections(
                 // what the unwinder restores, so the other pad's routine
                 // would not model the transfer.
                 let boundaries = match kind {
-                    Kind::Continuation => continuations,
+                    Kind::Continuation | Kind::Fh3Handler => continuations,
                     Kind::LandingPad => &no_boundaries,
                 };
-                routine(graph, cleanup, address, boundaries, warnings).and_then(|routine| {
+                routine(graph, cleanup, address, boundaries, warnings).and_then(|mut routine| {
+                    // Only a fully decoded straight-line routine is attached.
+                    // Missing continuations concern the parent. Unresolved
+                    // indirect calls are accounted for individually below.
+                    if kind == Kind::Fh3Handler {
+                        routine.status = AnalysisStatus::Complete;
+                    }
                     spent = spent.saturating_add(routine.instruction_count);
                     if spent > budget {
                         Err(format!(
@@ -404,6 +516,15 @@ fn build_sections(
             };
             let mut open = match kind {
                 Kind::Continuation => open_filters(cleanup, address),
+                Kind::Fh3Handler => graph.iter()
+                    .flat_map(|routine| &routine.blocks)
+                    .flat_map(|block| &block.instructions)
+                    .filter(|row| row.flow == "indirect_call" && row.pe_import.is_none())
+                    .map(|row| {
+                        let site = row.address;
+                        format!("the target of the indirect call at 0x{site:x} in the FH3 catch is unknown")
+                    })
+                    .collect(),
                 Kind::LandingPad => Vec::new(),
             };
             if let (Kind::Continuation, Ok(routine)) = (kind, &graph) {
@@ -424,6 +545,10 @@ fn build_sections(
             }
             let mut notes = match kind {
                 Kind::Continuation => notes(cleanup, address),
+                Kind::Fh3Handler => vec![
+                    format!("// FH3 catch funclet 0x{address:x} runs in the context of the parent frame."),
+                    "// The funclet returns to the exception runtime. Its result does not specify the parent's return value.".into(),
+                ],
                 Kind::LandingPad => pad_notes(cleanup, address),
             };
             notes.extend(open.iter().map(|reason| format!("// not analyzed: {reason}")));
@@ -609,6 +734,20 @@ fn notes(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
     let mut notes = vec![format!(
         "// exception continuation 0x{address:x}: code of this function that only an exception reaches, shown as a routine of its own"
     )];
+    if !scope.fh3_unresolved_catches.is_empty()
+        && let Some(fh) = evidence.pe_fh3()
+    {
+        for exit in &fh.catch_exits {
+            if let crate::analysis::PeFh3Outcome::ReturnsAddress {
+                address: to,
+                definition,
+            } = exit.outcome
+                && address == to
+            {
+                notes.push(format!("// FH3 catch 0x{:x} sets RAX at 0x{definition:x} and returns at 0x{:x}. This routine assumes the runtime resumes at 0x{address:x}.",exit.handler_address,exit.terminal_address));
+            }
+        }
+    }
     let catches: Vec<_> = scope
         .fh4
         .iter()
@@ -716,6 +855,10 @@ pub(super) fn routine_names(address: u64) -> (String, String) {
 pub(super) fn routine_names_of(kind: Kind, address: u64) -> (String, String) {
     match kind {
         Kind::Continuation => routine_names(address),
+        Kind::Fh3Handler => (
+            format!("sub_{address:x}"),
+            format!("catch_handler_{address:x}"),
+        ),
         Kind::LandingPad => (
             format!("sub_{address:x}"),
             format!("landing_pad_{address:x}"),

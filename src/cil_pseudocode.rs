@@ -5,7 +5,11 @@ use serde::{Deserialize, Serialize};
 use crate::clr::{
     CilCallSignature, CilStackSignature, ClrBody, ClrInstruction, PseudocodeInput,
     decode_instruction,
+    exception_flow::{ExceptionFlow, falls_through, switch_targets},
+    prefixes::Prefixes,
 };
+
+mod prefixes;
 
 const MAX_ROWS: usize = 16_384;
 const MAX_SWITCH_TARGETS: usize = 96;
@@ -90,6 +94,7 @@ enum Effect {
     EndFilter,
     Rethrow,
     Constrained(u32),
+    MemoryPrefix,
     Switch,
     Return(usize),
     Throw,
@@ -100,7 +105,7 @@ enum Effect {
 impl Effect {
     fn shape(self) -> Option<(usize, usize)> {
         Some(match self {
-            Self::Noop | Self::Constrained(_) => (0, 0),
+            Self::Noop | Self::Constrained(_) | Self::MemoryPrefix => (0, 0),
             Self::Load(..) | Self::Address(..) | Self::Constant => (0, 1),
             Self::Intrinsic { pops, pushes, .. } => (pops, pushes),
             Self::Store(..) | Self::Pop | Self::Switch => (1, 0),
@@ -143,9 +148,33 @@ struct Node {
     instruction: ClrInstruction,
     effect: Effect,
     successors: Vec<usize>,
-    constrained_type: Option<u32>,
+    prefixes: Prefixes,
 }
 
+impl Node {
+    fn apply(
+        &self,
+        depth: Depth,
+        max: usize,
+        flow: Option<&ExceptionFlow>,
+    ) -> (Depth, Option<&'static str>) {
+        if let (Depth::Known(before), Some(flow)) = (depth, flow)
+            && let Some(reason) = flow.stack_problem(&self.instruction, before)
+        {
+            return (Depth::Unknown, Some(reason));
+        }
+        self.effect.apply(depth, max)
+    }
+}
+
+pub(crate) struct RenderOptions {
+    pub object_semantics: bool,
+    pub resolve_names: bool,
+    pub check_regions: bool,
+    pub extended_prefixes: bool,
+}
+
+#[cfg(test)]
 pub(crate) fn render(
     code: &[u8],
     body: &ClrBody,
@@ -154,6 +183,33 @@ pub(crate) fn render(
     object_semantics: bool,
     resolve_names: bool,
 ) -> CilPseudocode {
+    render_with_options(
+        code,
+        body,
+        signature,
+        input,
+        RenderOptions {
+            object_semantics,
+            resolve_names,
+            check_regions: false,
+            extended_prefixes: false,
+        },
+    )
+}
+
+pub(crate) fn render_with_options(
+    code: &[u8],
+    body: &ClrBody,
+    signature: Option<CilStackSignature>,
+    input: Option<&PseudocodeInput<'_>>,
+    options: RenderOptions,
+) -> CilPseudocode {
+    let RenderOptions {
+        object_semantics,
+        resolve_names,
+        check_regions,
+        extended_prefixes,
+    } = options;
     let mut result = CilPseudocode {
         status: "complete",
         diagnostics: Vec::new(),
@@ -179,6 +235,7 @@ pub(crate) fn render(
     }
 
     let mut nodes = Vec::new();
+    let mut pending = Prefixes::default();
     let mut previous_prefix = false;
     let mut constrained_prefix: Option<u32> = None;
     let mut bounded_cfg = true;
@@ -206,10 +263,18 @@ pub(crate) fn render(
             });
             bounded_cfg = false;
         }
-        let mut constrained_type = None;
-        let effect = if let Some(ty_token) = constrained_prefix.take() {
+        let mut prefixes = Prefixes::default();
+        let effect = if extended_prefixes {
+            match pending.step(&instruction) {
+                Ok(active) => {
+                    prefixes = active;
+                    prefixes::classify_extended(&instruction, active, signature.as_ref(), input)
+                }
+                Err(reason) => Effect::Invalid(reason),
+            }
+        } else if let Some(ty_token) = constrained_prefix.take() {
             if instruction.opcode == 0x6f {
-                constrained_type = Some(ty_token);
+                prefixes.constrained = Some(ty_token);
                 classify(
                     &instruction,
                     signature.as_ref(),
@@ -262,7 +327,7 @@ pub(crate) fn render(
             instruction,
             effect,
             successors: Vec::new(),
-            constrained_type,
+            prefixes,
         });
     }
 
@@ -386,19 +451,49 @@ pub(crate) fn render(
             }
         }
     }
-    let run_cfg = bounded_cfg && (exception_free || (eh_supported && eh_valid));
+    let mut annotate = true;
+    let flow = if check_regions && eh_supported && bounded_cfg && eh_valid {
+        match ExceptionFlow::new(&body.exception_regions, code.len()) {
+            Ok(flow) => {
+                for node in &mut nodes {
+                    if let Err(reason) = flow.check(code, &node.instruction) {
+                        let pc = node.instruction.il_offset;
+                        result.diagnose("failed", || format!("IL_{pc:04x}: {reason}"));
+                        node.effect = Effect::Invalid(reason);
+                        annotate = false;
+                    }
+                }
+                Some(flow)
+            }
+            Err((pc, reason)) => {
+                result.diagnose("failed", || format!("IL_{pc:04x}: {reason}"));
+                eh_valid = false;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let run_cfg = bounded_cfg && eh_valid && (exception_free || eh_supported);
     if run_cfg {
         connect(code, &mut nodes, &mut result);
         if !nodes.is_empty() {
-            propagate(&nodes, &mut depths, max_stack, &eh_seeds, &mut result);
+            propagate(
+                &nodes,
+                &mut depths,
+                max_stack,
+                &eh_seeds,
+                flow.as_ref(),
+                &mut result,
+            );
         }
     }
 
-    // Precompute inline structured EH boundary annotations by IL offset (V4 only).
+    // Precompute inline structured EH boundary annotations by IL offset (v4 and later).
     // Gate on `run_cfg` so partial/failed EH tables or truncated CFGs never emit
     // unvalidated annotations.
     let eh_annotations: std::collections::BTreeMap<usize, String> =
-        if resolve_names && run_cfg && !body.exception_regions.is_empty() {
+        if resolve_names && run_cfg && annotate && !body.exception_regions.is_empty() {
             build_eh_annotations(&body.exception_regions, input)
         } else {
             std::collections::BTreeMap::new()
@@ -421,7 +516,7 @@ pub(crate) fn render(
             };
         let (rendered_body, stack_before, stack_after) = match depth {
             Depth::Known(before) => {
-                let (after, problem) = node.effect.apply(depth, max_stack);
+                let (after, problem) = node.apply(depth, max_stack, flow.as_ref());
                 if let Depth::Known(after) = after {
                     (
                         render_effect(
@@ -775,13 +870,6 @@ fn opaque(instruction: &ClrInstruction, reason: &str) -> String {
     }
 }
 
-fn switch_targets(bytes: &[u8], next: usize) -> impl Iterator<Item = i64> {
-    // One opcode byte and four target-count bytes precede the displacements.
-    bytes[5..]
-        .chunks_exact(4)
-        .map(move |raw| next as i64 + i64::from(i32::from_le_bytes(raw.try_into().unwrap())))
-}
-
 fn connect(code: &[u8], nodes: &mut [Node], result: &mut CilPseudocode) {
     for index in 0..nodes.len() {
         let instruction = &nodes[index].instruction;
@@ -820,10 +908,7 @@ fn connect(code: &[u8], nodes: &mut [Node], result: &mut CilPseudocode) {
                 target_edge(target);
             }
         }
-        if !matches!(
-            opcode,
-            0x27 | 0x2a | 0x2b | 0x38 | 0x7a | 0xdc..=0xde | 0xfe11 | 0xfe1a
-        ) {
+        if falls_through(opcode) {
             // The end sentinel detects reachable fallthrough past the last row.
             successors.push(index + 1);
         }
@@ -839,6 +924,7 @@ fn propagate(
     depths: &mut [Depth],
     max: usize,
     eh_seeds: &[(usize, usize)],
+    flow: Option<&ExceptionFlow>,
     result: &mut CilPseudocode,
 ) {
     // Equal depths share the same numbered slots. Once an incoming depth becomes
@@ -878,7 +964,7 @@ fn propagate(
         queued[index] = false;
         let node = &nodes[index];
         let offset = node.instruction.il_offset;
-        let (after, problem) = node.effect.apply(depths[index], max);
+        let (after, problem) = node.apply(depths[index], max, flow);
         if let Some(problem) = problem {
             result.diagnose("failed", || format!("IL_{offset:04x}: {problem}"));
         }
@@ -923,6 +1009,10 @@ fn render_effect(
     let next = instruction.il_offset + instruction.size;
     match node.effect {
         Effect::Noop => "nop".into(),
+        Effect::MemoryPrefix => match instruction.operand_value {
+            Some(alignment) => format!("/* {mnemonic} {alignment} */"),
+            None => format!("/* {mnemonic} */"),
+        },
         Effect::Load(space, index) | Effect::Address(space, index) => {
             format!("s{before} = cil.{mnemonic}({space}[{index}])")
         }
@@ -953,6 +1043,10 @@ fn render_effect(
             if instruction.opcode == 0xfe0f && resolve_names {
                 return format!("s{first} = stackalloc(s{first})");
             }
+            if let Some(text) = prefixes::render_prefixed(node, token, first, before, pushes, names)
+            {
+                return text;
+            }
             if let (Some(token), Some(input)) = (token, names)
                 && let Some(named) = render_named_intrinsic(
                     instruction.opcode,
@@ -961,7 +1055,7 @@ fn render_effect(
                     first,
                     before,
                     pushes,
-                    node.constrained_type,
+                    node.prefixes.constrained,
                     input,
                 )
             {
@@ -983,7 +1077,7 @@ fn render_effect(
                 let _ = write!(text, "s{slot}");
             }
             text.push(')');
-            if let Some(ty_token) = node.constrained_type {
+            if let Some(ty_token) = node.prefixes.constrained {
                 let ty = names
                     .and_then(|input| input.resolve_type_name(ty_token))
                     .unwrap_or_else(|| format!("{ty_token:#010x}"));
@@ -1233,6 +1327,9 @@ fn render_named_intrinsic(
 }
 
 #[cfg(test)]
+mod exception_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1410,7 +1507,7 @@ mod tests {
                 instruction,
                 effect,
                 successors: Vec::new(),
-                constrained_type: None,
+                prefixes: Prefixes::default(),
             };
             assert_eq!(
                 render_effect(&node, &bytes, before, after, false, None),

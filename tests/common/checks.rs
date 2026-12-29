@@ -936,6 +936,40 @@ pub fn check_dex(_: &Scratch, bytes: &[u8]) -> Verdict {
             {
                 return Err("DEX code page ignored its limit".into());
             }
+            if let Some(item) = &code.code_item {
+                let decoded = dex::method_instructions(bytes, class, method, 0, 8);
+                if let Some(page) = &decoded.instructions {
+                    if page.items.len() > 8
+                        || page.unit_start != 0
+                        || page.total_code_units != item.instruction_code_units
+                    {
+                        return Err("DEX instruction page disagrees with raw code".into());
+                    }
+                    let mut unit = 0_usize;
+                    for row in &page.items {
+                        let at = item.instruction_bytes_offset + unit * 2;
+                        if row.code_units == 0
+                            || row.unit_offset != unit
+                            || row.file_offset != at
+                            || bytes.get(at..at + 2)
+                                != Some(row.opcode_unit.to_le_bytes().as_slice())
+                        {
+                            return Err(
+                                "DEX instruction evidence disagrees with input bytes".into()
+                            );
+                        }
+                        unit += row.code_units;
+                        if unit > page.total_code_units {
+                            return Err("DEX instruction extends beyond the code item".into());
+                        }
+                    }
+                    let expect_next = decoded.issue.is_none() && unit < page.total_code_units;
+                    if page.next_unit_start != expect_next.then_some(unit) {
+                        return Err("DEX instruction page has an inconsistent cursor".into());
+                    }
+                }
+                verdicts.push(by_status(&Ok::<_, ()>(decoded)));
+            }
             verdicts.push(by_status(&Ok::<_, ()>(code)));
         }
     }

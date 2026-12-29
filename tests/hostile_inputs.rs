@@ -464,6 +464,103 @@ fn corpus_seeds_decode_to_independently_known_values() {
     assert_eq!(resealed, corpus::apfs_container());
 }
 
+/// Like stripped Caddy in #210, the header leaves textStart zero, the PC
+/// table ends inside .text and the function records sit past 16 MiB.
+#[test]
+fn large_go_pclntab_uses_verified_module_text() -> anyhow::Result<()> {
+    use corpus::{ELF_BASE, ELF_TEXT_OFFSET, ElfSection, le64};
+    use zword::{native_view::ImageSource, store, sweep};
+
+    let mut table = corpus::go_pclntab(true, 0, 8);
+    let records = table.split_off(96);
+    let pcln = 17 * 1024 * 1024;
+    le64(&mut table, 64, pcln);
+    table.resize(pcln as usize, 0); // Extend pctab before the function rows.
+    table.extend_from_slice(&records);
+    let section = |name, data| ElfSection {
+        name,
+        kind: 1,
+        flags: 2,
+        data,
+    };
+    let mut code = corpus::X86_64_CODE.to_vec();
+    code.extend([0xcc; 16]);
+    let mut elf = corpus::elf64(
+        62,
+        &code,
+        &[],
+        vec![
+            section(".gopclntab", table),
+            section(".go.module", vec![0; 24 * 8]),
+        ],
+        false,
+    );
+    let text = ELF_BASE + ELF_TEXT_OFFSET as u64;
+    let base = ELF_BASE + elf.extra[0].0 as u64;
+    let module = elf.extra[1].0;
+    // moduledata points at the same six slices and bounds both PCs.
+    let mut word = |index: usize, value| le64(&mut elf.bytes, module + index * 8, value);
+    word(0, base);
+    for (i, (offset, count)) in [
+        (72, 16),
+        (88, 0),
+        (88, 0),
+        (88, pcln - 88),
+        (pcln, records.len() as u64),
+        (pcln, 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        word(1 + 3 * i, base + offset);
+        word(2 + 3 * i, count);
+        word(3 + 3 * i, count);
+    }
+    word(20, text);
+    word(21, text + 16);
+    word(22, text);
+    word(23, text + 32);
+    let scratch = Scratch::new("go-large-pclntab");
+    let path = scratch.file("go.elf", &elf.bytes);
+    let found = discovery::discover(&Image::open(&path)?, checks::DISCOVERY);
+    let named: Vec<_> = found
+        .candidates
+        .iter()
+        .filter_map(|f| Some((f.address, f.name.as_deref()?)))
+        .collect();
+    assert_eq!(
+        named,
+        [(text, "main.a"), (text + 12, "main.b")],
+        "{:?}",
+        found.warnings
+    );
+
+    // Without stored input the resolver builds an unmarked (old) plan.
+    // Once attached, keep that pin readable and use a new plan for writes.
+    let root = scratch.path().join("store");
+    let id = store::hash_file(&path)?;
+    let limits = discovery::DiscoveryLimits::default();
+    let old = sweep::prepare_sweep_with_verified_source(&root, &id, limits, &path, || {
+        Ok(ImageSource::Native(path.clone()))
+    })?;
+    store::snapshot_input(&path, &root, u64::MAX)?;
+    let new = sweep::prepare_sweep(&root, &id, limits)?;
+    assert_ne!(old.sweep_id, new.sweep_id);
+    assert_eq!(
+        sweep::prepare_sweep(&root, &id, limits)?.sweep_id,
+        new.sweep_id
+    );
+    assert_eq!(
+        sweep::sweep_progress(&root, &id, &old.sweep_id)?.pending,
+        old.pending
+    );
+    let error = sweep::run_sweep_slice(&root, &id, &old.sweep_id, 1).unwrap_err();
+    assert!(format!("{error:#}").contains("read-only"), "{error:#}");
+    let done = sweep::run_sweep_slice(&root, &id, &new.sweep_id, 8)?;
+    assert_eq!((done.pending, done.failed), (0, 0));
+    Ok(())
+}
+
 /// The allocation bound is only evidence if the counting allocator is
 /// installed in this binary and sees requests of every kind.
 #[test]

@@ -54,6 +54,11 @@ pub trait Memory {
     fn code(&self, address: u64, len: usize) -> Option<Vec<u8>>;
     /// Up to `max` mapped bytes at `address`, or `None`.
     fn bytes(&self, address: u64, max: usize) -> Option<Vec<u8>>;
+
+    /// Unambiguous PE import at this exact IAT address, if known.
+    fn pe_import(&self, _address: u64) -> Option<&str> {
+        None
+    }
 }
 
 struct Group {
@@ -485,6 +490,19 @@ fn check(
             let Ok(expected) = std::str::from_utf8(&reference.target) else {
                 return Check::Unknown;
             };
+            // A COFF relocation may name the slot rather than the export.
+            // Use the full case-sensitive spelling, including C++ decoration.
+            // Do not apply this to learned names, ELF symbols or a thunk.
+            if let Some(import) = expected.strip_prefix("__imp_")
+                && !import.is_empty()
+                && let Some(actual) = memory.pe_import(target)
+            {
+                return if actual == import || actual == expected {
+                    Check::Confirmed
+                } else {
+                    Check::Contradicted
+                };
+            }
             match hard.get(&target) {
                 Some(actual) if !actual.is_empty() => {
                     if actual.iter().any(|name| index.same_name(name, expected)) {
@@ -866,6 +884,58 @@ mod tests {
         };
         let (rows, _, _) = run(&index, &memory, &[0x1000], &HashMap::new(), || true);
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn msvc_import_references_require_the_named_pe_slot() {
+        struct Slot(Bytes, &'static str);
+        impl Memory for Slot {
+            fn code(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+                self.0.code(address, len)
+            }
+            fn bytes(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+                self.0.bytes(address, len)
+            }
+            fn pe_import(&self, address: u64) -> Option<&str> {
+                (address == 0x3000).then_some(self.1)
+            }
+        }
+        let a = body(3);
+        for kind in [RefKind::Data, RefKind::Call] {
+            let reference = Reference {
+                offset: 10,
+                kind,
+                adjust: 4,
+                target: b"__imp_Sleep".to_vec(),
+            };
+            let index = Index::new(
+                vec![set(vec![signature(
+                    "wrapper",
+                    &a,
+                    vec![Mask {
+                        offset: 10,
+                        bits: vec![0; 4],
+                    }],
+                    vec![reference],
+                )])],
+                Arch::X86_64,
+            );
+            let mut data = a.clone();
+            data[10..14].copy_from_slice(&(0x3000i32 - 0x1000 - 14).to_le_bytes());
+            let mut memory = Slot(Bytes { base: 0x1000, data }, "Sleep");
+            let check = |memory: &dyn Memory, actual: &str, status: &str, count| {
+                let names = HashMap::from([(0x3000, vec![actual.to_owned()])]);
+                let (rows, _, _) = run(&index, memory, &[0x1000], &names, || true);
+                assert_eq!(rows[0].status, status);
+                assert_eq!(rows[0].references.confirmed, count);
+            };
+            check(&memory, "Sleep", "matched", 1);
+            check(&memory.0, "Sleep", "rejected", 0);
+            for other in ["SleepEx", "sleep", "Sleep@4"] {
+                memory.1 = other;
+                check(&memory, other, "rejected", 0);
+            }
+        }
     }
 
     #[test]

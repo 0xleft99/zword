@@ -15,6 +15,10 @@
 //! - `adr` and the addresses in literal pools of Game Boy Advance code;
 //! - pointer-sized values in data that equal a function start.
 //!
+//! DOS is an exception to linear decoding. Strings, jump tables, and
+//! interrupt operands can share a code segment. Follow reachable blocks
+//! and require evidence of the segment for a static data address.
+//!
 //! Everything here is inferred from bytes. A linear decode can misread data
 //! embedded in code, and a function without a declared size is decoded up to
 //! the next function start. Computed targets (register calls, jump tables,
@@ -25,7 +29,9 @@
 //! list references to an address range and from a function can stand in for
 //! [`QuickRefs`] in the one-call tools.
 
+mod dos;
 mod gba;
+mod retro;
 
 use std::{
     path::{Path, PathBuf},
@@ -62,11 +68,13 @@ pub const QUICK_REFS_SCHEMA_VERSION: u32 = 1;
 /// address (`analysis::only_reads_own_address`) from the function index of
 /// 0.2.5 on.
 /// The rows belong to one function index, so none made before is read.
-pub const QUICK_REFS_PROFILE: &str = "quick-references-v4";
+/// v5 also indexes Thumb PIC pool additions and ADR in ARM ELF images
+/// and adds reachable references for the new real-mode image formats.
+pub const QUICK_REFS_PROFILE: &str = "quick-references-v5";
 const MAGIC: &[u8; 8] = b"ZWQREF01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWQRPT01";
-pub(crate) const FILE_NAME: &str = "quick-references-v4.zwi";
-const PARTIAL_NAME: &str = "quick-references-v4.partial";
+pub(crate) const FILE_NAME: &str = "quick-references-v5.zwi";
+const PARTIAL_NAME: &str = "quick-references-v5.partial";
 /// Chained unwind records followed from one fragment to its function.
 const MAX_UNWIND_CHAIN: usize = 32;
 /// Exception directory rows read for the chained-parent table.
@@ -427,6 +435,37 @@ fn is_text_byte(byte: u8) -> bool {
     matches!(byte, b'\t' | b'\n' | b'\r' | 0x20..=0x7e | 0x80..)
 }
 
+/// A high byte immediately before the target is not by itself evidence
+/// of a shared string suffix. A negative Thumb displacement, for example,
+/// ends in FF, which cannot end a UTF-8 character.
+fn inside_text_run(image: &Image, target: u64) -> bool {
+    let Some(last) = target
+        .checked_sub(1)
+        .and_then(|at| image.read_mapped_bytes(at, 1).ok())
+        .map(|read| read.bytes[0])
+    else {
+        return false;
+    };
+    if last.is_ascii() {
+        return is_text_byte(last);
+    }
+    if last & 0xc0 != 0x80 {
+        return false;
+    }
+    (2..=4).any(|len| {
+        target
+            .checked_sub(len)
+            .and_then(|at| image.read_mapped_bytes(at, len as usize).ok())
+            .is_some_and(|read| {
+                std::str::from_utf8(&read.bytes).is_ok_and(|text| {
+                    text.chars()
+                        .next()
+                        .is_some_and(|c| c.len_utf8() == read.bytes.len() && !c.is_control())
+                })
+            })
+    })
+}
+
 /// Record the reference-anchored strings of [`QuickRefs::anchored_strings`].
 /// `rows` are sorted by target. `lengths` holds the length operands seen
 /// beside computed addresses, [`LENGTH_BYTES`] each.
@@ -510,10 +549,7 @@ fn anchored_strings(
         } else {
             AnchoredEnd::ByteBound
         };
-        let inside_run = target
-            .checked_sub(1)
-            .and_then(|before| image.read_mapped_bytes(before, 1).ok())
-            .is_some_and(|before| before.bytes.first().copied().is_some_and(is_text_byte));
+        let inside_run = inside_text_run(image, target);
         // The ordinary string index deliberately excludes runs shorter than
         // four characters. A directly referenced, NUL-terminated short run
         // is useful even though scanning every such run would be noisy.
@@ -2419,7 +2455,15 @@ pub(crate) fn arm32_literal_pool(mode: ArmMode, bytes: &[u8], pc: u64) -> Option
     }))
 }
 
-fn scan_arm32(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, mode: ArmMode) -> bool {
+fn scan_arm32(
+    scan: &mut Scan<'_>,
+    window: &mut CodeWindow<'_>,
+    mode: ArmMode,
+    image: &Image,
+) -> bool {
+    use crate::arm32::{ArmLocation, thumb_data};
+    let mut tracker =
+        (mode == ArmMode::Thumb && image.is_arm32_elf()).then(thumb_data::Tracker::default);
     let mut cursor = scan.start;
     while cursor < scan.end {
         let want = (scan.end - cursor).min(CodeWindow::BYTES as u64) as usize;
@@ -2447,6 +2491,18 @@ fn scan_arm32(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, mode: ArmMode) -
             scan.coverage.instructions_decoded += 1;
             at += size;
             cursor += size as u64;
+            if let Some(tracker) = tracker.as_mut()
+                && let Some(address) = tracker.step(pc, &chunk[at - size..at])
+                && decoded.flow().is_some()
+                && !matches!(
+                    image.arm32_location(pc),
+                    Some(ArmLocation::Code(ArmMode::Arm) | ArmLocation::Data)
+                )
+                && image.arm32_code_is_final(pc, cursor)
+                && let Some(target) = address.resolve(|slot| thumb_data::word(image, slot))
+            {
+                scan.data(RefKind::DataAddress, pc, target, size);
+            }
             let Some(target) = decoded.direct_target(pc) else {
                 if decoded.flow().is_none() {
                     scan.coverage.invalid_instructions += 1;
@@ -2496,7 +2552,7 @@ pub(crate) fn pointer_format(image: &Image) -> (usize, bool, bool) {
         // NE data holds 16-bit offsets; far pointers carry a selector.
         Some(InstructionSet::X86_16) => (2, false),
         // AVR data holds 16-bit pointers (to data, or to code words).
-        Some(InstructionSet::Avr) => (2, false),
+        Some(InstructionSet::Avr | InstructionSet::Retro(_)) => (2, false),
         Some(InstructionSet::Xtensa) => (4, false),
         Some(InstructionSet::M68k(_)) => (4, false),
         Some(InstructionSet::Mips(variant)) => (if variant.wide() { 8 } else { 4 }, false),
@@ -2794,6 +2850,9 @@ pub fn build(
             let readable = match isa {
                 Some(InstructionSet::X86) => scan_x86(&mut scan, &mut window, 64, &mut info),
                 Some(InstructionSet::X86_32) => scan_x86(&mut scan, &mut window, 32, &mut info),
+                Some(InstructionSet::X86_16) if crate::dos::is_real_mode(&image.info.format) => {
+                    dos::scan(&mut scan, image, &mut info)
+                }
                 Some(InstructionSet::X86_16) => scan_x86(&mut scan, &mut window, 16, &mut info),
                 Some(InstructionSet::Aarch64) => scan_aarch64(&mut scan, &mut window),
                 Some(InstructionSet::Arm32(default)) if image.info.format == crate::gba::FORMAT => {
@@ -2804,6 +2863,7 @@ pub fn build(
                     &mut scan,
                     &mut window,
                     function.arm_mode().unwrap_or(default),
+                    image,
                 ),
                 Some(InstructionSet::Riscv(xlen)) => scan_riscv(&mut scan, &mut window, xlen),
                 Some(InstructionSet::Power(variant)) => scan_power(
@@ -2815,6 +2875,7 @@ pub fn build(
                 ),
                 Some(InstructionSet::Sparc(variant)) => scan_sparc(&mut scan, &mut window, variant),
                 Some(InstructionSet::Avr) => scan_avr(&mut scan, &mut window),
+                Some(InstructionSet::Retro(cpu)) => retro::scan(&mut scan, image, cpu),
                 Some(InstructionSet::Xtensa) => scan_xtensa(&mut scan, &mut window),
                 Some(InstructionSet::M68k(cpu)) => scan_m68k(&mut scan, &mut window, cpu),
                 Some(InstructionSet::Mips(variant)) => scan_mips(
@@ -2839,7 +2900,14 @@ pub fn build(
     }
 
     let (width, thumb, big_endian) = pointer_format(image);
-    let data = pointer_data_ranges(root, snapshot, image);
+    let data = if crate::dos::is_real_mode(&image.info.format)
+        || crate::retro::Cpu::parse(&image.info.architecture).is_some()
+    {
+        // A raw word cannot identify a segment. Use code evidence only.
+        Vec::new()
+    } else {
+        pointer_data_ranges(root, snapshot, image)
+    };
     scan_data_pointers(
         image,
         &data,
@@ -2853,22 +2921,22 @@ pub fn build(
 
     // A 16-bit NE module's relocation records patch far pointers; the
     // internal ones are data references at the places they patch.
-    if isa == Some(InstructionSet::X86_16) {
-        if let Ok(Some(relocations)) = image.ne_relocation_index() {
-            let ne_layout = Layout::new(image);
-            let mut ne_scan = Scan {
-                layout: &ne_layout,
-                rows: &mut rows,
-                lengths: &mut Vec::new(),
-                coverage: &mut coverage,
-                function: NO_FUNCTION,
-                start: 0,
-                end: 0,
-            };
-            for (source, target) in relocations.iter() {
-                if let crate::ne::NeRelocation::Internal { address } = target {
-                    ne_scan.data(RefKind::DataAddress, *source, *address, 4);
-                }
+    if image.info.format == crate::ne::FORMAT
+        && let Ok(Some(relocations)) = image.ne_relocation_index()
+    {
+        let ne_layout = Layout::new(image);
+        let mut ne_scan = Scan {
+            layout: &ne_layout,
+            rows: &mut rows,
+            lengths: &mut Vec::new(),
+            coverage: &mut coverage,
+            function: NO_FUNCTION,
+            start: 0,
+            end: 0,
+        };
+        for (source, target) in relocations.iter() {
+            if let crate::ne::NeRelocation::Internal { address } = target {
+                ne_scan.data(RefKind::DataAddress, *source, *address, 4);
             }
         }
     }
@@ -2979,6 +3047,7 @@ pub fn build(
                 "AVR: lds and sts data addresses (reported at the ELF data VMA 0x800000 + the \
                  address) and ldi pairs loading X, Y or Z within 4 instructions"
             }
+            Some(InstructionSet::Retro(_)) => "reachable transfers and byte accesses, with block-local pointer values",
             None => "none: the instruction set has no decoder",
         }
         .to_owned(),

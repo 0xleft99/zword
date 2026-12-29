@@ -25,11 +25,20 @@
 //! callee reloads from its own stack frame is not counted: the SSA form does
 //! not follow the stack, so the reload may be the caller's value restored.
 //!
+//! On PE x64 the current profile can additionally name a volatile
+//! integer output of a non-leaf when its own code defines that register
+//! on every return. See pe_outputs for general scalar writes and pe_pair
+//! for a local buffer with a proved producer. This does not change the ABI.
+//!
 //! The summaries are recorded in the caller's graph as warnings with
 //! [`CALLEE_PRESERVES_WARNING_PREFIX`] and [`CALLEE_WRITES_WARNING_PREFIX`],
 //! for the decompiler to read (see [`keep_across_calls`] and
 //! `decompile::call_results`). They are evidence, not gaps: a graph is not
 //! partial for them.
+
+mod pe_outputs;
+mod pe_pair;
+pub(crate) mod pe_table_leaf;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -48,9 +57,8 @@ use crate::ssa::Variable;
 /// unchanged.
 pub const CALLEE_PRESERVES_WARNING_PREFIX: &str = "callee preserves: ";
 
-/// Prefix of the warning that lists, per direct callee that calls nothing,
-/// the registers and flags it leaves a value of its own in that this
-/// function reads after a call (see [`Summary::written`]).
+/// Prefix of the warning listing the registers (and, for leaves, flags)
+/// a direct callee defines and this function reads after a call (see [`Summary::written`]).
 pub const CALLEE_WRITES_WARNING_PREFIX: &str = "callee writes: ";
 
 /// Registers overwritten on a witnessed return despite the normal ABI.
@@ -114,8 +122,8 @@ pub(crate) struct Summary {
     /// Registers of [`candidates`] every normal return hands back with the
     /// value they had at entry.
     pub kept: Vec<&'static str>,
-    /// For a callee that calls nothing: the registers and flags every
-    /// normal return holds a value the callee's own code defined in. A
+    /// Registers (and for leaves, flags) whose value on every normal
+    /// return is defined by this callee, including proven PE outputs. A
     /// caller that reads one after the call reads the callee's output.
     pub written: Vec<String>,
     /// Observed nonstandard writes and whether every normal return defines one.
@@ -319,6 +327,10 @@ const BRANCH_PROOFS_DEPTH: u32 = 1 << 26;
 /// The cache depth bit of a summary whose callee graph settles call cycles
 /// to the end (`analysis::call_cycles`), which answers only for that rule.
 const CYCLES_DEPTH: u32 = 1 << 25;
+// The PE x64 output proof must never supply a historical summary, in
+// either cache order. Current PE queries can also use a nested definition
+// for a register handed back unchanged by a short forwarding wrapper.
+const PE_OUTPUT_DEPTH: u32 = 1 << 24;
 /// Distinct direct callees of one summarized callee summarized in turn.
 const MAX_NESTED_CALLEES: usize = 4;
 /// Instructions of a callee whose own callees are summarized in turn: the
@@ -336,6 +348,15 @@ pub(crate) fn summarize(image: &crate::image::Image, key: u64, target: u64) -> S
     summarize_at(image, key, target, NESTED_DEPTH).0
 }
 
+/// PE x64 only. An explicit write after a nested call can still
+/// define what the caller reads, without extending the Windows ABI.
+pub(crate) fn summarize_pe_outputs(image: &crate::image::Image, key: u64, target: u64) -> Summary {
+    if image.info.format != "pe" || image.info.architecture != "x86_64" {
+        return summarize(image, key, target);
+    }
+    summarize_at_with(image, key, target, NESTED_DEPTH, true).0
+}
+
 /// [`summarize`] looking `depth` levels into nested direct callees, with the
 /// bytes the summary rests on when it may be cached. The cache is keyed by
 /// the depth too: a summary that looked less deep must not answer for one
@@ -345,6 +366,16 @@ fn summarize_at(
     key: u64,
     target: u64,
     depth: u32,
+) -> (Summary, Option<Arc<Fingerprint>>) {
+    summarize_at_with(image, key, target, depth, false)
+}
+
+fn summarize_at_with(
+    image: &crate::image::Image,
+    key: u64,
+    target: u64,
+    depth: u32,
+    pe_outputs: bool,
 ) -> (Summary, Option<Arc<Fingerprint>>) {
     let capture = image.verified_capture_id();
     // A summary of the callee's own graph answers only under
@@ -367,6 +398,7 @@ fn summarize_at(
         Some(setting) if setting.system_summaries => KEEPS_DEPTH | SYSTEM_DEPTH,
         Some(_) => KEEPS_DEPTH,
     };
+    let setting_bits = setting_bits | if pe_outputs { PE_OUTPUT_DEPTH } else { 0 };
     let (key_depth, any_depth_key) = (depth | setting_bits, ANY_DEPTH & !setting_bits);
     let cached = (|| {
         let mut cache = image
@@ -395,7 +427,8 @@ fn summarize_at(
         crate::io_stats::count(crate::io_stats::Event::SummaryHit);
         return (summary, Some(fingerprint));
     }
-    let (summary, fingerprint, any_depth) = summarize_uncached_at(image, key, target, depth);
+    let (summary, fingerprint, any_depth) =
+        summarize_uncached_at(image, key, target, depth, pe_outputs);
     let fingerprint = fingerprint.map(|fingerprint| {
         if fingerprint.is_empty() {
             no_fingerprint()
@@ -435,7 +468,8 @@ pub(crate) fn summarize_uncached(
     image: &crate::image::Image,
     target: u64,
 ) -> (Summary, Option<Fingerprint>) {
-    let (summary, fingerprint, _) = summarize_uncached_at(image, image_key(image), target, 0);
+    let (summary, fingerprint, _) =
+        summarize_uncached_at(image, image_key(image), target, 0, false);
     (summary, fingerprint)
 }
 
@@ -451,6 +485,7 @@ fn summarize_uncached_at(
     key: u64,
     target: u64,
     depth: u32,
+    pe_outputs: bool,
 ) -> (Summary, Option<Fingerprint>, bool) {
     let candidates = candidates(&image.info.architecture, &image.info.format);
     if candidates.is_empty() {
@@ -496,12 +531,37 @@ fn summarize_uncached_at(
             code
         }
     };
-    let graph = code.to_lift();
-    let mut fingerprint = fingerprint(graph, image.verified_capture_id().is_none());
+    let basic = code.to_lift();
+    let check_exits = pe_outputs && pe_outputs::needs_no_return_proof(basic);
+    let refined = if check_exits {
+        // Reuse the existing no-return closure. CalleeCode suppresses
+        // recursive summary annotation, including in the whole-graph test.
+        let _scope = crate::analysis::callee_keeps::summarizing();
+        crate::analysis::analyze_callee_code(
+            image,
+            target,
+            SUMMARY_LIMITS,
+            crate::analysis::AnalysisProfile::Current,
+        )
+        .ok()
+        .filter(|c| pe_outputs::refined_normal_exits(c.to_lift()))
+    } else {
+        None
+    };
+    let graph = refined.as_ref().map_or(basic, |c| c.to_lift());
+    let snapshot = image.verified_capture_id().is_some();
+    // A negative no-return decision also depends on other functions
+    // and unwind metadata. A byte range of the local body cannot cover it.
+    let mut fingerprint = if check_exits && !snapshot {
+        None
+    } else {
+        fingerprint(graph, !snapshot)
+    };
+    let outputs_only = refined.is_some() || (pe_outputs && pe_outputs::closed_after_calls(graph));
     let check_preserved = image.info.format == "macho" && image.info.architecture == "aarch64";
     // Both lifts must interpret the same words as the callee traversal.
     let arm64e_x1 = image.uses_arm64e_x1_decoder();
-    if graph.status != AnalysisStatus::Complete {
+    if graph.status != AnalysisStatus::Complete && !outputs_only {
         let summary = Summary {
             preserved_writes: if check_preserved {
                 return_suffix_writes(graph, arm64e_x1)
@@ -522,7 +582,7 @@ fn summarize_uncached_at(
     let mut ir = crate::ir::lift_function_for_schema_x1(graph, schema, arm64e_x1);
     // Blocks no path from which reaches a return, for a graph whose calls
     // that do not return end their paths.
-    let ends = if returning_only {
+    let ends = if returning_only || refined.is_some() {
         ending_blocks(&ir)
     } else {
         vec![false; ir.blocks.len()]
@@ -534,8 +594,24 @@ fn summarize_uncached_at(
     // any other indirect jump (a jump table) still has no summary.
     let register_jumps =
         setting.is_some_and(|setting| setting.auth_slots) && register_jumps_only(graph);
-    let summarize_ir = |ir: &FunctionIr, candidates, check_preserved| {
-        summarize_ir_with(ir, candidates, check_preserved, &ends, register_jumps)
+    let summarize_ir = |ir: &FunctionIr, nested: &[(u64, Vec<String>)]| {
+        let mut summary = summarize_ir_with(
+            ir,
+            candidates,
+            check_preserved,
+            &ends,
+            register_jumps,
+            pe_outputs.then_some(nested),
+        );
+        if outputs_only {
+            // This proof is restricted to explicitly defined volatile
+            // integer outputs on normal exits. No preservation, flags,
+            // stack results or exceptional edges are inferred from it.
+            summary.kept.clear();
+            summary.preserved_writes.clear();
+            summary.written.retain(|r| candidates.contains(&r.as_str()));
+        }
+        summary
     };
     if graph.instruction_count <= MAX_NESTING_INSTRUCTIONS {
         let mut nested: Vec<(u64, Vec<String>)> = Vec::new();
@@ -562,15 +638,15 @@ fn summarize_uncached_at(
         // Without a nested callee to look into, every depth summarizes
         // alike.
         if callees.is_empty() || callees.len() > MAX_NESTED_CALLEES {
-            return (
-                summarize_ir(&ir, candidates, check_preserved),
-                fingerprint,
-                true,
-            );
+            return (summarize_ir(&ir, &[]), fingerprint, true);
         }
         if depth > 0 {
+            let mut observed = Vec::new();
             for callee in callees {
-                let (summary, bytes) = summarize_at(image, key, callee, depth - 1);
+                let (summary, bytes) = summarize_at_with(image, key, callee, depth - 1, pe_outputs);
+                if pe_outputs && !summary.written.is_empty() {
+                    observed.push((callee, summary.written));
+                }
                 match (&mut fingerprint, bytes) {
                     (Some(own), Some(bytes)) => own.extend(bytes.iter().cloned()),
                     _ => fingerprint = None,
@@ -583,23 +659,15 @@ fn summarize_uncached_at(
                 }
             }
             keep_across_calls(&mut ir, &nested);
-            return (
-                summarize_ir(&ir, candidates, check_preserved),
-                fingerprint,
-                false,
-            );
+            let mut summary = summarize_ir(&ir, &observed);
+            if pe_outputs && !outputs_only {
+                pe_pair::observe(image, graph, &mut summary, &mut fingerprint);
+            }
+            return (summary, fingerprint, false);
         }
-        return (
-            summarize_ir(&ir, candidates, check_preserved),
-            fingerprint,
-            false,
-        );
+        return (summarize_ir(&ir, &[]), fingerprint, false);
     }
-    (
-        summarize_ir(&ir, candidates, check_preserved),
-        fingerprint,
-        true,
-    )
+    (summarize_ir(&ir, &[]), fingerprint, true)
 }
 
 /// An incomplete callee can still show a possible overwrite: a normal
@@ -738,6 +806,7 @@ pub(crate) fn summarize_ir(
         check_preserved,
         &vec![false; ir.blocks.len()],
         false,
+        None,
     )
 }
 
@@ -826,6 +895,7 @@ pub(crate) fn summarize_ir_with(
     check_preserved: bool,
     ends: &[bool],
     register_jumps: bool,
+    nested_outputs: Option<&[(u64, Vec<String>)]>,
 ) -> Summary {
     let mut conventions: Vec<CallConvention> = Vec::new();
     for instruction in ir
@@ -852,26 +922,49 @@ pub(crate) fn summarize_ir_with(
             return Summary::default();
         }
     }
+    let pe_outputs = nested_outputs.is_some()
+        && !conventions.is_empty()
+        && conventions
+            .iter()
+            .all(|c| *c == CallConvention::MicrosoftX64);
     let options = BuildOptions {
         observe_all_exits: true,
+        call_results: pe_outputs,
         ..BuildOptions::default()
     };
     let Ok(outline) = ssa_build::Outline::of(ir, &options) else {
         return Summary::default();
     };
-    if says_nothing(&outline, candidates, &conventions, register_jumps) {
+    if !(pe_outputs && nested_outputs.is_some_and(|results| !results.is_empty()))
+        && says_nothing(
+            &outline,
+            candidates,
+            &conventions,
+            register_jumps,
+            pe_outputs,
+        )
+    {
         return Summary::default();
     }
     let Ok(build) = outline.build(&options) else {
         return Summary::default();
     };
-    summarize_returns(
+    let mut summary = summarize_returns(
         &build.function,
         candidates,
         &conventions,
         check_preserved,
         register_jumps,
-    )
+    );
+    if pe_outputs {
+        summary.written = pe_outputs::outputs(
+            &build.function,
+            candidates,
+            &summary.kept,
+            nested_outputs.unwrap_or_default(),
+        );
+    }
+    summary
 }
 
 /// Whether [`summarize_returns`] can only give an empty summary, by the way
@@ -883,6 +976,7 @@ fn says_nothing(
     candidates: &[&'static str],
     conventions: &[CallConvention],
     recovered_jumps: bool,
+    pe_outputs: bool,
 ) -> bool {
     if outline.leaves(recovered_jumps) {
         return true;
@@ -911,7 +1005,7 @@ fn says_nothing(
             if open == 0 {
                 break;
             }
-            let changes = asked_for.changes(instruction, schema);
+            let changes = asked_for.changes(instruction, schema, pe_outputs);
             open &= !changes.written;
             lost |= open & changes.lost;
             open &= !changes.lost;
@@ -970,7 +1064,12 @@ impl<'a> Asked<'a> {
         changed
     }
 
-    fn changes(&mut self, instruction: &crate::ir::InstructionIr, schema_version: u32) -> Changes {
+    fn changes(
+        &mut self,
+        instruction: &crate::ir::InstructionIr,
+        schema_version: u32,
+        pe_outputs: bool,
+    ) -> Changes {
         let mut changes = Changes::default();
         let mut kept = 0;
         for effect in &instruction.effects {
@@ -993,7 +1092,13 @@ impl<'a> Asked<'a> {
                     || matches!(value, Value::Read { location }
                         if matches!(**location, Location::Memory { .. })) =>
                 {
-                    changes.lost |= self.place(&slice.root);
+                    // A constant or load rules out preserving the old
+                    // register, but can itself be a new PE output.
+                    if pe_outputs {
+                        changes.written |= self.place(&slice.root);
+                    } else {
+                        changes.lost |= self.place(&slice.root);
+                    }
                 }
                 Effect::Write { destination, .. } => {
                     if let Location::Register { slice } = destination {
@@ -1304,7 +1409,9 @@ pub fn parse_warning(prefix: &str, warning: &str) -> Vec<(u64, Vec<String>)> {
 }
 
 fn whole_register(root: &str) -> Option<RegisterSlice> {
-    let bits = if root.starts_with('r') || root.starts_with('x') {
+    let bits = if root == "xmm0" {
+        128
+    } else if root.starts_with('r') || root.starts_with('x') {
         64
     } else {
         return None;

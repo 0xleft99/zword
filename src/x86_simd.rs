@@ -8,6 +8,13 @@ use super::{
     binary, effective_address_with_absolute, read, register_slice, zero_extends,
 };
 
+#[path = "x86_avx.rs"]
+pub(super) mod avx;
+#[path = "x86_compare_string.rs"]
+pub(super) mod implicit;
+#[path = "x86_packed.rs"]
+pub(super) mod packed;
+
 const XMM_BITS: u8 = 128;
 
 pub(super) fn lift(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {

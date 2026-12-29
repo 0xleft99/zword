@@ -209,58 +209,94 @@ impl Runner {
         let results = checked_directory(&self.directory, "results", true)?;
         let claims_dir = checked_directory(&self.directory, "claims", true)?;
         let claims = claim_batch(&claims_dir, 0, max_methods, || self.statuses(&results))?;
-        let mut processed = claims.len();
-        if processed != 0 {
-            let path = open()?;
-            let tokens: Vec<_> = claims
-                .iter()
-                .map(|(index, _)| method_token(*index))
-                .collect();
-            // A panic in one MethodDef becomes that row's failure only.
-            let artifacts = isolate_batch(&tokens, |tokens| {
-                build_pseudocode_batch_with_snapshot(
-                    &self.root,
-                    &self.plan.binary_id,
-                    tokens,
-                    &path,
-                    self.profile,
-                )
-            })?;
-            let failed = |diagnostic| MethodResult {
-                status: MethodStatus::Failed,
-                artifact_id: None,
-                error: Some(diagnostic),
-            };
-            let mut rows = Vec::with_capacity(processed);
-            for (((index, claim), token), artifact) in claims.iter().zip(tokens).zip(artifacts) {
-                let result = match artifact {
-                    Isolated::Panicked(diagnostic) => failed(diagnostic),
-                    // A store or I/O error may not repeat. Leave the row
-                    // pending until its bounded attempts are used.
-                    Isolated::Built(Err(error)) if is_transient(&error) => {
-                        match transient_member(claim, &error) {
-                            Some(diagnostic) => failed(diagnostic),
-                            None => continue,
-                        }
-                    }
-                    Isolated::Built(artifact) => self.method_result(token, artifact)?,
-                };
-                rows.push((
-                    *index,
-                    StoredResult {
-                        sweep_id: self.sweep_id.clone(),
-                        token,
-                        result,
-                    },
-                ));
-            }
-            processed = rows.len();
-            if processed != 0 {
-                sweep_results::publish_batch(&results, &rows)?;
-            }
-        }
+        let processed = if claims.is_empty() {
+            0
+        } else {
+            self.run_claims(&results, &claims, &open()?, &Default::default())?
+        };
         drop(claims);
         Ok(self.summarize(&self.statuses(&results)?, Some(processed)))
+    }
+
+    /// Drain available claims using one verified input for this invocation.
+    /// Rows held by another process or awaiting a retry can remain pending.
+    pub fn run_to_completion(
+        &self,
+        workers: usize,
+        open: impl Fn() -> Result<PathBuf> + Sync,
+    ) -> Result<Progress> {
+        let results = checked_directory(&self.directory, "results", true)?;
+        let claims_dir = checked_directory(&self.directory, "claims", true)?;
+        let path = sweep_results::SharedInput::default();
+        let snapshot = sweep_results::SharedInput::default();
+        let (statuses, processed) = sweep_results::run_all_batches(
+            &claims_dir,
+            0,
+            workers,
+            || self.statuses(&results),
+            |claims| {
+                let path = path.get(&open)?;
+                self.run_claims(&results, claims, &path, &snapshot)
+            },
+        )?;
+        Ok(self.summarize(&statuses, Some(processed)))
+    }
+
+    fn run_claims(
+        &self,
+        results: &Path,
+        claims: &[(usize, fs::File)],
+        path: &Path,
+        cache: &sweep_results::SharedInput<crate::cil_pseudocode_store::VerifiedSnapshot>,
+    ) -> Result<usize> {
+        let tokens: Vec<_> = claims
+            .iter()
+            .map(|(index, _)| method_token(*index))
+            .collect();
+        // A panic in one MethodDef becomes that row's failure only.
+        let artifacts = isolate_batch(&tokens, |tokens| {
+            build_pseudocode_batch_with_snapshot(
+                &self.root,
+                &self.plan.binary_id,
+                tokens,
+                path,
+                self.profile,
+                cache,
+            )
+        })?;
+        let failed = |diagnostic| MethodResult {
+            status: MethodStatus::Failed,
+            artifact_id: None,
+            error: Some(diagnostic),
+        };
+        let mut rows = Vec::with_capacity(claims.len());
+        for (((index, claim), token), artifact) in claims.iter().zip(tokens).zip(artifacts) {
+            let result = match artifact {
+                Isolated::Panicked(diagnostic) => failed(diagnostic),
+                // A store or I/O error may not repeat. Leave the row
+                // pending until its bounded attempts are used.
+                Isolated::Built(Err(error)) if is_transient(&error) => {
+                    match transient_member(claim, &error) {
+                        Some(diagnostic) => failed(diagnostic),
+                        None => continue,
+                    }
+                }
+                Isolated::Built(artifact) => self.method_result(token, artifact)?,
+            };
+            rows.push((
+                *index,
+                StoredResult {
+                    sweep_id: self.sweep_id.clone(),
+                    token,
+                    result,
+                },
+            ));
+        }
+        let processed = rows.len();
+        if processed != 0 {
+            sweep_results::publish_batch(results, &rows)?;
+        }
+        Ok(processed)
     }
 
     fn method_result(
@@ -337,6 +373,59 @@ impl Runner {
         };
         progress
     }
+
+    /// Visit ordered rows from a single verified index, including one page
+    /// for an empty plan. Only one page of results is materialized at a time.
+    pub fn visit_pages(
+        &self,
+        limit: usize,
+        mut visit: impl FnMut(Page) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            (1..=MAX_SWEEP_PAGE_ENTRIES).contains(&limit),
+            "CIL sweep page limit must be 1..={MAX_SWEEP_PAGE_ENTRIES}"
+        );
+        let count = self.plan.method_count;
+        let results = checked_directory(&self.directory, "results", false)?;
+        let index = sweep_results::scan_batches_for_store(&self.root, &results, count, 0)?;
+        let mut offset = 0;
+        loop {
+            let end = (offset + limit).min(count);
+            visit(self.read_indexed_page(&results, &index, offset, end)?)?;
+            if end == count {
+                return Ok(());
+            }
+            offset = end;
+        }
+    }
+
+    fn read_indexed_page(
+        &self,
+        results: &Path,
+        index: &sweep_results::ResultIndex,
+        offset: usize,
+        end: usize,
+    ) -> Result<Page> {
+        let mut entries: Vec<_> = (offset..end)
+            .map(|index| Entry {
+                token: method_token(index),
+                result: None,
+            })
+            .collect();
+        index.visit_records(results, offset..end, |index, row: StoredResult| {
+            let entry = &mut entries[index - offset];
+            validate_result_row(&self.sweep_id, entry.token, &row)?;
+            entry.result = Some(row.result);
+            Ok(())
+        })?;
+        Ok(Page {
+            binary_id: self.plan.binary_id.clone(),
+            sweep_id: self.sweep_id.clone(),
+            offset,
+            entries,
+            next_offset: (end < self.plan.method_count).then_some(end),
+        })
+    }
 }
 
 pub(crate) fn read_integrity(
@@ -401,27 +490,9 @@ pub fn read_page(
         "CIL sweep offset exceeds MethodDef count"
     );
     let end = (offset + limit).min(method_count);
-    let mut entries: Vec<_> = (offset..end)
-        .map(|index| Entry {
-            token: method_token(index),
-            result: None,
-        })
-        .collect();
     let results = checked_directory(&runner.directory, "results", false)?;
     let index = sweep_results::scan_batches_for_store(root, &results, method_count, 0)?;
-    index.visit_records(&results, offset..end, |index, row: StoredResult| {
-        let entry = &mut entries[index - offset];
-        validate_result_row(sweep_id, entry.token, &row)?;
-        entry.result = Some(row.result);
-        Ok(())
-    })?;
-    Ok(Page {
-        binary_id: binary_id.to_owned(),
-        sweep_id: sweep_id.to_owned(),
-        offset,
-        entries,
-        next_offset: (end < method_count).then_some(end),
-    })
+    runner.read_indexed_page(&results, &index, offset, end)
 }
 
 fn method_token(index: usize) -> u32 {
@@ -441,7 +512,12 @@ fn bounded_message(message: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/cil_fixture.rs"]
+mod cil_fixture;
+
+#[cfg(test)]
 mod tests {
+    use super::cil_fixture::synthetic_managed_pe;
     use super::*;
     use crate::{
         cil_pseudocode_store,
@@ -569,139 +645,100 @@ mod tests {
         Ok(())
     }
 
-    /// Build a minimal valid PE32 managed assembly with `method_count` tiny
-    /// methods (`ldc.i4.1; ret`) so full parallel sweep, `.cilpack` batching,
-    /// offline reads, and integrity checks run without any external fixture.
-    fn synthetic_managed_pe(method_count: usize) -> Vec<u8> {
-        const TEXT_RVA: u32 = 0x2000;
-        const TEXT_OFF: usize = 0x200;
-        // Tiny method body at RVA 0x2080: header = (2 << 2) | 2 = 0x0a, ldc.i4.1 (0x17), ret (0x2a).
-        const BODY_REL: usize = 0x80;
-        const META_REL: usize = 0x100;
-
-        let strings = b"\0Test\0Demo\0Run\0";
-        let blobs = [0u8, 3, 0x00, 0x00, 0x08]; // static int32 ()
-        // #~ stream: valid tables TypeDef (bit 2) and MethodDef (bit 6).
-        let mut tables = Vec::new();
-        tables.extend_from_slice(&0u32.to_le_bytes()); // Reserved
-        tables.push(2); // MajorVersion
-        tables.push(0); // MinorVersion
-        tables.push(0); // HeapSizes (all 2-byte indices)
-        tables.push(1); // Reserved
-        let valid_mask: u64 = (1 << 2) | (1 << 6);
-        tables.extend_from_slice(&valid_mask.to_le_bytes());
-        tables.extend_from_slice(&0u64.to_le_bytes()); // Sorted
-        tables.extend_from_slice(&1u32.to_le_bytes()); // TypeDef rows = 1
-        tables.extend_from_slice(&(method_count as u32).to_le_bytes()); // MethodDef rows
-        // TypeDef #1 (14 bytes): flags=0, name=6("Demo"), ns=1("Test"), extends=0, field_list=1, method_list=1
-        tables.extend_from_slice(&[0, 0, 0, 0, 6, 0, 1, 0, 0, 0, 1, 0, 1, 0]);
-        // MethodDef rows (14 bytes each): rva, impl=0, flags=0x10(static), name=11("Run"), sig=1, param=1
-        let body_rva = TEXT_RVA + BODY_REL as u32;
-        for _ in 0..method_count {
-            tables.extend_from_slice(&body_rva.to_le_bytes());
-            tables.extend_from_slice(&0u16.to_le_bytes());
-            tables.extend_from_slice(&0x0010u16.to_le_bytes());
-            tables.extend_from_slice(&11u16.to_le_bytes());
-            tables.extend_from_slice(&1u16.to_le_bytes());
-            tables.extend_from_slice(&1u16.to_le_bytes());
+    #[test]
+    fn full_sweep_resumes_slices_around_busy_rows_then_pages_offline() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let source = root.join("many.dll");
+        let count = 2 * MAX_SWEEP_PAGE_ENTRIES + 7;
+        fs::write(&source, synthetic_managed_pe(count))?;
+        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
+        let id = &snapshot.binary_id;
+        let plan = prepare_with_snapshot(root, id, &snapshot.path)?;
+        let runner = Runner::open(root, id, &plan.sweep_id)?;
+        let opens = AtomicUsize::new(0);
+        let open = || {
+            opens.fetch_add(1, Ordering::Relaxed);
+            Ok(snapshot.path.clone())
+        };
+        for workers in [0, 5] {
+            assert!(runner.run_to_completion(workers, open).is_err());
         }
-        while !tables.len().is_multiple_of(4) {
-            tables.push(0);
+        assert_eq!(opens.load(Ordering::Relaxed), 0);
+        assert!(
+            runner
+                .run_to_completion(2, || bail!("missing input"))
+                .is_err()
+        );
+        assert_eq!(runner.run_with_snapshot(2, open)?.complete, 2);
+        let locked = open_checked_lock(&runner.directory.join("claims/9.lock"))?;
+        locked.lock()?;
+        let progress = runner.run_to_completion(4, open)?;
+        assert_eq!(progress.processed_this_call, Some(count - 3));
+        assert_eq!((progress.pending, progress.complete), (1, count - 1));
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+        let busy = runner.run_to_completion(2, || bail!("all remaining claims held"))?;
+        assert_eq!((busy.pending, busy.processed_this_call), (1, Some(0)));
+        let gap = read_page(root, id, &plan.sweep_id, 9, 1)?;
+        assert!(gap.entries[0].result.is_none());
+        drop(locked);
+        let resumed = Runner::open(root, id, &plan.sweep_id)?;
+        let done = resumed.run_to_completion(1, open)?;
+        assert_eq!((done.complete, done.processed_this_call), (count, Some(1)));
+        fs::remove_file(&snapshot.path)?;
+        let replay = resumed.run_to_completion(4, || bail!("offline replay"))?;
+        assert_eq!(replay.processed_this_call, Some(0));
+        let mut next = 0;
+        resumed.visit_pages(61, |page| {
+            assert_eq!(page.offset, next);
+            let regular = read_page(root, id, &plan.sweep_id, next, 61)?;
+            assert_eq!(serde_json::to_vec(&regular)?, serde_json::to_vec(&page)?);
+            for entry in page.entries {
+                assert_eq!(entry.token, method_token(next));
+                let result = entry.result.context("expected result")?;
+                assert_eq!(result.status, MethodStatus::Complete);
+                assert!(result.artifact_id.is_some());
+                next += 1;
+            }
+            assert_eq!(page.next_offset, (next < count).then_some(next));
+            Ok(())
+        })?;
+        assert_eq!(next, count);
+        for limit in [0, MAX_SWEEP_PAGE_ENTRIES + 1] {
+            assert!(resumed.visit_pages(limit, |_| Ok(())).is_err());
         }
-        let mut strings_padded = strings.to_vec();
-        while !strings_padded.len().is_multiple_of(4) {
-            strings_padded.push(0);
-        }
-        let mut blobs_padded = blobs.to_vec();
-        while !blobs_padded.len().is_multiple_of(4) {
-            blobs_padded.push(0);
-        }
-
-        // BSJB metadata root
-        let version = b"v4.0.30319\0\0"; // 12 bytes
-        let mut meta = Vec::new();
-        meta.extend_from_slice(&0x424a_5342u32.to_le_bytes()); // BSJB
-        meta.extend_from_slice(&1u16.to_le_bytes());
-        meta.extend_from_slice(&1u16.to_le_bytes());
-        meta.extend_from_slice(&0u32.to_le_bytes());
-        meta.extend_from_slice(&(version.len() as u32).to_le_bytes());
-        meta.extend_from_slice(version);
-        meta.extend_from_slice(&0u16.to_le_bytes()); // Flags
-        meta.extend_from_slice(&3u16.to_le_bytes()); // 3 streams: #~, #Strings, #Blob
-        let hdr_tables = meta.len();
-        meta.extend_from_slice(&[0u8; 8]);
-        meta.extend_from_slice(b"#~\0\0");
-        let hdr_strings = meta.len();
-        meta.extend_from_slice(&[0u8; 8]);
-        meta.extend_from_slice(b"#Strings\0\0\0\0");
-        let hdr_blobs = meta.len();
-        meta.extend_from_slice(&[0u8; 8]);
-        meta.extend_from_slice(b"#Blob\0\0\0");
-
-        let off_tables = meta.len() as u32;
-        meta.extend_from_slice(&tables);
-        let off_strings = meta.len() as u32;
-        meta.extend_from_slice(&strings_padded);
-        let off_blobs = meta.len() as u32;
-        meta.extend_from_slice(&blobs_padded);
-
-        meta[hdr_tables..hdr_tables + 4].copy_from_slice(&off_tables.to_le_bytes());
-        meta[hdr_tables + 4..hdr_tables + 8].copy_from_slice(&(tables.len() as u32).to_le_bytes());
-        meta[hdr_strings..hdr_strings + 4].copy_from_slice(&off_strings.to_le_bytes());
-        meta[hdr_strings + 4..hdr_strings + 8]
-            .copy_from_slice(&(strings_padded.len() as u32).to_le_bytes());
-        meta[hdr_blobs..hdr_blobs + 4].copy_from_slice(&off_blobs.to_le_bytes());
-        meta[hdr_blobs + 4..hdr_blobs + 8]
-            .copy_from_slice(&(blobs_padded.len() as u32).to_le_bytes());
-
-        let text_len = (META_REL + meta.len()).next_multiple_of(0x200);
-        let mut pe = vec![0u8; TEXT_OFF + text_len];
-        // DOS header
-        pe[0..2].copy_from_slice(b"MZ");
-        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        // PE signature + COFF header at 0x80
-        let pe_off = 0x80usize;
-        pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
-        pe[pe_off + 4..pe_off + 6].copy_from_slice(&0x014cu16.to_le_bytes()); // i386
-        pe[pe_off + 6..pe_off + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
-        let opt_size = 224u16; // PE32 optional header
-        pe[pe_off + 20..pe_off + 22].copy_from_slice(&opt_size.to_le_bytes());
-        pe[pe_off + 22..pe_off + 24].copy_from_slice(&0x2102u16.to_le_bytes());
-        // PE32 optional header at pe_off + 24
-        let opt = pe_off + 24;
-        pe[opt..opt + 2].copy_from_slice(&0x010bu16.to_le_bytes()); // PE32
-        pe[opt + 56..opt + 60]
-            .copy_from_slice(&((TEXT_RVA + text_len as u32) + 0x1000).to_le_bytes());
-        pe[opt + 60..opt + 64].copy_from_slice(&(TEXT_OFF as u32).to_le_bytes());
-        pe[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
-        // DataDirectory[14] (COM Descriptor / CLI header) at opt + 96 + 14*8 = opt + 208
-        pe[opt + 208..opt + 212].copy_from_slice(&TEXT_RVA.to_le_bytes());
-        pe[opt + 212..opt + 216].copy_from_slice(&72u32.to_le_bytes());
-        // Section header .text at opt + 224
-        let sec = opt + opt_size as usize;
-        pe[sec..sec + 5].copy_from_slice(b".text");
-        pe[sec + 8..sec + 12].copy_from_slice(&(text_len as u32).to_le_bytes());
-        pe[sec + 12..sec + 16].copy_from_slice(&TEXT_RVA.to_le_bytes());
-        pe[sec + 16..sec + 20].copy_from_slice(&(text_len as u32).to_le_bytes());
-        pe[sec + 20..sec + 24].copy_from_slice(&(TEXT_OFF as u32).to_le_bytes());
-        pe[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
-        // CLI header (72 bytes) at TEXT_OFF
-        pe[TEXT_OFF..TEXT_OFF + 4].copy_from_slice(&72u32.to_le_bytes()); // cb
-        pe[TEXT_OFF + 4..TEXT_OFF + 6].copy_from_slice(&2u16.to_le_bytes()); // MajorRuntimeVersion
-        pe[TEXT_OFF + 6..TEXT_OFF + 8].copy_from_slice(&5u16.to_le_bytes()); // MinorRuntimeVersion
-        pe[TEXT_OFF + 8..TEXT_OFF + 12]
-            .copy_from_slice(&(TEXT_RVA + META_REL as u32).to_le_bytes());
-        pe[TEXT_OFF + 12..TEXT_OFF + 16].copy_from_slice(&(meta.len() as u32).to_le_bytes());
-        pe[TEXT_OFF + 16..TEXT_OFF + 20].copy_from_slice(&1u32.to_le_bytes()); // ILONLY
-        // Tiny method body at TEXT_OFF + BODY_REL
-        pe[TEXT_OFF + BODY_REL..TEXT_OFF + BODY_REL + 3].copy_from_slice(&[0x0a, 0x17, 0x2a]);
-        // Metadata root at TEXT_OFF + META_REL
-        pe[TEXT_OFF + META_REL..TEXT_OFF + META_REL + meta.len()].copy_from_slice(&meta);
-        pe
+        assert!(resumed.visit_pages(1, |_| bail!("sink closed")).is_err());
+        Ok(())
     }
 
     #[test]
-    fn v3_to_v5_plans_sweep_one_managed_assembly_side_by_side() -> Result<()> {
+    fn empty_assembly_has_one_terminal_page_and_does_not_load_input() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let source = root.join("empty.dll");
+        fs::write(&source, synthetic_managed_pe(0))?;
+        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
+        let id = &snapshot.binary_id;
+        let plan = prepare_with_snapshot(root, id, &snapshot.path)?;
+        let runner = Runner::open(root, id, &plan.sweep_id)?;
+        let progress = runner.run_to_completion(2, || bail!("no bodies"))?;
+        assert_eq!(
+            (progress.method_count, progress.processed_this_call),
+            (0, Some(0))
+        );
+        let mut pages = 0;
+        runner.visit_pages(128, |page| {
+            pages += 1;
+            assert!(page.entries.is_empty() && page.next_offset.is_none());
+            Ok(())
+        })?;
+        assert_eq!(pages, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn v3_to_v7_plans_sweep_one_managed_assembly_side_by_side() -> Result<()> {
         let (_test_root, scratch) = test_materialization()?;
         let root = scratch.directory();
         let source = root.join("synthetic-3.dll");
@@ -709,7 +746,7 @@ mod tests {
         let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
         let binary_id = &snapshot.binary_id;
 
-        // A new plan is v5.
+        // A new plan is v7.
         let prepared = prepare_with_snapshot(root, binary_id, &snapshot.path)?;
         assert_eq!(prepared.method_count, 3);
         let current = Runner::open(root, binary_id, &prepared.sweep_id)?
@@ -719,8 +756,8 @@ mod tests {
             (3, 0, 0)
         );
 
-        let mut plans = vec![(prepared.sweep_id, 5)];
-        for schema in [3, 4] {
+        let mut plans = vec![(prepared.sweep_id, 7)];
+        for schema in [3, 4, 5, 6] {
             let plan = format!(
                 r#"{{"binary_id":"{binary_id}","profile":"cil_pseudocode-v{schema}","method_count":3}}"#
             );
@@ -790,7 +827,7 @@ mod tests {
             method_token(1),
             &snapshot.path,
         )?;
-        assert_eq!(current.metadata.schema_version, 5);
+        assert_eq!(current.metadata.schema_version, 7);
         let runner = Runner::open(root, binary_id, &sweep_id)?;
         let progress = runner.run_with_snapshot(1, || Ok(snapshot.path.clone()))?;
         assert_eq!((progress.unsupported, progress.pending), (2, 0));
@@ -814,7 +851,7 @@ mod tests {
             0,
             1,
         )?;
-        assert_eq!(artifact.artifact.metadata.schema_version, 5);
+        assert_eq!(artifact.artifact.metadata.schema_version, 7);
         Ok(())
     }
 

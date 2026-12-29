@@ -236,6 +236,17 @@ impl GraphSideInfo {
     }
 
     pub fn from_graph(graph: &FunctionGraph) -> Self {
+        let mut check = crate::jump_table::check_selections(graph);
+        let mut jump_tables = Vec::new();
+        for block in &graph.blocks {
+            for instruction in &block.instructions {
+                if let Some(table) = instruction.jump_table.as_deref()
+                    && check(block, instruction, table)
+                {
+                    jump_tables.push((instruction.address, table.clone()));
+                }
+            }
+        }
         Self {
             second_registers: Default::default(),
             own_convention: Default::default(),
@@ -244,17 +255,7 @@ impl GraphSideInfo {
             arm_mode: graph.arm_mode,
             graph_partial: has_unaccounted_gaps(graph),
             call_targets: graph.call_targets.clone(),
-            jump_tables: graph
-                .blocks
-                .iter()
-                .flat_map(|block| &block.instructions)
-                .filter_map(|instruction| {
-                    instruction
-                        .jump_table
-                        .as_ref()
-                        .map(|table| (instruction.address, (**table).clone()))
-                })
-                .collect(),
+            jump_tables,
             tail_jumps: Self::tail_jumps_of(graph),
             fragment_exits: graph
                 .warnings
@@ -348,6 +349,24 @@ impl GraphSideInfo {
                 // (`with_exception_continuations`), each with the warnings
                 // of its own traversal; one that is not is reported there.
                 side.graph_partial = warnings_leave_gaps(graph.status, &pe_catch::warnings(graph));
+            }
+            if profile.has_revision_1() && !pe_catch::fh3_catches(graph).is_empty() {
+                // The callback addresses and unresolved virtual calls get
+                // their own reasons. Do not report the same gap again as
+                // missing IR in the ordinary execution path.
+                let combined = profile.has_revision_3()
+                    && profile.renders_pe_catch_continuations()
+                    && pe_catch::has_continuations(graph);
+                let warnings = if combined {
+                    pe_catch::warnings(graph)
+                } else {
+                    Vec::new()
+                };
+                let warnings = if combined { &warnings } else { &graph.warnings };
+                side.graph_partial = graph.status != AnalysisStatus::Complete
+                    && warnings.iter().any(|warning| {
+                        !warning.starts_with("Windows FH3 catch at 0x") && leaves_gap(warning)
+                    });
             }
             if profile.has_landing_pads() && pe_catch::has_landing_pads(graph) {
                 // The landing pads are rendered after the body, each with
@@ -661,6 +680,17 @@ pub fn run(graph: &FunctionGraph, context: &Context) -> Output {
 /// As `run`, with names and prototypes of callees from `callees`; see
 /// `run_owned_with`.
 pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSource) -> Output {
+    run_observed(graph, context, callees, None)
+}
+
+/// Only the text checker asks to retain the separate routines. The
+/// library and sweep still release each one as soon as it has printed.
+pub(super) fn run_observed(
+    graph: &FunctionGraph,
+    context: &Context,
+    callees: &dyn CalleeSource,
+    routines: Option<&mut super::structure_check::Routines>,
+) -> Output {
     super::cancel::scoped(context.token(), || {
         let facts = super::graph_facts::GraphFacts::default();
         let profile = facts.select_with_callees(context.profile, graph, callees);
@@ -697,6 +727,7 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
                     continuations,
                     profile,
                     callees,
+                    routines,
                 ),
                 recovery,
                 expected,
@@ -877,7 +908,22 @@ fn with_unwind_parts(
             routines.insert(pad, routine);
         }
     }
-    super::unwind_parts::apply(&mut output.decompilation, parts, routines);
+    let inserted = super::unwind_parts::apply(&mut output.decompilation, parts, routines);
+    // The main body and any already attached exception routines were
+    // positioned before the unwind header. Shift both views in lockstep.
+    if let Some(doc) = output.provenance.as_mut() {
+        for site in &mut doc.strings {
+            site.line += inserted as u32;
+        }
+        for routine in &mut doc.routines {
+            routine.shift(inserted);
+        }
+    }
+    if let Some(types) = &mut output.decompilation.library_types {
+        for scope in &mut types.routines {
+            scope.first_line += inserted;
+        }
+    }
     finish_parameters(output)
 }
 
@@ -936,6 +982,7 @@ pub fn run_owned_with(
                     continuations,
                     profile,
                     callees,
+                    None,
                 ),
                 recovery,
                 expected,
@@ -1133,6 +1180,7 @@ pub(crate) fn run_owned_selected_with_signature(
                 && (exports.is_none() || fork.profile.has_current_signature_reads())
                 && continuations.sections.is_empty()
                 && continuations.notes.is_empty()
+                && continuations.fh3_gaps.is_empty()
                 && !expected
                 && !profile.annotates_pe_resource_calls()
                 && !fork.profile.annotates_pe_resource_calls()
@@ -1189,7 +1237,7 @@ pub(crate) fn run_owned_selected_with_signature(
         };
         with_unwind_parts(
             with_detached_documents(
-                with_exception_continuations(output, continuations, profile, callees),
+                with_exception_continuations(output, continuations, profile, callees, None),
                 recovery,
                 expected,
                 cleanup,
@@ -1250,6 +1298,7 @@ pub(crate) fn read_signature(
             || expected
             || profile.annotates_pe_resource_calls()
             || profile.names_pe32_import_thunks()
+            || profile.has_revision_1() && !pe_catch::fh3_catches(&graph).is_empty()
             || !exception_continuations(&graph, profile).sections.is_empty()
         {
             let (entry, format, architecture) = (
@@ -1333,16 +1382,20 @@ fn cleanup_document(
 /// What the text of a function says behind its body of the code that only an
 /// exception reaches (`pe_catch`).
 struct Exceptional {
+    /// Indexed by call instruction, independent of the ordinary CFG.
+    protection: std::collections::BTreeMap<u64, provenance::CallProtection>,
     /// Its continuations, each a routine of its own.
     sections: Vec<pe_catch::Section>,
     /// Lines about handlers that no continuation follows.
     notes: Vec<String>,
+    /// What is unknown about the transfer from each catch.
+    fh3_gaps: Vec<(u64, String)>,
 }
 
 /// The continuations of a PE32+ x86-64 function that only an exception
 /// reaches, for a profile that renders them (`pe_catch`).
 fn exception_continuations(graph: &FunctionGraph, profile: &SemanticProfile) -> Exceptional {
-    let sections = if profile.renders_pe_catch_continuations() {
+    let mut sections = if profile.renders_pe_catch_continuations() {
         pe_catch::sections(graph)
     } else if profile.has_landing_pads() {
         pe_catch::pad_sections(graph)
@@ -1354,7 +1407,24 @@ fn exception_continuations(graph: &FunctionGraph, profile: &SemanticProfile) -> 
     } else {
         Vec::new()
     };
-    Exceptional { sections, notes }
+    // A handler without a decoded continuation does not select the
+    // continuation profile. The disclosure applies to ordinary rows too.
+    let fh3_gaps = if profile.has_revision_1() {
+        sections.extend(pe_catch::fh3_sections(graph, profile.has_revision_3()));
+        pe_catch::fh3_gaps(graph, profile.has_revision_3())
+    } else {
+        Vec::new()
+    };
+    Exceptional {
+        protection: if profile.has_revision_4() {
+            provenance::CallProtection::collect(graph, profile)
+        } else {
+            Default::default()
+        },
+        sections,
+        notes,
+        fh3_gaps,
+    }
 }
 
 /// Decompile each continuation as a routine of its own and put its text
@@ -1370,8 +1440,41 @@ fn with_exception_continuations(
     exceptional: Exceptional,
     profile: &'static SemanticProfile,
     callees: &dyn CalleeSource,
+    mut routines: Option<&mut super::structure_check::Routines>,
 ) -> Output {
-    let Exceptional { sections, notes } = exceptional;
+    let Exceptional {
+        mut protection,
+        sections,
+        mut notes,
+        fh3_gaps,
+    } = exceptional;
+    if profile.has_revision_5()
+        && let Some(doc) = &output.provenance
+    {
+        notes.extend(doc.flow_notes(&output.decompilation.lines));
+    }
+    if !protection.is_empty() {
+        if profile.has_revision_7() {
+            provenance::CallProtection::name_catches(&mut protection, callees);
+        }
+        if let Some(doc) = output.provenance.as_mut() {
+            provenance::CallProtection::attach(&protection, &mut doc.calls);
+        }
+        notes.extend(provenance::CallProtection::notes(
+            &protection,
+            &output.decompilation.lines,
+            profile.has_revision_5(),
+        ));
+    }
+    if !fh3_gaps.is_empty()
+        && let Some(summary) = &mut output.decompilation.confidence
+    {
+        summary.min = Confidence::Low;
+    }
+    for (address, reason) in fh3_gaps {
+        output.decompilation.unknown(Some(address), reason.clone());
+        notes.push(format!("// {reason}"));
+    }
     if sections.is_empty() && notes.is_empty() {
         return output;
     }
@@ -1404,9 +1507,12 @@ fn with_exception_continuations(
             break;
         }
         bytes += note.len() + 1;
+        if let Some(records) = &mut routines {
+            records.note(&note);
+        }
         output.decompilation.lines.push(pe_catch::comment(note));
     }
-    for section in sections {
+    for mut section in sections {
         let address = section.address;
         let kind = section.kind;
         let label = kind.label();
@@ -1420,11 +1526,15 @@ fn with_exception_continuations(
             );
             continue;
         }
-        let not_rendered = |output: &mut Output, reason: &str| {
+        let mut not_rendered = |output: &mut Output, reason: &str| {
             if output.decompilation.lines.len() + 1 < super::MAX_LINES {
-                output.decompilation.lines.push(pe_catch::comment(format!(
+                let note = format!(
                     "// {label} 0x{address:x}: code of this function that only an exception reaches; not rendered: {reason}"
-                )));
+                );
+                if let Some(records) = &mut routines {
+                    records.note(&note);
+                }
+                output.decompilation.lines.push(pe_catch::comment(note));
             }
             output
                 .decompilation
@@ -1442,7 +1552,7 @@ fn with_exception_continuations(
         // from that routine's own calls only for the bit 71 pad renderer.
         let profile = match kind {
             pe_catch::Kind::LandingPad => profile::with_precise_noreturn_for_graph(profile, &graph),
-            pe_catch::Kind::Continuation => profile,
+            pe_catch::Kind::Continuation | pe_catch::Kind::Fh3Handler => profile,
         };
         let ir = lift_function_for_profile(&graph, profile);
         let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
@@ -1463,34 +1573,88 @@ fn with_exception_continuations(
         if let Some(defined) = kind.defined_live_ins() {
             check_pad_live_ins(&mut output.decompilation, address, &routine, defined);
         }
-        let routine = routine.decompilation;
+        let body = &routine.decompilation;
+        if profile.has_revision_5()
+            && let Some(doc) = &routine.provenance
+        {
+            section.notes.extend(doc.flow_notes(&body.lines));
+        }
+        if !protection.is_empty() && kind == pe_catch::Kind::Continuation {
+            section.notes.extend(provenance::CallProtection::notes(
+                &protection,
+                &body.lines,
+                profile.has_revision_5(),
+            ));
+        }
+        let (from, to) = pe_catch::routine_names_of(kind, address);
+        let scoped = profile.has_revision_3() && kind != pe_catch::Kind::LandingPad;
         let added: usize = section
             .notes
             .iter()
             .map(|note| note.len() + 1)
-            .chain(routine.lines.iter().map(|line| line.text.len() + 1))
+            .chain(body.lines.iter().map(|line| {
+                if scoped {
+                    provenance::routines::rendered_len(line, &from, &to) + 1
+                } else {
+                    line.text.len() + 1
+                }
+            }))
             .sum();
-        let lines = output.decompilation.lines.len() + section.notes.len() + routine.lines.len();
+        let lines = output.decompilation.lines.len() + section.notes.len() + body.lines.len();
         if lines >= super::MAX_LINES || bytes + added >= super::MAX_TEXT_BYTES {
             not_rendered(&mut output, "the text would exceed the pseudocode limit");
             continue;
         }
         bytes += added;
+        if scoped
+            && let (Some(dst), Some(src)) =
+                (output.provenance.as_mut(), routine.provenance.as_ref())
+        {
+            let first = output.decompilation.lines.len() + section.notes.len();
+            let mut child = provenance::StoredRoutine::capture(body, src, kind, first, &from, &to);
+            if profile.has_revision_4() {
+                child.calls.clone_from(&src.calls);
+                if !protection.is_empty() && kind == pe_catch::Kind::Continuation {
+                    provenance::CallProtection::attach(&protection, &mut child.calls);
+                }
+            }
+            let report = output.decompilation.library_types.get_or_insert_with(|| {
+                super::library_types::LibraryTypes {
+                    basis: "inferred".to_owned(),
+                    ..Default::default()
+                }
+            });
+            report.routines.push(child.annotations.scope);
+            dst.routines.push(child);
+        }
+        let routine = if let Some(records) = &mut routines {
+            for note in &section.notes {
+                records.note(note);
+            }
+            let text = routine.decompilation.clone();
+            records.routine(address, kind, routine);
+            text
+        } else {
+            routine.decompilation
+        };
         output
             .decompilation
             .lines
             .extend(section.notes.into_iter().map(pe_catch::comment));
-        let (from, to) = pe_catch::routine_names_of(kind, address);
         output
             .decompilation
             .lines
             .extend(routine.lines.into_iter().map(|mut line| {
-                // The tokens index the routine's own provenance document,
-                // which is not stored.
-                line.tokens = Vec::new();
                 if line.text.contains(&from) {
-                    line.text = line.text.replace(&from, &to);
+                    line.text = if scoped {
+                        provenance::routines::relabel(&line, &from, &to)
+                    } else {
+                        line.text.replace(&from, &to)
+                    };
                 }
+                // The parent's tokens may only index the parent's SSA.
+                // Resolved child uses are kept under their routine entry.
+                line.tokens = Vec::new();
                 line
             }));
         if routine.status != DecompilationStatus::Complete && routine.unknowns.is_empty() {
@@ -1499,7 +1663,7 @@ fn with_exception_continuations(
                 .unknown(Some(address), format!("{label} is partial"));
         }
         for unknown in routine.unknowns {
-            let article = if kind == pe_catch::Kind::Continuation {
+            let article = if kind != pe_catch::Kind::LandingPad {
                 "an"
             } else {
                 "a"
@@ -1514,6 +1678,7 @@ fn with_exception_continuations(
             (output.decompilation.confidence.as_mut(), routine.confidence)
         {
             total.abi_assumed_calls += part.abi_assumed_calls;
+            total.abi_result_assumptions += part.abi_result_assumptions;
             total.prototype_calls += part.prototype_calls;
             total.documented_arc_signature_calls += part.documented_arc_signature_calls;
             total.summary_calls += part.summary_calls;
@@ -1733,6 +1898,7 @@ fn confidence(
     });
     ConfidenceSummary {
         abi_assumed_calls,
+        abi_result_assumptions: u32::from(stats.abi_result_assumed),
         prototype_calls: count(|call| call.arity == Source::Prototype),
         documented_arc_signature_calls: count(|call| {
             call.signature_evidence == Some(calls::SignatureEvidence::ObjcArcRuntimeContract)
@@ -1746,7 +1912,11 @@ fn confidence(
         unstructured_edges: stats.tree.gotos,
         min: if stats.live_unknowns > 0 || low_argument {
             Confidence::Low
-        } else if abi_assumed_calls > 0 || hidden_saves > 0 || calls.assumed_floats {
+        } else if abi_assumed_calls > 0
+            || stats.abi_result_assumed
+            || hidden_saves > 0
+            || calls.assumed_floats
+        {
             Confidence::Medium
         } else {
             Confidence::High
@@ -1754,6 +1924,14 @@ fn confidence(
         undecided_result: stats.undecided_result
             || stats.integer_left.is_some() && !stats.result_declared
             || stats.float_result_left.is_some(),
+        return_width_fallback: stats.eax_width_fallback.then(|| {
+            super::confidence::ReturnWidthFallback {
+                register: "rax".into(),
+                register_bits: 64,
+                value_bits_at_most: 32,
+            }
+        }),
+        register_convention_unknown: false,
         uncertain_parameters: summary.uncertain_parameters(),
     }
 }
@@ -2150,6 +2328,14 @@ fn native_forked(
         if let Some(CallConvention::I386(_)) = convention {
             return None;
         }
+        if profile.output_revision() >= 3
+            && convention == Some(CallConvention::MicrosoftX64)
+            && side.format == "pe"
+            && side.architecture == "x86_64"
+            && !side.graph_partial
+        {
+            return super::pair_results::pe::plan(ir, callees);
+        }
         super::pair_results::plan(
             ir,
             convention,
@@ -2305,24 +2491,68 @@ fn native_forked(
     // The registers beside the arguments that this function makes for its
     // caller. What the functions called do with them is asked for behind the
     // build (`build_asking`).
-    let side_registers_of =
-        |ir: &FunctionIr, side: Option<&GraphSideInfo>, sites: &mut super::xmm_results::Sites| {
-            if !(calls_pass && profile.has_outputs_025_later()) {
-                return;
+    let side_registers_of = |ir: &FunctionIr,
+                             mut side: Option<&mut GraphSideInfo>,
+                             sites: &mut super::xmm_results::Sites| {
+        if !(calls_pass && profile.has_outputs_025_later()) {
+            return;
+        }
+        let convention = super::entry_registers::convention(ir, side.as_deref(), profile);
+        sites.asks_beside = convention;
+        if profile.has_revision_4()
+            && let Some(side) = side.as_deref_mut()
+        {
+            super::pe_calls::observe(ir, side, callees, sites);
+            if profile.has_revision_7() && side.format == "pe" && side.architecture == "x86_64" {
+                calls::msvc::observe(ir, sites, callees);
             }
-            let convention = super::entry_registers::convention(ir, side, profile);
-            sites.asks_beside = convention;
-            if side.is_some_and(|side| !side.landing_pad) && sites.left_returns.is_empty() {
-                sites.left_returns = super::left_registers::observed(ir, convention, callees);
+        }
+        if side.as_ref().is_some_and(|side| !side.landing_pad) && sites.left_returns.is_empty() {
+            sites.left_returns = super::left_registers::observed(ir, convention, callees);
+        }
+        // Keep a possible second SSE result live before SSA removes
+        // its producer. This is weaker than a two-member prototype.
+        if profile.has_revision_1() && side.is_some_and(|side| !side.landing_pad) {
+            for &at in &sites.float_alone.computed_xmm1 {
+                let left = sites.left_returns.entry(at).or_default();
+                if !left.contains(&"xmm1") {
+                    left.push("xmm1");
+                }
             }
-        };
-    side_registers_of(&ir, side.as_ref(), &mut sites);
+        }
+    };
+    side_registers_of(&ir, side.as_mut(), &mut sites);
+    let keep_xmm0 = calls_pass
+        && profile.has_revision_1()
+        && float_convention == Some(super::xmm_results::FloatConvention::SysVAmd64);
+    if keep_xmm0 {
+        super::call_results::keep_xmm0_for_arguments(&mut ir, &sites, callees);
+    }
     if let Some(side) = side.as_mut() {
         side.float_sites = sites.clone();
     }
     // The instructions that order the memory accesses around them, by the
     // graph's processor (`memory_order`).
+    let can_copy = profile.has_revision_1()
+        && super::callees::arm32_output_profile(profile)
+        && side.as_ref().is_some_and(|s| {
+            s.format == "elf" && s.architecture == "arm" && !s.arm32_vfp_arguments
+        });
+    let copied = |ir: &FunctionIr| {
+        if can_copy {
+            let mask = super::arm32_copies::stored_lanes(ir);
+            if mask != 0 && callees.arm32_base_pcs() {
+                return mask;
+            }
+        }
+        0
+    };
     let ordered = BuildOptions {
+        arm32_copied: copied(&ir),
+        r5900_outputs: profile.has_revision_1()
+            && side.as_ref().is_some_and(|s| {
+                s.format == "elf" && s.architecture == crate::mips::R5900_ARCHITECTURE
+            }),
         memory_order: side
             .as_ref()
             .filter(|_| profile.has_outputs_025_later())
@@ -2330,6 +2560,24 @@ fn native_forked(
         ..options.clone()
     };
     let options = &ordered;
+    // Keep historical requests and oversized IR on the original envelope.
+    // A dense switch can need more block headers than an ordinary graph
+    // despite staying well below the general instruction budget.
+    let max_blocks = if profile.has_revision_3()
+        && side
+            .as_ref()
+            .is_some_and(|s| s.format == "pe" && s.architecture == "x86_64")
+        && ir.blocks.len() <= super::limits::DENSE_PE_BLOCKS
+        && ir
+            .blocks
+            .iter()
+            .try_fold(0usize, |total, b| total.checked_add(b.instructions.len()))
+            .is_some_and(|n| n <= super::limits::DENSE_PE_INSTRUCTIONS)
+    {
+        super::limits::DENSE_PE_BLOCKS
+    } else {
+        super::limits::MAX_BLOCKS
+    };
     // The build, and the work spent on one in front of it. The function as it
     // is built says which of the functions it calls are worth asking what they
     // read and leave changed beside the arguments. Where one has an answer,
@@ -2347,6 +2595,7 @@ fn native_forked(
                 keeps_stack_check_x12,
                 side.map_or(&[][..], |side| &side.callee_overwrites_preserved),
                 sites,
+                max_blocks,
             )
         };
         let built = build(side.as_deref(), sites);
@@ -2359,7 +2608,7 @@ fn native_forked(
             return (built, 0);
         }
         sites.entry_inputs = asked.inputs;
-        sites.left_behind = asked.behind;
+        sites.left_behind.extend(asked.behind);
         sites.entry_jumps = asked.jumps;
         let work = first.stats.work;
         let Some(side) = side else {
@@ -2460,6 +2709,7 @@ fn native_forked(
                     super::pe_stack_probe::keep_registers(&mut again, callees);
                 }
                 let retry_options = BuildOptions {
+                    arm32_copied: copied(&again),
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()
                 };
@@ -2522,7 +2772,10 @@ fn native_forked(
                 if let Some(plan) = &retry_m68k {
                     retry_sites.left_returns = plan.observed();
                 }
-                side_registers_of(&again, Some(&trimmed_side), &mut retry_sites);
+                side_registers_of(&again, Some(&mut trimmed_side), &mut retry_sites);
+                if keep_xmm0 {
+                    super::call_results::keep_xmm0_for_arguments(&mut again, &retry_sites, callees);
+                }
                 trimmed_side.float_sites = retry_sites.clone();
                 let (retried, asked) = build_asking(
                     &again,
@@ -2581,9 +2834,13 @@ fn native_forked(
     match built {
         Ok(build) => {
             let mut function = build.function;
-            function.device_memory = side
+            function.mcs51_memory = side
                 .as_ref()
-                .is_some_and(|side| side.format == crate::gba::FORMAT);
+                .is_some_and(|s| s.format == "raw_firmware" && s.architecture == "8051");
+            function.device_memory = function.mcs51_memory
+                || side
+                    .as_ref()
+                    .is_some_and(|side| side.format == crate::gba::FORMAT);
             if calls_pass {
                 if only_assumed_calls_are_inexact(&ir, side.as_ref()) {
                     function
@@ -2592,6 +2849,10 @@ fn native_forked(
                 }
             }
             function.joined_lanes = profile.has_outputs_025_later();
+            function.copied_unknown_returns = profile.has_revision_4()
+                && side
+                    .as_ref()
+                    .is_some_and(|s| s.format == "pe" && s.architecture == "x86_64");
             // What the function itself does with the registers in which its
             // convention passes nothing. Simplification can drop the marks of
             // that, so they are looked for in front of it.
@@ -2609,7 +2870,19 @@ fn native_forked(
                 super::xmm_results::report_from(&float_hidden, &mut function);
             }
             if let Some(side) = side.as_ref() {
-                super::float_returns::note_width(&mut function, &side.float_sites.float_alone);
+                let found = &side.float_sites.float_alone;
+                super::float_returns::note_width(&mut function, found);
+                if profile.output_revision() >= 2 {
+                    function.packed_v0_return = super::float_returns::packed_v0(&function, found);
+                    if profile.output_revision() >= 3
+                        && side.format == "pe"
+                        && side.architecture == "x86_64"
+                        && !side.graph_partial
+                    {
+                        function.packed_xmm0_return =
+                            super::float_returns::packed_xmm0(&function, found, callees);
+                    }
+                }
             }
             // A pair the evidence does not prove makes the function
             // partial, at each return that leaves a value in the second
@@ -2634,7 +2907,11 @@ fn native_forked(
             // listing, which its caller discards.
             let mut cancelled = super::cancel::requested();
             let read_members = super::left_floats::read_members(&function, sites.left_floats);
+            let mut thumb = super::literals::ThumbLiterals::default();
             let simplify = (profile.passes.contains(PassSet::SIMPLIFY) && !cancelled).then(|| {
+                if ordered.r5900_outputs {
+                    super::condense_demand::ee_scalar_joins(&mut function);
+                }
                 let options = simplify::Options {
                     work_budget: options
                         .work_budget
@@ -2642,6 +2919,7 @@ fn native_forked(
                     constants: true,
                     conditions: profile.passes.contains(PassSet::CONDITIONS),
                     aarch64_signed_add: profile.passes.contains(PassSet::AARCH64_SIGNED_ADD),
+                    x64_boundaries: profile.has_revision_3(),
                     mba_add: profile.has_mba_add(),
                     mba_carry_add: profile.has_mba_carry_add(),
                     arm_predicated_selects: profile.has_arm_predicated_selects(),
@@ -2660,6 +2938,17 @@ fn native_forked(
                 let layer = callees
                     .constant_literals()
                     .filter(|_| profile.has_use_types());
+                if profile.has_revision_1()
+                    && stats.limit.is_none()
+                    && side.as_ref().is_some_and(|side| {
+                        side.format == "elf"
+                            && side.architecture == "arm"
+                            && side.arm_mode == Some(ArmMode::Thumb)
+                    })
+                    && let Some(source) = layer
+                {
+                    thumb.collect(&ir, source);
+                }
                 let pool = side
                     .as_ref()
                     .filter(|side| side.format == crate::gba::FORMAT)
@@ -2675,8 +2964,14 @@ fn native_forked(
                     Some(source) if stats.limit.is_none() => (
                         super::sccp::fold_read_only(
                             &mut function,
-                            source.narrow_addresses(),
+                            source.narrow_addresses() || !thumb.words.is_empty(),
                             &|address, bits| {
+                                if !thumb.words.is_empty() {
+                                    return (bits == 32)
+                                        .then(|| thumb.words.get(&address).copied().flatten())
+                                        .flatten()
+                                        .map(u128::from);
+                                }
                                 source.read_only_value(address, bits).or_else(|| {
                                     let word =
                                         pool.as_ref()?.get(&address).filter(|_| bits == 32)?;
@@ -2706,7 +3001,19 @@ fn native_forked(
                     if profile.passes.contains(PassSet::EMIT) {
                         calls::keep_checked_results(&mut function);
                     }
-                    super::narrow_results::settle(&mut function);
+                    // Narrowing the result discards high bits during demand
+                    // propagation and needs agreement at *all* returns. A
+                    // verified table prefix can reveal a subset of them.
+                    let open = profile.has_revision_3() && (side.as_ref().is_some_and(|side| {
+                        side.jump_tables.iter().any(|(_, table)| {
+                            table.encoding == crate::jump_table::PE_PREFIX
+                        })
+                    }) || function.blocks.iter().any(|block| {
+                        matches!(&block.term, hir::Terminator::IndirectJump { targets, .. } if targets.is_empty())
+                    }));
+                    if !open {
+                        super::narrow_results::settle(&mut function);
+                    }
                 }
                 let stats = super::condense_canary::run_and_simplify(
                     &mut function,
@@ -2844,11 +3151,10 @@ fn native_forked(
                     profile.has_outputs_025_later(),
                     profile.has_outputs_025_later().then_some(&read_since),
                     arm_floats.as_ref(),
-                    side.as_ref()
-                        .map_or(&std::collections::BTreeSet::new(), |side| {
-                            &side.float_sites.uncounted
-                        }),
+                    side.as_ref().map(|side| &side.float_sites),
+                    Some(profile),
                 );
+                table.thumb_targets = thumb.targets;
                 // What such a pop left in RAX is no result, unless a call
                 // may take the value it pushed.
                 super::made_room::leave_returns(&mut function, &table);
@@ -3323,6 +3629,7 @@ fn typed_text(
                 profile.has_readable_structure(),
                 None,
                 Some(profile),
+                Some(&table),
             )
         };
     }
@@ -3368,9 +3675,19 @@ fn typed_text(
             }
         }
     }
+    // An exact Swift value-witness declaration is independent of whether
+    // the callers are present. Keep the two kinds of evidence distinct.
+    let check_result = profile.has_return_types() && profile.has_library_types();
+    let swift_void = (check_result
+        && profile.has_revision_1()
+        && side.is_some_and(|side| {
+            side.format == "macho" && side.architecture == "x86_64" && !side.graph_partial
+        }))
+    .then(|| super::swift_witness::forget_scratch(function, callees))
+    .flatten();
     // The return-types layer: a result every caller in the
     // image ignores is no result.
-    let unread = (profile.has_return_types() && profile.has_library_types())
+    let unread = (check_result && swift_void.is_none())
         .then(|| {
             super::return_uses::forget_unread_result(
                 ir,
@@ -3383,6 +3700,7 @@ fn typed_text(
             )
         })
         .flatten();
+    let dropped = unread.is_some() || swift_void.is_some();
     // A return those layers left no value names no second
     // register either.
     if let Some(plan) = pair_plan {
@@ -3430,7 +3748,7 @@ fn typed_text(
         summary
     };
     let mut summary = summarized(function);
-    let explicit = profile.has_explicit_returns() && unread.is_none() && purpose == Purpose::Output;
+    let explicit = profile.has_explicit_returns() && !dropped && purpose == Purpose::Output;
     super::explicit_returns::settle(
         function,
         explicit,
@@ -3456,12 +3774,26 @@ fn typed_text(
             && side.is_some_and(|side| {
                 super::shared_results::has_layer(&side.format, &side.architecture, side.arm_mode)
             })
-            && unread.is_none()
+            && !dropped
             && purpose == Purpose::Output,
         returned_under,
         side.map_or("", |side| side.format.as_str()),
         callees,
     );
+    if profile.has_revision_1()
+        && purpose == Purpose::Output
+        && !dropped
+        && matches!(
+            convention,
+            Some(crate::ir::CallConvention::SysvAmd64 | crate::ir::CallConvention::MicrosoftX64)
+        )
+        && matches!(
+            summary.returns,
+            summary::Returns::Nothing | summary::Returns::Sometimes
+        )
+    {
+        super::shared_results::conditional_rax(function, ir);
+    }
     // The header of a text that shows more at its returns declares what
     // that reads: `return *(uint32_t*)arm_r1;` needs its `arm_r1`.
     if profile.has_shared_results() && function.explicit_returns {
@@ -3472,14 +3804,14 @@ fn typed_text(
     }
     let own_address = table.result_addresses.as_ref().and_then(|found| found.own);
     let by_address = own_address.is_some_and(|own| own.x0.is_void());
-    if by_address {
-        // Notes on what a result in X0 or V0 rests on: there is none.
+    if by_address || swift_void.is_some() {
+        // Notes on a result register no longer shown.
         function.result_of_pointer = None;
         function.float_result_left = None;
         function.undecided_result = false;
         function.integer_left = None;
     }
-    if unread.is_some() || by_address {
+    if dropped || by_address {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;
     } else if function.upper_part_dropped {
@@ -3559,6 +3891,13 @@ fn typed_text(
             confidence: super::confidence::Confidence::Medium,
         })
         .collect();
+    if profile.has_revision_1()
+        && summary.convention.is_none()
+        && let Some(side) = side
+        && super::no_convention::shows_registers(side)
+    {
+        super::no_convention::register_inputs(function, &table, &mut summary);
+    }
     // Row 83: an entry value or a call's result the function
     // never touched stays reported only where evidence says it
     // is a floating-point value of the function's.
@@ -3585,6 +3924,31 @@ fn typed_text(
     }
     if profile.has_outputs_025_later() {
         if let Some(side) = side {
+            if purpose == Purpose::Output
+                && profile.output_revision() >= 2
+                && side.format == "elf"
+                && side.architecture == "aarch64"
+                && !side.graph_partial
+                && convention == Some(crate::ir::CallConvention::Aapcs64)
+                && observed == super::xmm_results::Observed::EntryAndResults
+                && !by_address
+                && unread.is_none()
+                && let Some(kept) = float_kept
+            {
+                super::float_returns::stored::account_for(
+                    function,
+                    ir,
+                    &side.float_sites.float_alone,
+                    kept,
+                    callees,
+                );
+                super::float_returns::observed_integer(
+                    function,
+                    &side.float_sites.float_alone,
+                    kept,
+                    callees,
+                );
+            }
             super::float_returns::settle(function, &side.float_sites.float_alone);
         }
         if convention == Some(crate::ir::CallConvention::Aapcs32Vfp) {
@@ -3630,6 +3994,7 @@ fn typed_text(
         );
         typing.forgot_void_results(forgotten.clone());
         typing.unread_by_callers(unread.clone());
+        typing.swift_void.clone_from(&swift_void);
         typing.share_struct_pointees(profile.has_wrapper_struct_pointers());
         typing
     });
@@ -3640,7 +4005,7 @@ fn typed_text(
             types.as_ref(),
             side,
             profile,
-            unread.is_some(),
+            dropped,
             mixed_parameters,
         )
     {
@@ -3664,7 +4029,7 @@ fn typed_text(
             &summary,
             types,
             convention,
-            declares_void(function, &summary, types, profile, unread.is_some()),
+            declares_void(function, &summary, types, profile, dropped),
             profile,
         )
     {
@@ -3753,6 +4118,16 @@ fn typed_text(
     {
         table.global_names = super::calls::global_names(function, callees);
         super::calls::name_imported_places(function, callees, &mut table);
+    }
+    if side.is_some_and(|s| s.architecture == "8051" && s.format == "raw_firmware") {
+        for value in &function.values {
+            if let Op::Const(number) = value.op
+                && let Ok(address) = u64::try_from(number.get())
+                && let Some(name) = crate::retro::mcs51::global_name(address)
+            {
+                table.global_names.entry(address).or_insert(name);
+            }
+        }
     }
     // Asked first: it is one flag, true for a Vita module alone, and the rest
     // looks at every instruction.
@@ -3871,12 +4246,26 @@ fn typed_text(
                 &result.stats,
                 result.tree.hidden_saves.len(),
             );
-            if stack_words {
+            assumed.register_convention_unknown = function
+                .issues
+                .iter()
+                .any(|issue| issue.kind == super::hir::IssueKind::RegisterConventionUnknown);
+            if stack_words
+                || assumed.register_convention_unknown
+                || profile.has_revision_1()
+                    && function.issues.iter().any(|issue| {
+                        matches!(
+                            issue.kind,
+                            super::hir::IssueKind::ConditionalIntegerResult
+                                | super::hir::IssueKind::SecondFloatResultNotProven
+                        )
+                    })
+            {
                 assumed.min = Confidence::Low;
             }
             decompilation.confidence = Some(assumed.clone());
             provenance = with_provenance.then(|| {
-                Box::new(provenance::build(
+                let mut doc = provenance::build(
                     function,
                     &table,
                     Some(summary.clone()),
@@ -3889,7 +4278,28 @@ fn typed_text(
                         tokens: result.stats.tokens,
                         ..counts
                     },
-                ))
+                );
+                if profile.has_revision_3() {
+                    doc.record_switches(function, &result.tree);
+                }
+                if profile.has_revision_5() {
+                    doc.record_flows(
+                        function,
+                        &table,
+                        profile.has_revision_6(),
+                        profile.has_revision_7().then_some(callees),
+                    );
+                }
+                if profile.has_revision_4() {
+                    doc.record_inputs(function, &table, side, profile.has_revision_7());
+                }
+                if profile.has_revision_6() {
+                    doc.record_xmm_forwarding(ir, profile.has_revision_7().then_some(&table));
+                }
+                if profile.has_revision_7() {
+                    doc.record_throws(function, &table, callees);
+                }
+                Box::new(doc)
             });
             emitted = Some(Box::new(Emitted {
                 calls: table,
@@ -3909,7 +4319,21 @@ fn typed_text(
             // metadata and is named in an unknown, so the
             // fallback does not hide what the typed text would
             // disclose.
-            if let Some(returns) = unread.as_ref().map(super::library_types::callers_return) {
+            if let Some(witness) = &swift_void {
+                decompilation.library_types = Some(super::library_types::LibraryTypes {
+                    basis: "inferred".to_owned(),
+                    returns: Some(witness.report()),
+                    ..Default::default()
+                });
+                decompilation.unknown(
+                    None,
+                    format!(
+                        "{} (the flat listing shows no return type)",
+                        witness.assumption()
+                    ),
+                );
+            } else if let Some(returns) = unread.as_ref().map(super::library_types::callers_return)
+            {
                 let sites = unread.as_ref().map_or(0, |unread| unread.calls.len());
                 let handed = unread
                     .as_ref()

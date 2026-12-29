@@ -1456,6 +1456,65 @@ mod tests {
     }
 
     #[test]
+    fn dex041_resume_keeps_local_pool_ids_and_matches_independent_targeted_pins() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let source = root.join("container.dex");
+        fs::write(&source, crate::dex::tests::container_fixture())?;
+        let sweep_root = root.join("sweep");
+        let direct_root = root.join("direct");
+        let sweep = snapshot_input(&source, &sweep_root, default_max_input_bytes())?;
+        let direct = snapshot_input(&source, &direct_root, default_max_input_bytes())?;
+        let id = &sweep.binary_id;
+        let cache = DexInputCache::default();
+        let plan = prepare_with_snapshot(&cache, &sweep_root, id, &sweep.path)?;
+        assert_eq!(plan.method_count, 4);
+        let first =
+            Runner::open(&sweep_root, id, &plan.sweep_id)?
+                .run_with_snapshot(&cache, 2, || Ok(sweep.path.clone()))?;
+        assert_eq!(
+            (first.complete, first.unsupported, first.pending),
+            (1, 1, 2)
+        );
+        let runner = Runner::open(&sweep_root, id, &plan.sweep_id)?;
+        let last =
+            runner.run_with_snapshot(&DexInputCache::default(), 2, || Ok(sweep.path.clone()))?;
+        assert_eq!(
+            (
+                last.complete,
+                last.partial,
+                last.unsupported,
+                last.failed,
+                last.pending
+            ),
+            (2, 0, 2, 0, 0)
+        );
+        fs::remove_file(&sweep.path)?;
+        for (index, class) in ["LWidget;", "LGidget;"].iter().enumerate() {
+            let artifact = dex_pseudocode_store::build_with_snapshot(
+                &direct_root,
+                id,
+                index,
+                0,
+                &direct.path,
+            )?;
+            let page = runner.read_page(index * 2, 2)?;
+            let saved = page.entries[0].result.as_ref().unwrap();
+            assert_eq!(saved.artifact_id.as_ref(), Some(&artifact.artifact_id));
+            assert_eq!(
+                page.entries[1].result.as_ref().unwrap().status,
+                MethodStatus::Absent
+            );
+            let stored =
+                dex_pseudocode_store::page(&sweep_root, id, index, 0, &artifact.artifact_id, 0, 1)?;
+            assert_eq!(stored.lines[0].file_offset, 252 + index * 384);
+            assert!(stored.lines[0].text.contains(*class), "{:?}", stored.lines);
+            assert_eq!(stored.next_offset, Some(1));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn old_sweeps_resume_with_their_original_profile_and_pins() -> Result<()> {
         let (_test_root, scratch) = test_materialization()?;
         let root = scratch.directory();
@@ -1474,7 +1533,17 @@ mod tests {
         );
         let new_page = current.read_page(0, 2)?;
 
-        for profile in [Profile::V1, Profile::V2, Profile::V3, Profile::V4] {
+        for profile in [
+            Profile::V1,
+            Profile::V2,
+            Profile::V3,
+            Profile::V4,
+            Profile::V5,
+            Profile::V6,
+            Profile::V7,
+            Profile::V8,
+            Profile::V9,
+        ] {
             let legacy = prepare_profile(&cache, root, id, &snapshot.path, profile, None)?;
             assert_ne!(current.sweep_id, legacy.sweep_id);
             let original = Runner::open(root, id, &legacy.sweep_id)?;
@@ -1580,7 +1649,10 @@ mod tests {
             assert_eq!(old.lines.len(), 1);
         }
         let new = dex_pseudocode_store::page(root, id, 0, 1, new_id, 0, 8)?;
-        assert_eq!(new.artifact.metadata.schema_version, 5);
+        assert_eq!(
+            new.artifact.metadata.schema_version,
+            Profile::CURRENT.schema_version()
+        );
         assert_eq!(new.artifact.metadata.decoded_code_units, 9);
         assert_eq!(
             new.lines[1].text,
@@ -1606,7 +1678,7 @@ mod tests {
             let existing =
                 prepare_profile(&cache, root, id, &snapshot.path, Profile::CURRENT, prior)?;
             let runner = Runner::open(root, id, &existing.sweep_id)?;
-            assert_eq!(runner.profile, Profile::V5);
+            assert_eq!(runner.profile, Profile::CURRENT);
             let partial = runner.run_with_snapshot(&cache, 1, || Ok(snapshot.path.clone()))?;
             assert_eq!(partial.pending, 1);
             let prepared = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
@@ -1614,7 +1686,7 @@ mod tests {
             assert_eq!(prepared.pending, 1);
             assert_eq!(
                 Runner::open(root, id, &prepared.sweep_id)?.profile,
-                Profile::V5
+                Profile::CURRENT
             );
         }
         Ok(())

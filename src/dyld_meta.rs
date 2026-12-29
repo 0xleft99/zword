@@ -105,7 +105,7 @@ pub fn read_image(image: &Image) -> Option<Result<Option<ImageMetadata>, String>
 pub fn read(files: &DyldFiles, layout: &ImageLayout) -> Result<ImageMetadata, String> {
     let meta = sections(files, layout)?;
     let pointers = DyldPointers {
-        reads: CacheReads::new(files),
+        reads: CacheReads::new(files, layout),
     };
     let objc = objc::parse(&meta, &pointers);
     let swift = swift::parse(&meta, &pointers);

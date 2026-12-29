@@ -3,7 +3,7 @@ use crate::io_stats::{self, Op};
 
 const MAX_INDEX_BYTES: u64 = 32 * 1024;
 
-const MAX_DATA_BYTES: u64 = 1024 * 1024 * 1024;
+pub(super) const MAX_DATA_BYTES: u64 = 1024 * 1024 * 1024;
 // More than eight times the pack count of a full 1,000,000-method sweep.
 // Deliberately reject a pathologically fragmented or hostile store.
 const MAX_SHARED_PACKS: usize = 65_536;
@@ -183,6 +183,7 @@ impl Writer {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn append(
         &mut self,
         metadata: DexPseudocodeMetadata,
@@ -190,8 +191,53 @@ impl Writer {
         profile: Profile,
         scratch: &mut EncodeScratch,
     ) -> Result<DexPseudocodeArtifact> {
+        self.append_with(metadata, profile, scratch, |_, emit| {
+            for line in lines {
+                if !emit(Record::Line(line))? {
+                    break;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn append_with(
+        &mut self,
+        metadata: DexPseudocodeMetadata,
+        profile: Profile,
+        scratch: &mut EncodeScratch,
+        render_lines: impl FnOnce(&mut DexPseudocodeMetadata, &mut Emit<'_>) -> Result<()>,
+    ) -> Result<DexPseudocodeArtifact> {
         let start = self.position;
-        let (metadata, payload_bytes) = encode(self, metadata, lines, profile, scratch)?;
+        let result =
+            encode(self, metadata, profile, scratch, render_lines).and_then(|(metadata, size)| {
+                ensure!(
+                    profile < Profile::V8 || size <= segments::BYTES,
+                    "segmented method requires a private Dalvik writer"
+                );
+                Ok((metadata, size))
+            });
+        let (metadata, payload_bytes) = match result {
+            Ok(value) => value,
+            Err(error) => {
+                if self.position != start {
+                    // A failed verification can arrive after earlier chunks
+                    // were emitted. Do not leave an unindexed hole in a pack.
+                    let rollback = (|| -> io::Result<()> {
+                        self.output.flush()?;
+                        self.output.get_ref().set_len(start)?;
+                        self.output.seek(SeekFrom::Start(start))?;
+                        Ok(())
+                    })();
+                    if let Err(cause) = rollback {
+                        self.write_failed = Some(cause.kind());
+                        return Err(cause).context("discarding an unfinished Dalvik method");
+                    }
+                    self.position = start;
+                }
+                return Err(error);
+            }
+        };
         let artifact_id = digest(&scratch.manifest);
         self.write_all(&scratch.manifest)?;
         self.entries.push(Entry {
@@ -209,8 +255,24 @@ impl Writer {
     }
 
     pub(super) fn can_append(&self, line_count: usize, profile: Profile) -> bool {
-        let method_bound = line_count.min(MAX_LINES) as u64 * (profile.max_row_bytes() as u64 + 1)
-            + MAX_MANIFEST_BYTES;
+        // Each code unit can contribute at most one row. Even one-row
+        // chunks fit the directory allowance. Reserve before writing.
+        let rows = (line_count as u64).saturating_mul(
+            profile.max_row_bytes() as u64
+                + 1
+                + if profile >= Profile::V7 {
+                    directory::PER_CHUNK
+                } else {
+                    0
+                },
+        );
+        if profile.needs_private_writer(line_count) {
+            return false;
+        }
+        let method_bound = profile
+            .payload_limit()
+            .map_or(rows, |limit| rows.min(limit))
+            .saturating_add(MAX_MANIFEST_BYTES);
         self.entries.len() < MAX_PACK_METHODS && method_bound <= MAX_DATA_BYTES - self.position
     }
 
@@ -428,6 +490,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interrupted_stream_discards_flushed_pages_and_keeps_both_neighbors() -> Result<()> {
+        let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-rollback"))?;
+        let mut writer = Writer::new(staging.directory())?;
+        let mut scratch = EncodeScratch::default();
+        let profile = Profile::CURRENT;
+        let bytes = crate::dex_store::tests::fixture(201);
+        let binary_id = digest(&bytes);
+        let meta = |method| new_metadata(&binary_id, (0, method), profile);
+        let mut data = meta(0);
+        let lines = render(&bytes, &mut data, None, profile)?;
+        assert!(lines.len() > MAX_PAGE * 2);
+        let first = writer.append(meta(1), &[], profile, &mut scratch)?;
+        let start = writer.position;
+        let failed = writer.append_with(data, profile, &mut scratch, |_, emit| {
+            for line in &lines {
+                assert!(emit(Record::Line(line))?);
+            }
+            anyhow::bail!("simulated failure after two pages")
+        });
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .contains("simulated failure")
+        );
+        assert_eq!(writer.position, start);
+        assert_eq!(writer.output.get_ref().metadata()?.len(), start);
+        let last = writer.append(meta(2), &[], profile, &mut scratch)?;
+        writer.seal()?;
+        for (method, artifact) in [(1, first), (2, last)] {
+            let (_, id, _, payload, encoded) = open(
+                staging.directory(),
+                &writer.path,
+                (0, method),
+                Some(&artifact.artifact_id),
+            )?;
+            validate_manifest(&encoded, payload, &binary_id, (0, method), &id, profile)?;
+        }
+        assert!(open(staging.directory(), &writer.path, (0, 0), None).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn a_full_resident_group_has_independently_addressable_members() -> Result<()> {
         let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-batch"))?;
         let mut writer = Writer::new(staging.directory())?;
@@ -466,7 +571,8 @@ mod tests {
         let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-batch"))?;
         let profile = Profile::CURRENT;
         let mut writer = Writer::new(staging.directory())?;
-        assert!(writer.can_append(MAX_LINES, profile));
+        assert!(writer.can_append(usize::MAX, Profile::V7));
+        assert!(!writer.can_append(usize::MAX, Profile::V8));
         writer.position = MAX_DATA_BYTES - MAX_MANIFEST_BYTES;
         assert!(writer.can_append(0, profile));
         assert!(!writer.can_append(1, profile));

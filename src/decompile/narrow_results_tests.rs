@@ -239,12 +239,7 @@ fn a_byte_over_an_earlier_value_is_the_result_and_the_text_says_so() {
     assert_narrow(&stored, "uint8_t", &["return 1;"], true);
     // mov rax, [rdi]; cmp rax, rsi; sete al; ret
     let compared = text(&[LOAD, &[0x48, 0x39, 0xf0], SETE_AL, RET]);
-    assert_narrow(
-        &compared,
-        "uint8_t",
-        &["return *(uint64_t*)rdi == rsi;"],
-        true,
-    );
+    assert_narrow(&compared, "uint8_t", &["return *rdi == rsi;"], true);
 }
 
 /// The upper part belongs to the value where the function put it there for
@@ -519,13 +514,10 @@ fn a_byte_result_leaves_the_parameters_as_wide_as_they_are() {
 fn a_bitwise_operation_on_the_low_byte_is_one_on_the_register() {
     // mov rax, [rdi]; xor al, 1 | or al, 2 | and al, 0xfd | not al; ret
     for (code, shown) in [
-        (&[0x34, 1][..], "return *(uint64_t*)rdi ^ 1;"),
-        (&[0x0c, 2], "return *(uint64_t*)rdi | 2;"),
-        (
-            &[0x24, 0xfd],
-            "return *(uint64_t*)rdi & 0xfffffffffffffffd;",
-        ),
-        (&[0xf6, 0xd0], "return *(uint64_t*)rdi ^ 0xff;"),
+        (&[0x34, 1][..], "return *rdi ^ 1;"),
+        (&[0x0c, 2], "return *rdi | 2;"),
+        (&[0x24, 0xfd], "return *rdi & 0xfffffffffffffffd;"),
+        (&[0xf6, 0xd0], "return *rdi ^ 0xff;"),
     ] {
         let text = text(&[LOAD, code, RET]);
         assert!(text.contains(shown), "no {shown} in {text}");

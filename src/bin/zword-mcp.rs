@@ -175,6 +175,7 @@ enum FlightKey {
         budget: usize,
     },
     ReadDexPseudocode {
+        handler_pages: bool,
         binary_id: String,
         class_index: usize,
         method_index: u32,
@@ -187,6 +188,7 @@ enum FlightKey {
         binary_id: String,
         method_index: usize,
         artifact_id: String,
+        handlers: bool,
         offset: usize,
         limit: usize,
         budget: usize,
@@ -500,6 +502,13 @@ fn discovery_summary(tool: &Tool) -> String {
 
 fn compact_parameter_description(tool: &str, name: &str) -> Option<&'static str> {
     match (tool, name) {
+        ("decompile", "abi") => Some("DOS none|cdecl|pascal|watcom"),
+        ("decompile", "readable_floats") => Some("SSE operators and values. Assumes default FP."),
+        ("decompile", "export") => Some("Exact PE export name, case-sensitive."),
+        ("decompile", "immediates") => Some("Exact decimal operands. Defaults to 16 rows."),
+        ("decompile", "compact_evidence") => {
+            Some("Line sources, bytes and calls in place of text.")
+        }
         ("decompile", "with_evidence") => Some(
             "Verbose line records with token provenance IDs. Use compact_evidence for line sources or instruction_limit for decoded bytes.",
         ),
@@ -718,8 +727,27 @@ const TOOL_GROUPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "android",
+        &[
+            "inspect_artifact",
+            "analyze_android_apk",
+            "materialize_member",
+            "read_child_origin",
+            "android_xml",
+            "android_resources",
+            "find_dex_methods",
+            "android_jni_binding",
+            "read_android_jni_binding",
+            "render_android_jni",
+        ],
+    ),
+    (
         "apple",
         &[
+            "analyze_apple_bundle",
+            "inspect_artifact",
+            "metadata",
+            "read_child_origin",
             "kernelcache",
             "kernelcache_select_kext",
             "dyld_cache",
@@ -800,7 +828,7 @@ const SERVER_INSTRUCTIONS: &str = concat!(
     "The debugger tools and patch_write are off unless the server's operator enabled them at start-up; file paths need the operator's --import-root. ",
     "When a task supplies a saved decompilation pin, start with read_decompilation for the function entry and inspect lines[].source for instruction addresses and bytes. For further instruction evidence, use read_pinned_function with the graph pin returned as graph_artifact_id. These reads use saved records without opening the input. Use tools/list to check which readers this session offers. ",
     "Analysis tools import a path on first use, so a plain executable needs no import_artifact or inspect_artifact call (an import reply already reports entry and image_base). For a container, disc or unfamiliar file, start with inspect_artifact. On an ISO 9660 disc, use materialize_member by observed index, read_artifact_bytes on a configuration child such as SYSTEM.CNF, and inspect the boot executable child for its entry. For an original Xbox XDVDFS disc, select an observed XBE member such as default.xbe and inspect the child for its mapped entry and named exports. Use find_function or decompile with an observed export name. ",
-    "For live analysis, most questions take one call with a file path inside the server's import root or a binary_id, plus a name, address, or string. Start here, one tool per job: text clue find_string; name find_function; address function_at; pseudocode decompile (saved pin: read_decompilation); instructions and bytes instructions_at; byte pattern search_bytes; code pattern search_instructions; constant search_constants; references xrefs, callers, callees (decompile_rows attaches the listed functions' pseudocode); argument values caller_args; data symbol resolve_data; function list list_functions; all strings search_strings; resources read_pe_resources or android_resources; ObjC/Swift metadata; C++ class read_class; whole binary start_sweep then sweep_job_status; container members inspect_artifact; dyld cache or kernelcache tables dyld_cache, kernelcache. Every tool that names a binary takes binary_id or path; analysis tools import the path on first use, while instructions_at, read_decompilation and most other readOnlyHint readers need it imported first by any call. Search hits and references name their containing function. To collect pseudocode and original-byte citations in one call, decompile with instruction_limit. Use instruction_address to center the listing on a known site and instruction_before for preceding setup. Reuse evidence already returned and call instructions_at only for missing addresses. Analysis tools take image. For a container (IPSW or other archive, fat Mach-O, kernelcache, kernel collection or dyld shared cache) add image to any of these tools to analyze one member image in the same call; an archive is read in place, while a dyld path plus image in one call captures bounded V3 sparse ranges instead of whole backing files (image_selection.store_copy reports captured bytes). dyld_cache action select still defaults to V2; set sparse true there for V3. No sweep is needed. A result with status preparing is not empty: repeat the same call. status busy is retryable after retry_after_ms. partial means the answer is bounded or discovery left bytes undecoded, so absence is not proof. Answers are brief by default (the answer, status, partial sources, inferred keys); pass detail full for provenance such as index summaries, artifact pins, extents, evidence and every site. A name read from a table of the file has named_by (pe_export, symbol, ...); a name zword inferred has name_inferred_from wherever it is shown. Every answer is bounded: follow next_offset for more rows, and next_call for the rest of a decompilation that was cut. Unknown arguments are rejected with the accepted names. Whole-binary sweeps run in the background with start_sweep, sweep_job_status and cancel_sweep. list_store shows what a store already holds.",
+    "For live analysis, most questions take one call with a file path inside the server's import root or a binary_id, plus a name, address, or string. Start here, one tool per job: text clue find_string; name find_function; address function_at; pseudocode decompile (saved pin: read_decompilation); instructions and bytes instructions_at; byte pattern search_bytes; code pattern search_instructions; constant search_constants; references xrefs, callers, callees (decompile_rows attaches the listed functions' pseudocode); argument values caller_args; data symbol resolve_data; function list list_functions; all strings search_strings; resources read_pe_resources, android_xml or android_resources; APK analyze_android_apk; IPA and Universal Mach-O analyze_apple_bundle; ObjC/Swift metadata; C++ class read_class; whole binary start_sweep then sweep_job_status; container members inspect_artifact; dyld cache or kernelcache tables dyld_cache, kernelcache. Every tool that names a binary takes binary_id or path; analysis tools import the path on first use, while instructions_at, read_decompilation and most other readOnlyHint readers need it imported first by any call. Search hits and references name their containing function. To collect pseudocode and original-byte citations in one call, decompile with instruction_limit. Use instruction_address to center the listing on a known site and instruction_before for preceding setup. Reuse evidence already returned and call instructions_at only for missing addresses. Analysis tools take image. For a container (IPSW or other archive, fat Mach-O, kernelcache, kernel collection or dyld shared cache) add image to any of these tools to analyze one member image in the same call; an archive is read in place, while a dyld path plus image in one call captures bounded V3 sparse ranges instead of whole backing files (image_selection.store_copy reports captured bytes). dyld_cache action select still defaults to V2; set sparse true there for V3. No sweep is needed. A result with status preparing is not empty: repeat the same call. status busy is retryable after retry_after_ms. partial means the answer is bounded or discovery left bytes undecoded, so absence is not proof. Answers are brief by default (the answer, status, partial sources, inferred keys); pass detail full for provenance such as index summaries, artifact pins, extents, evidence and every site. A name read from a table of the file has named_by (pe_export, symbol, ...); a name zword inferred has name_inferred_from wherever it is shown. Every answer is bounded: follow next_offset for more rows, and next_call for the rest of a decompilation that was cut. Unknown arguments are rejected with the accepted names. Whole-binary sweeps run in the background with start_sweep, sweep_job_status and cancel_sweep. list_store shows what a store already holds.",
     " annotate saves function and variable names, comments and notes that later answers show beside the observed names, marked annotation; annotations lists them.",
     " define_types takes C struct, union, enum and typedef declarations; apply_type sets a function signature or a variable or global type; load_debug_info imports DWARF or a PDB by path; decompile then shows p->field, parameter names and prototypes, marked types.",
 );
@@ -1066,6 +1094,7 @@ struct Cli {
     /// tools plus bounded discovery and invocation of every other tool),
     /// core (common analysis, sweep and store tools), apple (kernelcache, dyld cache,
     /// fileset, IMG4 and firmware tools), bytecode (CIL, DEX, JVM, WASM),
+    /// android (APK analysis, XML, resources, DEX search and JNI),
     /// console (disc, texture and audio tools), or tool names. Fewer tools
     /// mean less tool metadata in the client. zword-mcp setup writes compact
     /// into new client entries unless another selection is requested.
@@ -3145,21 +3174,32 @@ struct AppleFirmwareRequest {
     /// a GBA multiboot program.
     #[serde(default)]
     base: Option<String>,
-    /// aarch64 or arm, or cortex-m with a flash base for raw inspect/select;
+    /// aarch64 or arm, thumb for raw Thumb, or cortex-m with a flash base for raw inspect/select;
     /// m68k or m68020 with base for a raw 68000-family image (a Sega Mega
     /// Drive ROM is recognized without arch or base); gba for a Game Boy
-    /// Advance ROM whose header is not recognized.
+    /// Advance ROM whose header is not recognized; dos-com for a DOS COM program.
+    /// dos-com-x87 and dos-mz-x87 assume DOS x87 emulation interrupts.
+    /// 6502, 65c02 and 8051 take a code base (default 0) and optional entries.
     #[serde(default)]
     arch: Option<String>,
-    /// m68k/m68020/gba: addresses of code (0x...), each a function entry.
-    /// For a GBA ROM bit 0 selects Thumb, or write ADDRESS:thumb.
+    /// m68k/m68020/gba, 8-bit or declared ARM32: code addresses (0x...), each a function entry.
+    /// For GBA or raw ARM32 bit 0 selects Thumb, or write ADDRESS:thumb.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     entry: Vec<String>,
+    /// Raw ARM32 code ranges as START:END:arm or START:END:thumb with exclusive file offsets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    code_range: Vec<String>,
+    /// Exclusive file offset ending the initial raw ARM or Thumb code, instead of code_range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code_end: Option<String>,
     /// GBA ROM: ranges the program copies to work RAM and runs there, each
-    /// ROM_ADDRESS:RAM_ADDRESS:SIZE.
+    /// ROM_ADDRESS:RAM_ADDRESS:SIZE. For 8051 map common code and one bank with OFFSET:CODE:SIZE.
+    /// For multiple Keil banks add bank:N:OFFSET:CODE:SIZE:HELPER to one common OFFSET:0:SIZE.
+    /// HELPER is the common address of ?B_BANKn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     map: Vec<String>,
     /// m68k/m68020: the image starts with the exception vector table.
+    /// 6502/65c02: read NMI, reset and IRQ. 8051: include the standard vectors.
     #[serde(default)]
     vectors: bool,
     /// m68k/m68020: the calling convention calls and returns are read
@@ -3459,7 +3499,7 @@ struct FindDexMethodsRequest {
 struct DexMethodCodeRequest {
     binary_id: String,
     class_index: usize,
-    /// Global method ID index returned by read_dex_class_methods.
+    /// Method ID in the declaring DEX header, returned by read_dex_class_methods.
     method_index: u32,
     /// Zero-based offset in 16-bit units within the code item.
     offset: Option<usize>,
@@ -3471,7 +3511,7 @@ struct PersistDexMethodRequest {
     /// SHA-256 of the imported DEX file.
     binary_id: String,
     class_index: usize,
-    /// Global method ID index returned by find_dex_methods or read_dex_class_methods.
+    /// Method ID in the declaring DEX header, returned by find_dex_methods or read_dex_class_methods.
     method_index: u32,
 }
 
@@ -3491,6 +3531,16 @@ struct ReadDexArtifactRequest {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct ReadDexPseudocodeRequest {
+    #[serde(flatten)]
+    selector: ReadDexArtifactRequest,
+    /// Read the ordered catch pages at exception_region.target_pages.first_page
+    /// instead of code rows. Offset and next_offset are then page ordinals.
+    #[serde(default)]
+    handler_pages: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct JvmMethodRequest {
     /// SHA-256 of an imported Java class file.
     binary_id: String,
@@ -3498,6 +3548,10 @@ struct JvmMethodRequest {
     method_index: usize,
     /// Byte offset in the method's Code array. Continue at next_offset.
     offset: Option<usize>,
+    /// Set to page tableswitch or lookupswitch cases. Here offset must
+    /// select the switch instruction. Continue at next_case_offset.
+    case_offset: Option<usize>,
+    /// Instructions per page, or 1..=64 cases in case_offset mode.
     limit: Option<usize>,
 }
 
@@ -3517,6 +3571,10 @@ struct ReadJvmDecompilationRequest {
     artifact_id: String,
     #[doc = " Zero-based saved row ordinal. Continue at next_offset."]
     offset: Option<usize>,
+    /// Page the saved exception table in original catch order. Supply this
+    /// instead of offset. Follow next_offset until null and compare
+    /// available_count to declared_count for older or damaged tables.
+    handler_offset: Option<usize>,
     limit: Option<usize>,
     #[doc = " JSON reply bytes. Defaults to 16384. Continue at next_offset."]
     #[schemars(range(min = 1024, max = 1572864))]
@@ -3686,7 +3744,7 @@ struct AndroidJniBindingRequest {
     elf_member_index: usize,
     /// Class definition index in the selected DEX.
     class_index: usize,
-    /// Global method index in the selected DEX.
+    /// Local method ID for the selected DEX class.
     method_index: u32,
 }
 
@@ -3702,6 +3760,66 @@ struct RenderAndroidJniRequest {
     binding_id: String,
     /// Native decompilation artifact ID for the selected ELF export.
     native_artifact_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AppleBundleRequest {
+    /// Stored Apple ZIP, IPA or Mach-O image. Give exactly one of binary_id and path.
+    binary_id: Option<String>,
+    /// File within the import root.
+    path: Option<String>,
+    /// Zero-based position in the image list. Includes each Universal slice separately.
+    offset: Option<usize>,
+    /// Images per page, 1 to 8. Defaults to 4.
+    limit: Option<usize>,
+    /// Library offset in each image of this window.
+    link_offset: Option<usize>,
+    /// Library commands per image, 1 to 32. Defaults to 8.
+    link_limit: Option<usize>,
+    /// Also prepare native plans and process 0 to 32 functions across the page.
+    max_functions: Option<usize>,
+    /// Combined Info.plist and executable expansion budget. Defaults to 1 GiB, at most 4 GiB.
+    max_expanded_bytes: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AndroidApkRequest {
+    /// Imported APK snapshot. Supply exactly one of path and binary_id.
+    binary_id: Option<String>,
+    /// APK to import from the configured input root.
+    path: Option<String>,
+    /// Selected member offset in original ZIP order. Defaults to zero.
+    offset: Option<usize>,
+    /// Maximum selected members per window, 1 to 16. Defaults to 8.
+    limit: Option<usize>,
+    /// DEX methods to process across this window, 0 to 32. Defaults to 16.
+    max_methods: Option<usize>,
+    /// Native functions to process across this window, 0 to 32. Defaults to 8.
+    max_functions: Option<usize>,
+    /// Native declaration offset within this same member window.
+    jni_offset: Option<usize>,
+    /// Maximum JNI declarations to check, 0 to 16. Defaults to 12.
+    jni_limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AndroidXmlRequest {
+    /// Imported binary XML snapshot, including a materialized AndroidManifest.xml.
+    binary_id: Option<String>,
+    /// Binary XML input inside the import root. Supply exactly one of path and binary_id.
+    path: Option<String>,
+    /// Optional ZIP child origin to verify against the binary ID.
+    origin_id: Option<String>,
+    /// Event row offset from next_offset.
+    offset: Option<usize>,
+    /// Maximum rows per page, 1 to 64, default 32.
+    limit: Option<usize>,
+    /// JSON reply bytes. Defaults to 16384.
+    #[schemars(range(min = 1024, max = 1572864))]
+    max_reply_bytes: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -4739,6 +4857,11 @@ struct DecompileOneCallRequest {
     /// Return line sources, bytes and call sites instead of a pseudocode string. Leave off when a decoded window suffices.
     #[serde(default)]
     compact_evidence: bool,
+    /// Show scalar SSE operators and verified constants. Assumes the default floating-point environment.
+    #[serde(default)]
+    readable_floats: bool,
+    /// DOS only. Interpret incoming words under none, cdecl, pascal or watcom.
+    abi: Option<String>,
     /// Add 1 to 64 decoded rows with file bytes. Without instruction_address, use a graph prefix.
     /// Include immediates to read exact decoded decimal operands.
     #[schemars(range(min = 1, max = 64))]
@@ -6693,7 +6816,7 @@ impl Zword {
                 // A 16-bit NE module whose image opens has a segment-
                 // linearized layout, but inspection does not list its entry,
                 // import and resource tables: partial.
-                artifact::ArtifactKind::Ne => {
+                artifact::ArtifactKind::Ne | artifact::ArtifactKind::DosMz => {
                     if info.image.is_some() {
                         "partial"
                     } else {
@@ -6751,6 +6874,9 @@ impl Zword {
                         Some(ApfsStatus::Unsupported) => "unsupported",
                         Some(ApfsStatus::Failed) | None => "failed",
                     }
+                }
+                artifact::ArtifactKind::AndroidXml | artifact::ArtifactKind::AndroidResources => {
+                    info.android.as_ref().map_or("failed", |report| report.status)
                 }
                 artifact::ArtifactKind::Dex => match info.dex.as_ref().map(|dex| dex.status) {
                     Some(dex::DexStatus::Partial) => "partial",
@@ -6843,7 +6969,7 @@ impl Zword {
                 }
                 _ => "complete",
             };
-            let is_dex = info.kind == artifact::ArtifactKind::Dex;
+            let byte_offsets = info.kind == artifact::ArtifactKind::Dex || info.android.is_some();
             // A PE with a resource tree: say where its resources are read.
             let resources = (info.kind == artifact::ArtifactKind::Pe)
                 .then(|| {
@@ -6867,7 +6993,7 @@ impl Zword {
                     module.remove("path");
                 }
             }
-            if !is_dex {
+            if !byte_offsets {
                 let clr = metadata
                     .as_object_mut()
                     .and_then(|object| object.remove("clr"));
@@ -7778,21 +7904,11 @@ impl Zword {
                 }),
                 "image must name one DEX member, at most 1024 bytes"
             );
-            ensure!(
-                !request.name.is_empty() && request.name.encode_utf16().take(257).count() <= 256,
-                "name must be 1 to 256 UTF-16 units"
-            );
-            ensure!(
-                request.class_descriptor.as_ref().is_none_or(|descriptor| {
-                    descriptor.starts_with('L')
-                        && descriptor.ends_with(';')
-                        && descriptor.encode_utf16().take(257).count() <= 256
-                }),
-                "class_descriptor must be a DEX descriptor such as Lpackage/Class;, at most 256 UTF-16 units"
-            );
+            let limit = bounded(request.limit, 16, 64, "limit")?;
+            dex_search::query(&request, limit).validate()?;
             Ok((
                 request.binary_id.as_deref().map(normalize_id).transpose()?,
-                bounded(request.limit, 16, 64, "limit")?,
+                limit,
                 reply_budget(request.max_reply_bytes)?,
             ))
         };
@@ -7816,48 +7932,31 @@ impl Zword {
                 }
                 _ => anyhow::bail!("missing verified snapshot"),
             };
-            let archive = is_zip(&path)?;
-            if archive && request.image.is_none() {
-                return dex_search::archive(&request, state, &path, Some(&id), limit, budget);
-            }
-            ensure!(
-                request.member_offset.is_none(),
-                "member_offset is only for an APK-wide search without image"
-            );
-            let mut selection = None;
-            let (id, path) = if let Some(image) = request.image {
-                ensure!(archive, "image requires a ZIP-family archive");
-                let (member, details) = select_archive_member(state, &path, Some(&id), &image)?;
-                selection = Some(details);
+            let query = dex_search::query(&request, limit);
+            let value = if let Some(image) = &request.image {
+                ensure!(
+                    query.member_offset.is_none(),
+                    "member_offset is only for an APK-wide search without image"
+                );
+                ensure!(is_zip(&path)?, "image requires a ZIP-family archive");
+                let (member, details) = select_archive_member(state, &path, Some(&id), image)?;
                 let snapshot =
                     tokio::runtime::Handle::current().block_on(state.open_snapshot(&member))?;
-                (member, snapshot)
+                let mut result = query.standalone(&member, &snapshot)?;
+                result["image_selection"] = details;
+                result
             } else {
-                (id, path)
+                query.search(
+                    &state.store,
+                    &id,
+                    &path,
+                    state.max_input_bytes,
+                    |snapshot| {
+                        state.remember_snapshot(&snapshot.binary_id, snapshot.path.clone());
+                    },
+                )?
             };
-            let mut value = dex_result(&id, &path, |bytes| {
-                dex::find_defined_methods(
-                    bytes,
-                    &request.name,
-                    request.class_descriptor.as_deref(),
-                    offset,
-                    limit,
-                )
-            })?;
-            if let Some(selection) = selection {
-                value["image_selection"] = selection;
-            }
-            let Some(page) = value.get_mut("methods").filter(|page| page.is_object()) else {
-                return Ok(value);
-            };
-            let items = page["items"].take();
-            let total = page["total"].take();
-            let next = page["next_start"].take();
-            value["methods"] = items;
-            value["total"] = total;
-            value["offset"] = json!(offset);
-            value["next_offset"] = next;
-            fit_reply_page(value, "methods", offset, budget)
+            dex_search::page(value, offset, budget)
         })
         .await
     }
@@ -8032,7 +8131,10 @@ impl Zword {
     )]
     async fn read_dex_decompilation(
         &self,
-        Parameters(request): Parameters<ReadDexArtifactRequest>,
+        Parameters(ReadDexPseudocodeRequest {
+            selector: request,
+            handler_pages,
+        }): Parameters<ReadDexPseudocodeRequest>,
     ) -> CallToolResult {
         let inputs = || {
             Ok::<_, anyhow::Error>((
@@ -8049,6 +8151,7 @@ impl Zword {
         };
         self.run_coalesced(
             FlightKey::ReadDexPseudocode {
+                handler_pages,
                 binary_id: id.clone(),
                 class_index: request.class_index,
                 method_index: request.method_index,
@@ -8060,15 +8163,27 @@ impl Zword {
             None,
             move |state, _| {
                 fit_reply_page(
-                    serde_json::to_value(dex_pseudocode_store::page(
-                        &state.store,
-                        &id,
-                        request.class_index,
-                        request.method_index,
-                        &artifact_id,
-                        offset,
-                        limit,
-                    )?)?,
+                    if handler_pages {
+                        serde_json::to_value(dex_pseudocode_store::handler_pages(
+                            &state.store,
+                            &id,
+                            request.class_index,
+                            request.method_index,
+                            &artifact_id,
+                            offset,
+                            limit,
+                        )?)?
+                    } else {
+                        serde_json::to_value(dex_pseudocode_store::page(
+                            &state.store,
+                            &id,
+                            request.class_index,
+                            request.method_index,
+                            &artifact_id,
+                            offset,
+                            limit,
+                        )?)?
+                    },
                     "lines",
                     offset,
                     budget,
@@ -8084,7 +8199,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Prepare a resumable standard DEX sweep covering every defined method."
+        description = "Prepare a resumable sweep of all defined methods in one physical DEX, including DEX 041 logical headers."
     )]
     async fn prepare_dex_sweep(
         &self,
@@ -8292,7 +8407,7 @@ impl Zword {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Page DEX class indexes, global method IDs, coverage, and pinned pseudocode artifact IDs. Defaults to 32 rows; explicit limit up to 512 remains subject to the reply-byte budget and next_offset cursor."
+        description = "Page DEX class indexes, local method IDs, coverage, and pinned pseudocode artifact IDs. Defaults to 32 rows; explicit limit up to 512 remains subject to the reply-byte budget and next_offset cursor."
     )]
     async fn read_dex_sweep(
         &self,
@@ -8322,7 +8437,7 @@ impl Zword {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Page JVM bytecode instructions and encoded operands from a Java class method."
+        description = "Page JVM bytecode instructions. Set case_offset to page all encoded cases of the switch at byte offset, including original bytes and destination checks."
     )]
     async fn read_jvm_method_instructions(
         &self,
@@ -8334,14 +8449,25 @@ impl Zword {
         };
         self.run(Lane::Heavy, None, Some(id.clone()), move |_, path| {
             let path = path.context("missing verified snapshot")?;
-            let limit = bounded(request.limit, 32, jvm::MAX_INSTRUCTIONS, "limit")?;
-            let page = artifact::read_jvm_method(
-                &path,
-                request.method_index,
-                request.offset.unwrap_or(0),
-                limit,
-            )?;
-            let mut result = serde_json::to_value(page)?;
+            let offset = request.offset.unwrap_or(0);
+            let mut result = if let Some(start) = request.case_offset {
+                let limit = bounded(request.limit, 32, jvm::MAX_CASE_PAGE, "limit")?;
+                serde_json::to_value(artifact::read_jvm_switch_cases(
+                    &path,
+                    request.method_index,
+                    offset,
+                    start,
+                    limit,
+                )?)?
+            } else {
+                let limit = bounded(request.limit, 32, jvm::MAX_INSTRUCTIONS, "limit")?;
+                serde_json::to_value(artifact::read_jvm_method(
+                    &path,
+                    request.method_index,
+                    offset,
+                    limit,
+                )?)?
+            };
             result["binary_id"] = json!(id);
             Ok(result)
         })
@@ -8387,17 +8513,22 @@ impl Zword {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Read verified JVM pseudocode rows by artifact pin after restart."
+        description = "Read JVM pseudocode rows by pin after restart. Use handler_offset for ordered, paged exception evidence."
     )]
     async fn read_jvm_decompilation(
         &self,
         Parameters(request): Parameters<ReadJvmDecompilationRequest>,
     ) -> CallToolResult {
+        let handlers = request.handler_offset.is_some();
         let inputs = || {
+            ensure!(
+                !handlers || request.offset.is_none(),
+                "handler_offset and offset are mutually exclusive"
+            );
             Ok::<_, anyhow::Error>((
                 normalize_id(&request.binary_id)?,
                 normalize_id(&request.artifact_id)?,
-                request.offset.unwrap_or(0),
+                request.handler_offset.or(request.offset).unwrap_or(0),
                 bounded(request.limit, 32, jvm_store::MAX_PAGE, "limit")?,
                 reply_budget(request.max_reply_bytes)?,
             ))
@@ -8411,12 +8542,24 @@ impl Zword {
                 binary_id: id.clone(),
                 method_index: request.method_index,
                 artifact_id: artifact_id.clone(),
+                handlers,
                 offset,
                 limit,
                 budget,
             },
             None,
             move |state, _| {
+                if handlers {
+                    let page = jvm_store::handler_page(
+                        &state.store,
+                        &id,
+                        request.method_index,
+                        &artifact_id,
+                        offset,
+                        limit,
+                    )?;
+                    return fit_reply_page(serde_json::to_value(page)?, "entries", offset, budget);
+                }
                 fit_reply_page(
                     serde_json::to_value(jvm_store::page(
                         &state.store,
@@ -10013,6 +10156,109 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
+        description = "Inspect IPA or zipped Apple bundles, thin Mach-O files and all Universal slices by path or binary_id. Includes declared executables, verified child IDs, Objective-C and Swift totals, static library candidates and symbol evidence. Page dependencies with link_offset on this window, then reset it and follow next_offset. Runtime resolution is unknown."
+    )]
+    async fn analyze_apple_bundle(
+        &self,
+        Parameters(request): Parameters<AppleBundleRequest>,
+    ) -> CallToolResult {
+        self.run(Lane::Heavy, None, None, move |state, _| {
+            let defaults = store::apple_bundle::Request::default();
+            let query = store::apple_bundle::Request {
+                offset: request.offset.unwrap_or(0),
+                limit: request.limit.unwrap_or(defaults.limit),
+                link_offset: request.link_offset.unwrap_or(0),
+                link_limit: request.link_limit.unwrap_or(defaults.link_limit),
+                max_functions: request.max_functions,
+                max_input_bytes: state.max_input_bytes,
+                max_expanded_bytes: request
+                    .max_expanded_bytes
+                    .unwrap_or(defaults.max_expanded_bytes),
+            };
+            query.validate()?;
+            let id = match (request.path, request.binary_id) {
+                (Some(path), None) => state.import_target(&path)?.binary_id,
+                (None, Some(id)) => normalize_id(&id)?,
+                _ => anyhow::bail!("supply exactly one of path and binary_id"),
+            };
+            Ok(serde_json::to_value(query.analyze(&state.store, &id)?)?)
+        })
+        .await
+    }
+
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Analyze a bounded window of an APK from path or binary_id. Keeps member indexes, child IDs and origins, binary manifest fields, resource pins, DEX and native sweep progress, ABI checks and static JNI bindings. Use jni.next_offset as jni_offset in this same window, then advance offset to next_offset and reset jni_offset. Continue pending sweeps by ID. Runtime linking is unknown."
+    )]
+    async fn analyze_android_apk(
+        &self,
+        Parameters(request): Parameters<AndroidApkRequest>,
+    ) -> CallToolResult {
+        self.run(Lane::Heavy, None, None, move |state, _| {
+            let defaults = store::android_apk::Request::default();
+            let query = store::android_apk::Request {
+                offset: request.offset.unwrap_or(0),
+                limit: request.limit.unwrap_or(defaults.limit),
+                max_methods: request.max_methods.unwrap_or(defaults.max_methods),
+                max_functions: request.max_functions.unwrap_or(defaults.max_functions),
+                jni_offset: request.jni_offset.unwrap_or(0),
+                jni_limit: request.jni_limit.unwrap_or(defaults.jni_limit),
+                max_input_bytes: state.max_input_bytes,
+            };
+            query.validate()?;
+            let id = match (request.path, request.binary_id) {
+                (Some(path), None) => state.import_target(&path)?.binary_id,
+                (None, Some(id)) => normalize_id(&id)?,
+                _ => anyhow::bail!("supply exactly one of path and binary_id"),
+            };
+            Ok(serde_json::to_value(query.analyze(&state.store, &id)?)?)
+        })
+        .await
+    }
+
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Read a compiled Android XML file from path or binary_id. Includes typed attributes, resource IDs, source lines, member-relative byte offsets and direct manifest declarations. Follow next_offset for more event rows. Use android_resources on the resources.arsc member for resource references."
+    )]
+    async fn android_xml(
+        &self,
+        Parameters(request): Parameters<AndroidXmlRequest>,
+    ) -> CallToolResult {
+        self.run(Lane::Heavy, None, None, move |state, _| {
+            let limit = bounded(request.limit, 32, 64, "limit")?;
+            let offset = request.offset.unwrap_or(0);
+            let budget = reply_budget(request.max_reply_bytes)?;
+            let id = match (request.path, request.binary_id) {
+                (Some(path), None) => state.import_target(&path)?.binary_id,
+                (None, Some(id)) => normalize_id(&id)?,
+                _ => anyhow::bail!("supply exactly one of path and binary_id"),
+            };
+            let page = zword::android_resource_store::xml_page(
+                &state.store,
+                &id,
+                request.origin_id.as_deref(),
+                offset,
+                limit,
+            )?;
+            fit_reply_page(serde_json::to_value(page)?, "rows", offset, budget)
+        })
+        .await
+    }
+
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
         description = "Decode and save observed Android resources.arsc rows. Materialize the archive member to get its binary_id. Set summary_only for table totals or numeric_id to retrieve matching entries, configurations and bag items. Otherwise page by next_offset for string pools, types and rows with original byte spans. The returned resource_id pin opens the table without its source snapshots. Pass origin_id to bind the original archive entry."
     )]
     async fn android_resources(
@@ -10076,7 +10322,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Match a DEX native declaration to a named ELF export in the same imported Android APK and save the evidence. Use the original ZIP indexes for the DEX and chosen ABI library, and the DEX class and global method indexes. Returns the declared signature and a static export candidate. Runtime resolution remains unknown. Pass the binding ID and the matching native decompilation artifact ID to render_android_jni for typed pseudocode."
+        description = "Match a DEX native declaration to a named ELF export in the same imported Android APK and save the evidence. Use the original ZIP indexes for the DEX and chosen ABI library, and the DEX class and method indexes together. Returns the declared signature and a static export candidate. Runtime resolution remains unknown. Pass the binding ID and the matching native decompilation artifact ID to render_android_jni for typed pseudocode."
     )]
     async fn android_jni_binding(
         &self,
@@ -10184,6 +10430,7 @@ impl Zword {
                     kind,
                     artifact::ArtifactKind::Elf
                         | artifact::ArtifactKind::Pe
+                        | artifact::ArtifactKind::DosMz
                         | artifact::ArtifactKind::PsxExe
                         | artifact::ArtifactKind::Gba
                         | artifact::ArtifactKind::Xbe
@@ -11824,6 +12071,16 @@ impl Zword {
             max_bytes: request.max_bytes.unwrap_or(onecall::MCP_DECOMPILE_BYTES),
             with_evidence: request.with_evidence,
             compact_evidence: request.compact_evidence,
+            readable_floats: request.readable_floats,
+            dos_abi: match request
+                .abi
+                .as_deref()
+                .map(str::parse::<zword::dos::Abi>)
+                .transpose()
+            {
+                Ok(abi) => abi,
+                Err(message) => return failure(anyhow::anyhow!(message)),
+            },
             assume_entry: request.assume_entry || special_entry,
             tables_first: detail == onecall::Detail::Brief,
         };
@@ -11840,6 +12097,12 @@ impl Zword {
         arguments["with_evidence"] = json!(options.with_evidence);
         if options.compact_evidence {
             arguments["compact_evidence"] = json!(true);
+        }
+        if let Some(abi) = options.dos_abi {
+            arguments["abi"] = json!(abi.name());
+        }
+        if options.readable_floats {
+            arguments["readable_floats"] = json!(true);
         }
         if let Some(limit) = instruction_limit {
             arguments["instruction_limit"] = json!(limit);
@@ -15273,6 +15536,7 @@ fn restore_reply_bound(
     result: &mut CallToolResult,
     asked: usize,
     bound: usize,
+    label_allowance: usize,
     structured_content: bool,
 ) {
     let Some(mut value) = result
@@ -15298,7 +15562,11 @@ fn restore_reply_bound(
             value["max_reply_bytes"] = json!(bound);
         }
         if let Some(required) = value["required_bytes"].as_u64() {
-            value["required_bytes"] = json!(required + (bound - asked) as u64);
+            // The initial ask is clamped to the protocol minimum. A larger
+            // retry will pay the entire allowance, including the part that
+            // could not be deducted from a request at the floor.
+            let allowance = (bound - asked).max(label_allowance);
+            value["required_bytes"] = json!(required.saturating_add(allowance as u64));
         }
         changed = true;
     }
@@ -15568,12 +15836,15 @@ impl ServerHandler for Zword {
         // A bound the caller or the output cap set is asked for at once,
         // less what the labels take, so the tool runs once.
         let mut first_ask = None;
+        let mut label_allowance = 0;
         if let Some(bound) = bound
+            && !isolation_glue::will_forward(&request)
             && (caller_reply_budget.is_some()
                 || output_cap.is_some_and(|cap| cap < page_budget::DEFAULT_REPLY_BYTES))
         {
+            label_allowance = label_reserve(self.state.store_provenance.as_ref());
             let ask = bound
-                .saturating_sub(label_reserve(self.state.store_provenance.as_ref()))
+                .saturating_sub(label_allowance)
                 .max(page_budget::MIN_REPLY_BYTES);
             set_reply_budget(&called_name, &mut request, ask);
             first_ask = Some(ask);
@@ -15633,9 +15904,16 @@ impl ServerHandler for Zword {
                 Some(first) if failed_again => (response, handled_in_worker) = first,
                 _ => {
                     if let rmcp::model::CallToolResponse::Complete(result) = &mut response
-                        && let Some(asked) = asked.filter(|asked| *asked < bound)
+                        && let Some(asked) =
+                            asked.filter(|asked| *asked < bound || label_allowance != 0)
                     {
-                        restore_reply_bound(result, asked, bound, self.state.structured_content);
+                        restore_reply_bound(
+                            result,
+                            asked,
+                            bound,
+                            label_allowance,
+                            self.state.structured_content,
+                        );
                     }
                 }
             }
@@ -15842,27 +16120,9 @@ fn publish_zip_child(
     child: &artifact::MaterializedEntry,
     container_id: Option<&str>,
 ) -> Result<(store::Snapshot, Option<String>)> {
-    let snapshot = store::adopt_materialized(staging, &child.sha256, child.size)?;
+    let (snapshot, origin) = store::adopt_zip_child(&state.store, staging, child, container_id)?;
     state.remember_snapshot(&snapshot.binary_id, snapshot.path.clone());
-    let origin_id = container_id
-        .map(|parent| {
-            store::save_child_origin(
-                &state.store,
-                &json!({
-                    "schema_version": 1,
-                    "status": "complete",
-                    "binary_id": snapshot.binary_id,
-                    "parent_binary_id": parent,
-                    "index": child.entry_index,
-                    "kind": child.kind,
-                    "size": snapshot.size,
-                    "selection": ChildKind::ZipMember,
-                    "zip_member": {"name": child.entry_name, "source": child.source},
-                }),
-            )
-        })
-        .transpose()?;
-    Ok((snapshot, origin_id))
+    Ok((snapshot, origin))
 }
 
 /// True when the file starts with a ZIP local header or end record.
@@ -16571,9 +16831,9 @@ fn reply_provenance(
 fn dex_result<T: serde::Serialize>(
     id: &str,
     path: &Path,
-    inspect: impl FnOnce(&[u8]) -> T,
+    inspect: impl FnOnce(&dex::DexFile) -> T,
 ) -> Result<Value> {
-    let bytes = match artifact::open_dex_bytes(path) {
+    let bytes = match dex::DexFile::open(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
             return Ok(
@@ -22383,6 +22643,42 @@ mod tests {
     }
 
     #[test]
+    fn minimum_reply_budget_reports_a_sufficient_first_retry() -> Result<()> {
+        let row = json!({"text": "x".repeat(1600)});
+        let page = json!({"offset": 1, "rows": [row, {"text": "suffix"}], "next_offset": null});
+        let provenance = json!({"origin":"external","authenticated":false});
+        for source in [None, Some(&provenance)] {
+            let allowance = label_reserve(source);
+            for bound in [
+                page_budget::MIN_REPLY_BYTES,
+                page_budget::MIN_REPLY_BYTES + 1,
+                1500,
+            ] {
+                let ask = |budget: usize| {
+                    budget
+                        .saturating_sub(allowance)
+                        .max(page_budget::MIN_REPLY_BYTES)
+                };
+                let asked = ask(bound);
+                let mut response = bounded_result(fit_reply_page(page.clone(), "rows", 1, asked)?)?;
+                assert!(reply_is_budget_refusal(&response));
+                restore_reply_bound(&mut response, asked, bound, allowance, true);
+                let retry = response.structured_content.context("missing retry")?;
+                assert_eq!(retry["max_reply_bytes"], bound);
+                assert_eq!(retry["retry_offset"], 1);
+                let required = retry["required_bytes"]
+                    .as_u64()
+                    .context("missing retry size")? as usize;
+                let recovered = fit_reply_page(page.clone(), "rows", 1, ask(required))?;
+                assert_eq!(recovered["rows"][0], row);
+                assert_eq!(recovered["next_offset"], 2);
+                assert!(serde_json::to_vec(&recovered)?.len() + allowance <= required);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn result_budget_counts_escaped_mcp_content() {
         let value = json!({"text": "\"".repeat(MAX_RESPONSE_BYTES / 4)});
         assert!(serde_json::to_vec(&value).unwrap().len() < MAX_RESPONSE_BYTES);
@@ -22637,6 +22933,8 @@ mod tests {
             max_bytes: None,
             with_evidence: false,
             compact_evidence: false,
+            readable_floats: false,
+            abi: None,
             instruction_limit: None,
             instruction_address: None,
             instruction_before: None,
@@ -25940,7 +26238,8 @@ mod tests {
         // instructions_at and read_decompilation: 36,645. The debug_info
         // opt-out of decompile (embedded DWARF loads by default) added 126
         // (32,007 to 32,133). The name_sources option of list_functions
-        // added 122 (32,255).
+        // added 122 (32,255). Keep readable_floats and DOS abi within that
+        // budget by using short descriptions for the decompile arguments.
         assert!(bytes <= 32_255, "compact catalog grew to {bytes} bytes");
         let instructions = COMPACT_SERVER_INSTRUCTIONS.len();
         assert!(

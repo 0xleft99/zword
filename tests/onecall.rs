@@ -1397,7 +1397,7 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
         let name = path.rsplit('/').next().unwrap();
         assert!(
             name == "function-index-v6.zwi"
-                || name == "quick-references-v4.zwi"
+                || name == "quick-references-v5.zwi"
                 || (name.starts_with("strings-") && name.ends_with(".bin"))
                 || path.starts_with("path-cache/")
                 || (path.contains("/classes/v1/") && !path.contains("/classes/v1/tmp/")),
@@ -1436,7 +1436,7 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
     let other = cold.store("store-again");
     ok(&other, &["prepare", &cold.path, "--wait"]);
     let repeated = tree_digests(&other);
-    for name in ["function-index-v6.zwi", "quick-references-v4.zwi"] {
+    for name in ["function-index-v6.zwi", "quick-references-v5.zwi"] {
         let find = |tree: &std::collections::BTreeMap<String, String>| {
             tree.iter()
                 .find(|(path, _)| path.ends_with(name))
@@ -2149,6 +2149,202 @@ fn apple_firmware_accepts_a_call_that_leaves_out_every_optional_field() {
             "{operation}: the default limit is 50"
         );
     }
+}
+
+#[test]
+fn mcp_raw_arm32_layout_uses_the_same_ranges_and_entries_as_cli() {
+    let root = fixtures::Scratch::new("onecall-mixed-arm");
+    let inputs = root.0.join("inputs");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::write(
+        inputs.join("sample.bin"),
+        [
+            0x1e, 0xff, 0x2f, 0xe1, // ARM bx lr
+            0x07, 0x30, 0x70, 0x47, // Thumb adds r0, #7; bx lr
+            0, 0, 0, 0,
+        ],
+    )
+    .unwrap();
+    let mut server = Server::start(&root.0.join("store"), &inputs, &[]);
+    let imported = text_payload(&server.call("import_artifact", json!({"path":"sample.bin"})));
+    let id = &imported["binary_id"];
+    let result = text_payload(&server.call(
+        "apple_firmware",
+        json!({
+            "operation":"select", "binary_id":id, "base":"0x1000",
+            "code_range":["0:4:arm", "4:8:thumb"], "entry":["0x1000","0x1005"]
+        }),
+    ));
+    assert_eq!(result["view"]["entries"][0]["mode"], "thumb");
+    let answer = text_payload(&server.call(
+        "decompile",
+        json!({
+            "binary_id":result["binary_id"], "address":"0x1004", "budget_ms":60000
+        }),
+    ));
+    assert!(
+        answer["pseudocode"].as_str().unwrap().contains("+ 7"),
+        "{answer}"
+    );
+    let prefix = text_payload(&server.call(
+        "apple_firmware",
+        json!({
+            "operation":"inspect", "binary_id":id, "arch":"thumb", "base":"0x1000", "code_end":"8"
+        }),
+    ));
+    assert_eq!(prefix["entry_mode"], "thumb");
+    assert_eq!(prefix["layout"]["segments"][1]["executable"], false);
+    assert_eq!(
+        server.call(
+            "apple_firmware",
+            json!({
+                "operation":"inspect", "binary_id":id, "base":"0x1000",
+                "code_end":"8", "code_range":["0:4:arm"]
+            })
+        )["isError"],
+        true
+    );
+}
+
+#[test]
+fn mcp_dos_abi_reports_observed_lanes_and_preserves_pagination() {
+    let root = fixtures::Scratch::new("onecall-dos-abi");
+    let inputs = root.0.join("inputs");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::write(inputs.join("sum.bin"), [1, 0xd0, 1, 0xd8, 0xc3]).unwrap();
+    let mut server = Server::start(&root.0.join("store"), &inputs, &[]);
+    let imported = text_payload(&server.call("import_artifact", json!({"path":"sum.bin"})));
+    let selected = text_payload(&server.call(
+        "apple_firmware",
+        json!({"operation":"select","binary_id":imported["binary_id"],"arch":"dos-com"}),
+    ));
+    let answer = text_payload(&server.call(
+        "decompile",
+        json!({
+            "binary_id":selected["binary_id"],"address":"0x100","abi":"watcom","max_bytes":116,
+            "budget_ms":60000
+        }),
+    ));
+    assert_eq!(
+        answer["decompilation"]["dos_abi"]["words"][2]["location"], "BX",
+        "{answer}"
+    );
+    assert!(
+        answer["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("DOS watcom assumed"),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["next_call"]["arguments"]["abi"], "watcom",
+        "{answer}"
+    );
+}
+
+#[test]
+fn mcp_dos_com_selects_from_an_import_and_names_the_interrupt() {
+    let root = fixtures::Scratch::new("onecall-dos-com");
+    let inputs = root.0.join("inputs");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::write(inputs.join("sample.bin"), [0xb8, 0, 0x4c, 0xcd, 0x21]).unwrap();
+    let mut server = Server::start(&root.0.join("store"), &inputs, &[]);
+    let imported = text_payload(&server.call("import_artifact", json!({"path":"sample.bin"})));
+    let result = text_payload(&server.call(
+        "apple_firmware",
+        json!({
+            "operation":"select", "binary_id":imported["binary_id"], "arch":"dos-com"
+        }),
+    ));
+    assert_eq!(result["view"]["platform"], "dos_com");
+    let answer = text_payload(&server.call(
+        "decompile",
+        json!({
+            "binary_id":result["binary_id"], "address":"0x100", "budget_ms":60000
+        }),
+    ));
+    assert!(
+        answer["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("DOS_21h_4Ch_exit("),
+        "{answer}"
+    );
+}
+
+#[test]
+fn mcp_dos_emulator_is_a_separate_view() {
+    let root = fixtures::Scratch::new("onecall-dos-x87");
+    let inputs = root.0.join("inputs");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::write(
+        inputs.join("fpu.bin"),
+        [0xcd, 0x35, 0xe8, 0xcd, 0x3d, 0xb8, 0, 0x4c, 0xcd, 0x21],
+    )
+    .unwrap();
+    let mut server = Server::start(&root.0.join("store"), &inputs, &[]);
+    let parent = text_payload(&server.call("import_artifact", json!({"path":"fpu.bin"})));
+    let mut previous = None;
+    for arch in ["dos-com", "dos-com-x87"] {
+        let selected = text_payload(&server.call(
+            "apple_firmware",
+            json!({"operation":"select", "binary_id":parent["binary_id"], "arch":arch}),
+        ));
+        let id = selected["binary_id"].as_str().unwrap();
+        assert_ne!(previous.as_deref(), Some(id));
+        previous = Some(id.to_owned());
+        let answer = text_payload(&server.call(
+            "decompile",
+            json!({"binary_id":id, "address":"0x100","budget_ms":60000}),
+        ));
+        let code = answer["pseudocode"].as_str().unwrap();
+        for token in [
+            "__dos_int35_emulated_x87_fld1",
+            "__dos_int3d_emulated_x87_wait",
+            "DOS_21h_4Ch_exit(",
+        ] {
+            assert_eq!(code.contains(token), arch == "dos-com-x87", "{arch} {code}");
+        }
+    }
+}
+
+#[test]
+fn mcp_retro_8051_maps_one_bank_and_names_xdata() {
+    let root = fixtures::Scratch::new("onecall-retro");
+    let inputs = root.0.join("inputs");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::write(
+        inputs.join("sample.bin"),
+        [0, 0, 0x90, 0x12, 0x34, 0xe0, 0xf5, 0x90, 0x22],
+    )
+    .unwrap();
+    let mut server = Server::start(&root.0.join("store"), &inputs, &[]);
+    let imported = text_payload(&server.call("import_artifact", json!({"path":"sample.bin"})));
+    let result = text_payload(&server.call(
+        "apple_firmware",
+        json!({
+            "operation":"select", "binary_id":imported["binary_id"], "arch":"8051",
+            "map":["2:0x8011:7"], "entry":["0x8011"]
+        }),
+    ));
+    assert_eq!(result["view"]["entry"], "0x8011");
+    let answer = text_payload(&server.call(
+        "decompile",
+        json!({
+            "binary_id":result["binary_id"],"address":"0x8011","budget_ms":60000
+        }),
+    ));
+    let text = answer["pseudocode"].as_str().unwrap();
+    assert!(
+        text.contains("xdata_1234") && text.contains("sfr_p1"),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("xdata_1234").count(),
+        2,
+        "one declaration and one hardware read: {text}"
+    );
+    assert!(!text.contains("m51_sp"), "{text}");
 }
 
 /// The text of a tool result's single JSON block.

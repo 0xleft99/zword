@@ -19,7 +19,9 @@ use crate::{
     },
 };
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 3;
+const V2_COVERAGE: &str = "cil_transfers_and_lexical_exception_regions";
+const V1_COVERAGE: &str = "syntactic_cil_transfers_and_exception_boundaries";
 const SEMANTIC_FORMAT: &str = "cil_control_flow";
 const MAX_CIL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EDGES: usize = 1_000_000;
@@ -119,7 +121,8 @@ pub fn build_with_snapshot(
             trust::admit_local_cached_file(root, &lookup, &lookup_file)?;
             lookup_file.take(65).read_to_end(&mut bytes)?;
             let artifact_id = String::from_utf8(bytes)?;
-            let (_, manifest) = open_artifact(root, &directory, binary_id, token, &artifact_id)?;
+            let (_, manifest) =
+                open_artifact(root, &directory, binary_id, token, &artifact_id, true)?;
             return Ok(CilArtifact {
                 artifact_id,
                 metadata: manifest.metadata,
@@ -224,7 +227,9 @@ pub fn build_with_snapshot(
                         error.push_str(". ");
                     }
                     error.push_str(&budget_error);
-                    manifest.metadata.status = "partial".to_owned();
+                    if manifest.metadata.status != "failed" {
+                        manifest.metadata.status = "partial".to_owned();
+                    }
                 }
                 manifest.metadata.method = Some(serde_json::to_value(analysis.method)?);
                 manifest.metadata.exception_boundaries = analysis
@@ -258,7 +263,7 @@ pub fn build_with_snapshot(
     match crate::store::publish_new(&temporary, &destination) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            open_artifact(root, &directory, binary_id, token, &artifact_id)
+            open_artifact(root, &directory, binary_id, token, &artifact_id, true)
                 .context("checking existing CIL artifact")?;
         }
         Err(error) => return Err(error).context("publishing CIL artifact"),
@@ -319,7 +324,8 @@ pub fn page(
     validate_binary_id(binary_id)?;
     let limit = limit.min(MAX_PAGE);
     let directory = object_directory(root, binary_id, false)?;
-    let (mut input, manifest) = open_artifact(root, &directory, binary_id, token, artifact_id)?;
+    let (mut input, manifest) =
+        open_artifact(root, &directory, binary_id, token, artifact_id, false)?;
     let total = manifest.metadata.edge_count;
     let end = offset.saturating_add(limit).min(total);
     let mut edges = Vec::with_capacity(end.saturating_sub(offset));
@@ -362,6 +368,7 @@ fn open_artifact(
     binary_id: &str,
     token: u32,
     artifact_id: &str,
+    current_only: bool,
 ) -> Result<(BufReader<File>, Manifest)> {
     validate_binary_id(artifact_id).context("invalid CIL artifact ID")?;
     let path = artifact_path(directory, token, artifact_id);
@@ -393,9 +400,13 @@ fn open_artifact(
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     let metadata = &manifest.metadata;
     ensure!(
-        metadata.schema_version == SCHEMA_VERSION
+        ((metadata.schema_version == SCHEMA_VERSION && metadata.coverage == CONTROL_FLOW_COVERAGE)
+            || (!current_only
+                && matches!(
+                    (metadata.schema_version, metadata.coverage.as_str()),
+                    (1, V1_COVERAGE) | (2, V2_COVERAGE)
+                )))
             && metadata.semantic_format == SEMANTIC_FORMAT
-            && metadata.coverage == CONTROL_FLOW_COVERAGE
             && metadata.binary_id == binary_id
             && metadata.token == token
             && metadata.edge_count <= MAX_EDGES

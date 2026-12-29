@@ -39,6 +39,9 @@ impl CalleeSource for Image {
             SUPER2 => Some("objc_msgSendSuper2".to_owned()),
             // As `callees::display_name` prints the stub.
             STUB => Some("objc_msgSend_doThing_with".to_owned()),
+            0x9210 => Some("objc_msgSend_noInformation".to_owned()),
+            0x9220 => Some("objc_msgSend_count".to_owned()),
+            0x9230 => Some("objc_msgSend_escaped".to_owned()),
             ALLOC => Some("objc_alloc".to_owned()),
             STRET => Some("objc_msgSend_stret".to_owned()),
             _ => None,
@@ -58,6 +61,8 @@ impl CalleeSource for Image {
         match slot {
             // The stub's address answers its selector (callees::Builder::objc).
             SEL_DO | SEL_DO_AGAIN | STUB => Some("doThing:with:".to_owned()),
+            0x9220 => Some("count".to_owned()),
+            0x9230 => Some("evil*/ /*:".to_owned()),
             SEL_CREATE => Some("create".to_owned()),
             // A hostile selector that would end a C comment.
             0x6018 => Some("evil*/ x = 1; /*:".to_owned()),
@@ -178,6 +183,90 @@ fn sends_are_annotated_without_call_site_evidence() {
         .find(|line| line.contains("objc_msgSend("))
         .expect("call");
     assert!(line.ends_with("/* objc: [Bar create] */"), "{printed}");
+}
+
+#[test]
+fn selector_stubs_skip_the_selector_register_but_keep_only_contiguous_written_arguments() {
+    let image = Image {
+        method: Some("-[Foo run]"),
+    };
+    for (arch, abi, registers) in [
+        (
+            "aarch64",
+            CallConvention::Aapcs64,
+            ["x0", "x1", "x2", "x3", "x4"],
+        ),
+        (
+            "x86_64",
+            CallConvention::SysvAmd64,
+            ["rdi", "rsi", "rdx", "rcx", "r8"],
+        ),
+    ] {
+        let [receiver, cmd, first, second, extra] = registers;
+        for (stub, gap, expected) in [
+            (STUB, false, 3),
+            (STUB, true, 1),
+            (0x9220, false, 1),
+            (0x9230, false, 2),
+        ] {
+            let mut effects = vec![write(receiver, constant(10)), write(cmd, constant(11))];
+            if !gap {
+                effects.push(write(first, constant(12)));
+            }
+            effects.extend([
+                write(second, constant(13)),
+                write(extra, constant(14)),
+                call(stub, abi),
+                Effect::Return { stack_pop_bytes: 0 },
+            ]);
+            let ir = line(effects);
+            let output = emit(ir.clone(), arch, &image, profile::current());
+            let rendered = text(&output);
+            let recovered = &output.emitted.as_ref().unwrap().calls.calls[0];
+            assert_eq!(
+                recovered.displayed_arguments().len(),
+                expected,
+                "{arch} {stub:x} {gap} {rendered}"
+            );
+            assert_eq!(recovered.incomplete_arguments, gap, "{rendered}");
+            let super::pipeline::SsaDocument::Pruned(ssa) = &output.ssa else {
+                panic!("no SSA")
+            };
+            for (arg, root) in recovered
+                .displayed_arguments()
+                .iter()
+                .zip([receiver, first, second])
+            {
+                let super::calls::ArgPlace::Register(var) = arg.place else {
+                    panic!("not a register")
+                };
+                assert_eq!(ssa.function.var_name(var), root, "{rendered}");
+            }
+            assert!(
+                !rendered.contains("evil*/") && !rendered.contains(" /*:"),
+                "{rendered}"
+            );
+            if abi == CallConvention::Aapcs64 && stub == STUB && !gap {
+                let old = emit(ir, arch, &image, profile::outputs_026());
+                assert_eq!(
+                    old.emitted.as_ref().unwrap().calls.calls[0]
+                        .displayed_arguments()
+                        .len(),
+                    1
+                );
+            }
+        }
+        // A similarly named function with no selector table entry proves nothing.
+        let unknown = line(vec![
+            write(receiver, constant(10)),
+            write(first, constant(12)),
+            call(0x9210, abi),
+            Effect::Return { stack_pop_bytes: 0 },
+        ]);
+        let now = emit(unknown.clone(), arch, &image, profile::current());
+        let old = emit(unknown, arch, &image, profile::outputs_026());
+        assert_eq!(text(&now), text(&old));
+    }
 }
 
 #[test]

@@ -570,6 +570,10 @@ pub struct Sites {
     /// `calls::x64::register_bit`). The builder lists them there whatever
     /// they hold.
     pub declared: BTreeMap<u64, u16>,
+    /// Microsoft x64 integer register reads proved from the callee body,
+    /// in ABI position order. Independent of declared XMM positions.
+    pub pe_reads: BTreeMap<u64, u8>,
+    pub pe_saved_vectors: BTreeMap<u64, u8>,
     /// The vector argument registers the builder lists at an AArch64 (Go's
     /// included, V0 to V7) or hard-float ARM32 call or jump out of the
     /// function
@@ -625,6 +629,7 @@ impl Sites {
             open: BTreeSet::new(),
             used: BTreeSet::new(),
             second: BTreeSet::new(),
+            computed_xmm1: BTreeSet::new(),
             calls: BTreeMap::new(),
             register: None,
             nothing: false,
@@ -634,6 +639,8 @@ impl Sites {
         left_returns: BTreeMap::new(),
         left_floats: &[],
         declared: BTreeMap::new(),
+        pe_reads: BTreeMap::new(),
+        pe_saved_vectors: BTreeMap::new(),
         needed: BTreeMap::new(),
         uncounted: BTreeSet::new(),
         pointers: false,
@@ -656,6 +663,8 @@ impl Sites {
             && self.left_returns.is_empty()
             && self.left_floats.is_empty()
             && self.declared.is_empty()
+            && self.pe_reads.is_empty()
+            && self.pe_saved_vectors.is_empty()
             && self.needed.is_empty()
             && self.uncounted.is_empty()
             && !self.pointers

@@ -1,4 +1,4 @@
-//! Raw Cortex-M flash dumps and Apple firmware: loading (IM4P unwrap, decompression, user-keyed
+//! Raw ARM32 images, Cortex-M flash dumps and Apple firmware: loading (IM4P unwrap, decompression, user-keyed
 //! decryption), inspection, and analysis views.
 //!
 //! A raw firmware view is a small store object (`ZWRFV001` + JSON) naming a
@@ -8,37 +8,45 @@
 //! view yields an ordinary [`Image`](crate::image::Image), so discovery,
 //! decompilation, cross references, callers and sweeps work on it.
 
-use std::{
-    fs::File,
-    io::{Cursor, Read},
-    path::Path,
-};
+use std::{fs::File, io::Read, path::Path};
 
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "full")]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(feature = "full")]
+use std::io::Cursor;
 
+pub use crate::arm32::ArmMode;
+pub use crate::firmware_base::RawArch;
+#[cfg(feature = "full")]
 use crate::{
-    arm32::ArmMode,
-    devicetree,
-    firmware_base::RawArch,
-    iboot, iboot_symbols, img4,
+    devicetree, iboot_symbols, img4,
     img4_crypt::{self, DecryptOutcome},
     img4_decode::{self, DecodeOutcome},
-    native_view,
     secret::SecretText,
-    sep, store, trustcache,
+    sep, trustcache,
 };
+use crate::{iboot, native_view, store};
 
 const MAGIC: &[u8; 8] = b"ZWRFV001";
 const MAX_VIEW_BYTES: u64 = 64 * 1024;
 const MAX_VIEW_SEGMENTS: usize = 64;
 const MAX_VIEW_ENTRIES: usize = 256;
+
+mod arm32_layout;
+pub use arm32_layout::ArmLayout;
+pub(crate) use arm32_layout::declared_arm32;
+
 /// Largest firmware input read into memory.
 pub const MAX_FIRMWARE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewSegment {
+    /// In a v2 raw ARM image every executable range has a declared mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ArmMode>,
     pub name: String,
     pub address: u64,
     /// Absolute offset in the parent snapshot.
@@ -50,7 +58,17 @@ pub struct ViewSegment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeilBank {
+    /// Declared bank number, not an inferred value of a hardware latch.
+    pub number: u8,
+    /// Common-area address of ?B_BANKn for this bank.
+    pub helper: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawFirmwareView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keil: Option<KeilBank>,
     pub version: u32,
     pub parent_binary_id: String,
     pub label: String,
@@ -62,11 +80,11 @@ pub struct RawFirmwareView {
     /// `inferred`, `user_supplied`, or `declared` (embedded Mach-O).
     pub base_state: String,
     pub base_confidence: String,
-    /// `inferred_layout` or `declared`.
+    /// `inferred_layout`, `declared`, `flat_flash` or `declared_arm32`.
     pub layout_state: String,
     pub segments: Vec<ViewSegment>,
     /// Entry points besides `entry`: exception vectors and addresses the
-    /// user named (68000-family images). Absent from every other view.
+    /// user named (68000-family, GBA and raw ARM32 images).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<ViewEntry>,
     /// The calling convention the user chose for a 68000-family view
@@ -82,9 +100,18 @@ pub struct RawFirmwareView {
 }
 
 impl RawFirmwareView {
+    pub(crate) fn declares_arm32(&self) -> bool {
+        self.version == 2 && self.layout_state == "declared_arm32"
+    }
+
     /// The length of the file at `parent`, which holds every segment.
     pub(crate) fn parent_size(&self, parent: &Path) -> Result<u64> {
         let length = std::fs::metadata(parent)?.len();
+        self.validate_length(length)?;
+        Ok(length)
+    }
+
+    pub(crate) fn validate_length(&self, length: u64) -> Result<()> {
         ensure!(
             self.segments.iter().all(|segment| segment
                 .file_offset
@@ -92,7 +119,30 @@ impl RawFirmwareView {
                 .is_some_and(|end| end <= length)),
             "a raw firmware segment extends beyond its parent"
         );
-        Ok(length)
+        if self.declares_arm32() {
+            ensure!(
+                length <= MAX_FIRMWARE_BYTES
+                    && self
+                        .segments
+                        .last()
+                        .and_then(|s| s.file_offset.checked_add(s.file_size))
+                        == Some(length),
+                "declared ARM32 layout does not cover its parent"
+            );
+        }
+        if self.version == 3
+            || self.version == crate::dos::view::VERSION
+                && self.platform.as_deref() == Some(crate::dos::COM)
+        {
+            ensure!(
+                self.segments.first().is_some_and(|s| s.file_size == length),
+                "DOS COM layout does not cover its parent"
+            );
+        }
+        if self.version == 4 {
+            crate::retro::view::validate_length(self, length)?;
+        }
+        Ok(())
     }
 
     /// Whether this is a view of a Game Boy Advance ROM.
@@ -107,7 +157,7 @@ pub struct ViewEntry {
     pub address: u64,
     /// The vector's name (`autovector_level_6`), or `user_entry`.
     pub name: String,
-    /// The instruction set there; only in a GBA view, which has two.
+    /// The instruction set there in a GBA or declared ARM32 view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ArmMode>,
     /// File offset of the four vector bytes that hold the address; absent
@@ -135,8 +185,38 @@ pub(crate) fn read_view_body(file: &mut File) -> Result<RawFirmwareView> {
     Ok(view)
 }
 
-fn validate_view(view: &RawFirmwareView) -> Result<()> {
-    ensure!(view.version == 1, "unsupported raw firmware view version");
+pub(crate) fn validate_view(view: &RawFirmwareView) -> Result<()> {
+    ensure!(
+        matches!(view.version, 1..=4 | crate::dos::view::VERSION),
+        "unsupported raw firmware view version"
+    );
+    ensure!(
+        view.keil.is_none() || view.version == 4 && view.architecture == "8051",
+        "a bank declaration requires a raw 8051 view"
+    );
+    if view.version == 2 && !view.declares_arm32() {
+        // A fresh selection with a recognizable A32 reset sequence can
+        // use the extended decoder without declaring any Thumb ranges.
+        ensure!(
+            view.layout_state == "inferred_layout"
+                && view.architecture == "arm"
+                && view.platform.is_none()
+                && view.base.is_some()
+                && view.entry == view.base
+                && view.entry_mode == Some(ArmMode::Arm)
+                && view
+                    .segments
+                    .first()
+                    .is_some_and(|s| Some(s.address) == view.base && s.executable),
+            "invalid inferred ARM32 view"
+        );
+    }
+    ensure!(
+        view.declares_arm32()
+            || (view.layout_state != "declared_arm32"
+                && view.segments.iter().all(|s| s.mode.is_none())),
+        "declared ARM32 ranges need a version 2 view"
+    );
     store::validate_binary_id(&view.parent_binary_id)?;
     ensure!(
         view.parent_binary_id
@@ -144,14 +224,23 @@ fn validate_view(view: &RawFirmwareView) -> Result<()> {
             .all(|byte| !byte.is_ascii_uppercase()),
         "noncanonical raw firmware view digest"
     );
+    if view.version == 3 {
+        return crate::dos::validate_com(view);
+    }
+    if view.version == crate::dos::view::VERSION {
+        return crate::dos::view::validate(view);
+    }
+    if view.version == 4 {
+        return crate::retro::view::validate(view);
+    }
     let m68k = crate::m68k::is_m68k(&view.architecture);
     ensure!(
         matches!(view.architecture.as_str(), "aarch64" | "arm") || m68k,
         "raw firmware view architecture must be aarch64, arm, m68k or m68020"
     );
     ensure!(
-        view.entries.is_empty() || m68k || view.is_gba(),
-        "raw firmware view entries need a 68000-family architecture"
+        view.entries.is_empty() || m68k || view.is_gba() || view.declares_arm32(),
+        "raw firmware view entries need a 68000-family, GBA or declared ARM32 view"
     );
     ensure!(
         view.platform.is_none() || view.is_gba() && view.architecture == "arm",
@@ -160,8 +249,8 @@ fn validate_view(view: &RawFirmwareView) -> Result<()> {
     ensure!(
         view.entries
             .iter()
-            .all(|entry| entry.mode.is_some() == view.is_gba()),
-        "raw firmware view entry modes belong to GBA views, which need them"
+            .all(|entry| entry.mode.is_some() == (view.is_gba() || view.declares_arm32())),
+        "raw firmware view entry modes belong to GBA and declared ARM32 views, which need them"
     );
     ensure!(
         view.abi.as_deref()
@@ -207,6 +296,9 @@ fn validate_view(view: &RawFirmwareView) -> Result<()> {
             );
         }
     }
+    if view.declares_arm32() {
+        arm32_layout::validate(view)?;
+    }
     Ok(())
 }
 
@@ -233,6 +325,7 @@ pub fn read_input(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(feature = "full")]
 /// An in-memory expansion may produce at most this many bytes plus
 /// [`IN_MEMORY_EXPANSION_RATIO`] times the compressed payload, and never
 /// more than [`MAX_FIRMWARE_BYTES`]. A few-KiB stream that declares hundreds
@@ -240,8 +333,10 @@ pub fn read_input(path: &Path) -> Result<Vec<u8>> {
 /// SEP, kernelcaches) expands well below this ratio. Larger payloads are
 /// materialized to the store as a stream instead (`artifact` decode).
 pub const IN_MEMORY_EXPANSION_ALLOWANCE: u64 = 64 * 1024 * 1024;
+#[cfg(feature = "full")]
 pub const IN_MEMORY_EXPANSION_RATIO: u64 = 32;
 
+#[cfg(feature = "full")]
 /// The largest in-memory expansion of a `compressed`-byte payload.
 pub fn in_memory_output_limit(compressed: u64) -> u64 {
     IN_MEMORY_EXPANSION_RATIO
@@ -250,6 +345,7 @@ pub fn in_memory_output_limit(compressed: u64) -> u64 {
         .min(MAX_FIRMWARE_BYTES)
 }
 
+#[cfg(feature = "full")]
 /// The plaintext an analysis works on, and how it was obtained.
 pub struct Loaded {
     pub bytes: Vec<u8>,
@@ -261,6 +357,7 @@ pub struct Loaded {
     pub provenance: Option<native_view::DerivedProvenance>,
 }
 
+#[cfg(feature = "full")]
 impl Loaded {
     /// Publish derived bytes with their provenance; the record (also kept in
     /// `self.provenance` for the reply) names the parent snapshot when known.
@@ -278,6 +375,7 @@ impl Loaded {
     }
 }
 
+#[cfg(feature = "full")]
 fn derived(
     container: &str,
     transform: &str,
@@ -301,6 +399,7 @@ fn derived(
     }
 }
 
+#[cfg(feature = "full")]
 fn codec_name(decoded: &img4_decode::DecodedPayload) -> &'static str {
     match decoded.codec {
         crate::img4::Img4CompressionSignature::Complzss => "complzss",
@@ -308,6 +407,7 @@ fn codec_name(decoded: &img4_decode::DecodedPayload) -> &'static str {
     }
 }
 
+#[cfg(feature = "full")]
 fn decode_validation(decoded: &img4_decode::DecodedPayload) -> &'static str {
     if decoded.adler32.is_some() {
         "complzss Adler-32 and expanded length matched"
@@ -316,6 +416,7 @@ fn decode_validation(decoded: &img4_decode::DecodedPayload) -> &'static str {
     }
 }
 
+#[cfg(feature = "full")]
 /// Keep `bytes[start..start + length]` in the same allocation: no copy of
 /// a payload that may be hundreds of MiB.
 fn keep_range(mut bytes: Vec<u8>, start: usize, length: usize) -> Vec<u8> {
@@ -324,6 +425,7 @@ fn keep_range(mut bytes: Vec<u8>, start: usize, length: usize) -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "full")]
 pub enum LoadOutcome {
     Loaded(Loaded),
     /// Not analysable: encrypted without a key, failed decryption, or an
@@ -331,6 +433,7 @@ pub enum LoadOutcome {
     Unavailable(Value),
 }
 
+#[cfg(feature = "full")]
 /// Unwrap an IM4P/IMG4 (decrypting with `iv_key` when given and decoding
 /// complzss/LZFSE) or pass a raw image through.
 ///
@@ -520,6 +623,7 @@ pub fn load(bytes: Vec<u8>, iv_key: Option<&str>) -> Result<LoadOutcome> {
     }))
 }
 
+#[cfg(feature = "full")]
 /// What a plaintext payload is, by its own bytes.
 pub fn payload_kind(bytes: &[u8]) -> &'static str {
     if sep::looks_like_sep_firmware(bytes) {
@@ -535,6 +639,7 @@ pub fn payload_kind(bytes: &[u8]) -> &'static str {
     })
 }
 
+#[cfg(feature = "full")]
 #[derive(Debug, Clone, Default)]
 pub struct InspectOptions {
     pub base: Option<u64>,
@@ -545,6 +650,7 @@ pub struct InspectOptions {
     pub limit: usize,
 }
 
+#[cfg(feature = "full")]
 /// One-call inspection of a firmware component.
 pub fn inspect(bytes: Vec<u8>, options: &InspectOptions) -> Result<Value> {
     let input_size = bytes.len();
@@ -624,6 +730,7 @@ pub fn inspect(bytes: Vec<u8>, options: &InspectOptions) -> Result<Value> {
     Ok(report)
 }
 
+#[cfg(feature = "full")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolKind {
     Commands,
@@ -633,6 +740,7 @@ pub enum SymbolKind {
     SourcePaths,
 }
 
+#[cfg(feature = "full")]
 /// A page of iBoot symbolication records of one kind.
 pub fn iboot_symbol_page(
     bytes: Vec<u8>,
@@ -690,11 +798,36 @@ pub fn iboot_symbol_page(
 pub struct SelectOptions {
     pub base: Option<u64>,
     pub arch: Option<RawArch>,
+    #[cfg(feature = "full")]
     pub child: Option<usize>,
     /// IV+key text; cleared on drop and redacted from Debug.
+    #[cfg(feature = "full")]
     pub iv_key: Option<SecretText>,
 }
 
+/// Select an unwrapped image without a firmware container decoder.
+#[cfg(not(feature = "full"))]
+pub fn select(
+    root: &Path,
+    parent_path: &Path,
+    parent_binary_id: &str,
+    options: &SelectOptions,
+) -> Result<(store::Snapshot, RawFirmwareView, Value)> {
+    store::validate_binary_id(parent_binary_id)?;
+    let bytes = read_input(parent_path)?;
+    let mut report = json!({});
+    let view = raw_view(
+        &bytes,
+        &parent_binary_id.to_ascii_lowercase(),
+        0,
+        options,
+        raw_label(&bytes),
+        &mut report,
+    )?;
+    publish_view(root, view, report)
+}
+
+#[cfg(feature = "full")]
 /// Pin a firmware image (or one SEP child) for native analysis. Returns
 /// the view snapshot and a report with every intermediate child published.
 pub fn select(
@@ -761,6 +894,7 @@ pub fn select(
                     .iter()
                     .filter(|segment| segment.memory_size != 0)
                     .map(|segment| ViewSegment {
+                        mode: None,
                         name: segment.name.clone(),
                         address: segment.address,
                         file_offset: backing_offset + segment.file_offset,
@@ -772,6 +906,7 @@ pub fn select(
                     .collect();
                 let declared = child.format == "macho";
                 RawFirmwareView {
+                    keil: None,
                     version: 1,
                     parent_binary_id: backing_id.clone(),
                     label: format!(
@@ -797,10 +932,7 @@ pub fn select(
             &backing_id,
             backing_offset,
             options,
-            iboot::identify_banner(bytes).map_or_else(
-                || "raw firmware".to_owned(),
-                |banner| format!("{} {}", banner.family, banner.build_tag.unwrap_or_default()),
-            ),
+            raw_label(bytes),
             &mut report,
         )?,
     };
@@ -823,6 +955,13 @@ pub(crate) fn publish_view(
         "The load base and code/data layout are labelled in the view; rerun with --base to override."
     ]);
     Ok((snapshot, view, report))
+}
+
+fn raw_label(bytes: &[u8]) -> String {
+    iboot::identify_banner(bytes).map_or_else(
+        || "raw firmware".to_owned(),
+        |banner| format!("{} {}", banner.family, banner.build_tag.unwrap_or_default()),
+    )
 }
 
 fn raw_view(
@@ -849,6 +988,7 @@ fn raw_view(
         .iter()
         .filter(|segment| segment.size != 0)
         .map(|segment| ViewSegment {
+            mode: None,
             name: segment.name.clone(),
             address: base + segment.offset,
             file_offset: backing_offset + segment.offset,
@@ -858,13 +998,19 @@ fn raw_view(
             writable: segment.writable,
         })
         .collect();
+    // The old descriptors keep their old graphs. An A32 reset handler
+    // that starts by masking interrupts selects the raw system decoder,
+    // without turning an inferred page split into a verified code map.
+    let a32_reset = architecture == RawArch::Arm32
+        && arm32_layout::reset_masks_interrupts(bytes, layout.code_end);
     let view = RawFirmwareView {
-        version: 1,
+        keil: None,
+        version: if a32_reset { 2 } else { 1 },
         parent_binary_id: backing_id.to_owned(),
         label,
         architecture: architecture.name().to_owned(),
         entry: Some(base),
-        entry_mode: None,
+        entry_mode: a32_reset.then_some(ArmMode::Arm),
         base: Some(base),
         entries: Vec::new(),
         abi: None,
@@ -929,6 +1075,7 @@ pub(crate) fn cortex_m(bytes: &[u8], base: u64, selection: Option<(&Path, &str)>
     ]
     .into_iter()
     .map(|(name, offset, length, executable)| ViewSegment {
+        mode: None,
         name: name.to_owned(),
         address: base + offset,
         file_offset: offset,
@@ -939,6 +1086,7 @@ pub(crate) fn cortex_m(bytes: &[u8], base: u64, selection: Option<(&Path, &str)>
     })
     .collect();
     let view = RawFirmwareView {
+        keil: None,
         version: 1,
         parent_binary_id: parent_id.to_ascii_lowercase(),
         label: "Cortex-M flash".to_owned(),
@@ -958,7 +1106,7 @@ pub(crate) fn cortex_m(bytes: &[u8], base: u64, selection: Option<(&Path, &str)>
 }
 
 /// How a raw 68000-family image is mapped.
-pub(crate) struct M68kOptions<'a> {
+pub struct M68kOptions<'a> {
     pub cpu: crate::m68k::Cpu,
     /// The address of the first byte of the file.
     pub base: u64,
@@ -969,6 +1117,7 @@ pub(crate) struct M68kOptions<'a> {
 }
 
 /// The first bytes of `path` hold a Sega Mega Drive / Genesis ROM header.
+#[cfg(zword_commands)]
 pub(crate) fn file_is_mega_drive(path: &Path) -> bool {
     let mut prefix = [0_u8; crate::m68k::MEGA_DRIVE_HEADER_END];
     File::open(path)
@@ -1134,6 +1283,7 @@ pub(crate) fn m68k(
     let mut segment = |name: &str, start: u64, end: u64, executable: bool| {
         if end > start {
             segments.push(ViewSegment {
+                mode: None,
                 name: name.to_owned(),
                 address: base + start,
                 file_offset: start,
@@ -1162,6 +1312,7 @@ pub(crate) fn m68k(
         true,
     );
     let view = RawFirmwareView {
+        keil: None,
         version: 1,
         parent_binary_id: parent_id.to_ascii_lowercase(),
         label: if mega_drive {
@@ -1201,6 +1352,18 @@ pub(crate) fn m68k(
 
 /// Warnings an analysis of a view must carry: what was inferred.
 pub(crate) fn view_warnings(view: &RawFirmwareView) -> Vec<String> {
+    if view.version == crate::dos::view::VERSION {
+        return vec![
+            crate::dos::WARNING.to_owned(),
+            crate::dos::view::WARNING.to_owned(),
+        ];
+    }
+    if view.version == 4 {
+        return crate::retro::view::warnings(view);
+    }
+    if view.version == 3 {
+        return vec![crate::dos::WARNING.to_owned()];
+    }
     if view.is_gba() {
         return crate::gba_view::warnings(view);
     }
@@ -1213,7 +1376,12 @@ pub(crate) fn view_warnings(view: &RawFirmwareView) -> Vec<String> {
             view.base_confidence
         ));
     }
-    if view.layout_state == "flat_flash" {
+    if view.declares_arm32() {
+        warnings.push(
+            "raw ARM32 view: the executable ranges and instruction sets were supplied by the user"
+                .to_owned(),
+        );
+    } else if view.layout_state == "flat_flash" {
         warnings.push(
             "raw Cortex-M flash: memory after the initial vectors may contain both code and data"
                 .to_owned(),
@@ -1241,6 +1409,7 @@ mod tests {
     #[test]
     fn view_descriptor_round_trips_and_rejects_invalid_ranges() -> Result<()> {
         let view = RawFirmwareView {
+            keil: None,
             version: 1,
             parent_binary_id: "a".repeat(64),
             label: "iBoot".into(),
@@ -1255,6 +1424,7 @@ mod tests {
             base_confidence: "high".into(),
             layout_state: "inferred_layout".into(),
             segments: vec![ViewSegment {
+                mode: None,
                 name: "__TEXT".into(),
                 address: 0x1000,
                 file_offset: 0,
@@ -1331,11 +1501,15 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "full")]
     use crate::img4_crypt::tests::{der, im4p};
+    #[cfg(zword_commands)]
     use sha2::{Digest, Sha256};
 
+    #[cfg(zword_commands)]
     struct Scratch(std::path::PathBuf);
 
+    #[cfg(zword_commands)]
     impl Scratch {
         fn new(label: &str) -> Self {
             let path = std::env::temp_dir().join(format!(
@@ -1349,12 +1523,14 @@ mod tests {
         }
     }
 
+    #[cfg(zword_commands)]
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
+    #[cfg(feature = "full")]
     fn iboot_plaintext() -> Vec<u8> {
         let mut image = vec![0_u8; 0x4000];
         for word in image[..0x200].chunks_exact_mut(4) {
@@ -1367,6 +1543,7 @@ mod tests {
         image
     }
 
+    #[cfg(zword_commands)]
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
@@ -1374,6 +1551,7 @@ mod tests {
     /// C2-M1: a decrypted payload is stored with a provenance record (never
     /// the key), labelled derived, and unverified when the IV was not
     /// checked; every later reader of the child gets that label.
+    #[cfg(zword_commands)]
     #[test]
     fn decrypted_children_carry_provenance_and_an_unverified_iv_is_labelled() -> Result<()> {
         let scratch = Scratch::new("provenance");
@@ -1468,6 +1646,7 @@ mod tests {
     /// C2-M2: a plaintext payload is kept in the input's allocation (no
     /// second copy of up to 512 MiB), and a tiny stream that declares a huge
     /// expansion is refused before anything is expanded or reserved.
+    #[cfg(feature = "full")]
     #[test]
     fn in_memory_loads_do_not_copy_or_expand_beyond_their_budget() -> Result<()> {
         let payload = iboot_plaintext();

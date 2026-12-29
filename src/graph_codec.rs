@@ -2026,6 +2026,7 @@ mod tests {
                     handler_slot_address: None,
                     termination_callbacks: Vec::new(),
                     witnesses: vec![record.clone()],
+                    fh3_unresolved_catches: Vec::new(),
                     fh4: Some(PeFh4Evidence {
                         function_info_address: 0x4488,
                         unwind_actions: vec![PeFh4UnwindAction {

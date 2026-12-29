@@ -23,179 +23,40 @@ pub(super) fn mmi(w: Word) -> Option<Decoded> {
             return Some(product(name, w));
         }
     }
-    let subopcode = w.0 & 0x7ff;
-    let binary = match subopcode {
-        // MMI0 and MMI1 are selected by the SPECIAL function; shamt
-        // selects the lane width and the operation within each group.
-        0x008 => "paddw",
-        0x048 => "psubw",
-        0x088 => "pcgtw",
-        0x0c8 => "pmaxw",
-        0x108 => "paddh",
-        0x148 => "psubh",
-        0x188 => "pcgth",
-        0x1c8 => "pmaxh",
-        0x208 => "paddb",
-        0x248 => "psubb",
-        0x288 => "pcgtb",
-        0x408 => "paddsw",
-        0x448 => "psubsw",
-        0x488 => "pextlw",
-        0x4c8 => "ppacw",
-        0x508 => "paddsh",
-        0x548 => "psubsh",
-        0x588 => "pextlh",
-        0x5c8 => "ppach",
-        0x608 => "paddsb",
-        0x648 => "psubsb",
-        0x688 => "pextlb",
-        0x6c8 => "ppacb",
-        0x0a8 => "pceqw",
-        0x0e8 => "pminw",
-        0x128 => "padsbh",
-        0x1a8 => "pceqh",
-        0x1e8 => "pminh",
-        0x2a8 => "pceqb",
-        0x428 => "padduw",
-        0x468 => "psubuw",
-        0x4a8 => "pextuw",
-        0x528 => "padduh",
-        0x568 => "psubuh",
-        0x5a8 => "pextuh",
-        0x628 => "paddub",
-        0x668 => "psubub",
-        0x6a8 => "pextub",
-        0x6e8 => "qfsrv",
-        // MMI2 and MMI3 include the second multiply-accumulate path.
-        0x009 => "pmaddw",
-        0x109 => "pmsubw",
-        0x289 => "pinth",
-        0x309 => "pmultw",
-        0x389 => "pcpyld",
-        0x409 => "pmaddh",
-        0x449 => "phmadh",
+    if let Some(op) = super::packed::R5900PackedOp::decode(w.0) {
+        return Some(op.disassemble(w));
+    }
+    if let Some(op) = super::accumulator::R5900AccumulatorOp::decode(w.0) {
+        return Some(op.disassemble(w));
+    }
+    let code = w.0 & 0x7ff;
+    let n = match code {
         0x489 => "pand",
         0x4c9 => "pxor",
-        0x509 => "pmsubh",
-        0x549 => "phmsbh",
-        0x709 => "pmulth",
-        0x029 => "pmadduw",
-        0x2a9 => "pinteh",
-        0x329 => "pmultuw",
-        0x3a9 => "pcpyud",
         0x4a9 => "por",
         0x4e9 => "pnor",
-        _ => return mmi_other(w, subopcode),
-    };
-    Some(gpr_effect(binary, rd, rs, rt))
-}
-
-fn mmi_other(w: Word, subopcode: u32) -> Option<Decoded> {
-    let rs = w.rs();
-    let rt = w.rt();
-    let rd = w.rd();
-    let sh = w.sa();
-    let function = w.function();
-    let rd_mask = register_mask(rd);
-    let rs_mask = register_mask(rs);
-    let rt_mask = register_mask(rt);
-    let (name, operands, reads, writes) = match subopcode {
-        0x004 if rt == 0 => (
-            "plzcw",
-            format!("{}, {}", gpr(rd), gpr(rs)),
-            rs_mask,
-            rd_mask,
-        ),
-        0x010 | 0x012 | 0x209 | 0x249 | 0x030 | 0x070 | 0x0b0 | 0x0f0 | 0x130
-            if rs == 0 && rt == 0 =>
-        {
-            let name = match subopcode {
-                0x010 => "mfhi1",
-                0x012 => "mflo1",
-                0x209 => "pmfhi",
-                0x249 => "pmflo",
-                0x030 => "pmfhl.lw",
-                0x070 => "pmfhl.uw",
-                0x0b0 => "pmfhl.slw",
-                0x0f0 => "pmfhl.lh",
-                _ => "pmfhl.sh",
-            };
-            (name, gpr(rd).to_owned(), 0, rd_mask)
+        0x010 | 0x012 if rs == 0 && rt == 0 => {
+            let name = if code == 0x010 { "mfhi1" } else { "mflo1" };
+            return Some(effect(format!("{name} {}", gpr(rd)), 0, register_mask(rd)));
         }
-        0x011 | 0x013 | 0x229 | 0x269 | 0x031 if rd == 0 && rt == 0 => {
-            let name = match subopcode {
-                0x011 => "mthi1",
-                0x013 => "mtlo1",
-                0x229 => "pmthi",
-                0x269 => "pmtlo",
-                _ => "pmthl.lw",
-            };
-            (name, gpr(rs).to_owned(), rs_mask, 0)
+        0x011 | 0x013 if rd == 0 && rt == 0 => {
+            let name = if code == 0x011 { "mthi1" } else { "mtlo1" };
+            return Some(effect(format!("{name} {}", gpr(rs)), register_mask(rs), 0));
         }
-        0x01a | 0x01b | 0x349 | 0x369 | 0x749 if rd == 0 => {
-            let name = match subopcode {
-                0x01a => "div1",
-                0x01b => "divu1",
-                0x349 => "pdivw",
-                0x369 => "pdivuw",
-                _ => "pdivbw",
-            };
-            (
-                name,
-                format!("{}, {}", gpr(rs), gpr(rt)),
-                rs_mask | rt_mask,
+        0x01a | 0x01b if rd == 0 => {
+            let name = if code == 0x01a { "div1" } else { "divu1" };
+            return Some(effect(
+                format!("{name} {}, {}", gpr(rs), gpr(rt)),
+                register_mask(rs) | register_mask(rt),
                 0,
-            )
-        }
-        0x068 | 0x168 | 0x689 | 0x6a9 | 0x6c9 | 0x6e9 | 0x788 | 0x789 | 0x7a9 | 0x7c8 | 0x7c9
-            if rs == 0 =>
-        {
-            let name = match subopcode {
-                0x068 => "pabsw",
-                0x168 => "pabsh",
-                0x689 => "pexeh",
-                0x6a9 => "pexch",
-                0x6c9 => "prevh",
-                0x6e9 => "pcpyh",
-                0x788 => "pext5",
-                0x789 => "pexew",
-                0x7a9 => "pexcw",
-                0x7c8 => "ppac5",
-                _ => "prot3w",
-            };
-            (name, format!("{}, {}", gpr(rd), gpr(rt)), rt_mask, rd_mask)
-        }
-        0x089 | 0x0c9 | 0x0e9 => {
-            let name = match subopcode {
-                0x089 => "psllvw",
-                0x0c9 => "psrlvw",
-                _ => "psravw",
-            };
-            return Some(gpr_effect(name, rd, rt, rs));
-        }
-        _ if rs == 0 => {
-            let name = match function {
-                0x34 => "psllh",
-                0x36 => "psrlh",
-                0x37 => "psrah",
-                0x3c => "psllw",
-                0x3e => "psrlw",
-                0x3f => "psraw",
-                _ => return None,
-            };
-            (
-                name,
-                format!("{}, {}, {sh:#x}", gpr(rd), gpr(rt)),
-                rt_mask,
-                rd_mask,
-            )
+            ));
         }
         _ => return None,
     };
-    Some(effect(format!("{name} {operands}"), reads, writes))
+    Some(gpr_effect(n, rd, rs, rt))
 }
 
-const CHANNELS: [&str; 16] = [
+pub(super) const CHANNELS: [&str; 16] = [
     "", "w", "z", "zw", "y", "yw", "yz", "yzw", "x", "xw", "xz", "xzw", "xy", "xyw", "xyz", "xyzw",
 ];
 const COMPONENT: [&str; 4] = ["x", "y", "z", "w"];

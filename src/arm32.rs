@@ -42,26 +42,36 @@ pub(crate) enum DecodeProfile {
     /// entry, where a frame load of the PC stays the indirect branch it
     /// was; `Frames` has the hint too.
     Hints,
+    /// A v2 raw ARM32 layout also permits an A32 interrupt mask
+    /// change without a change of processor mode (CPSID/CPSIE A1).
+    Raw,
 }
 
 impl DecodeProfile {
     fn parallel(self) -> bool {
         matches!(
             self,
-            Self::Parallel | Self::System | Self::Frames | Self::Hints
+            Self::Parallel | Self::System | Self::Frames | Self::Hints | Self::Raw
         )
     }
 
     /// The A32 system encodings, the T32 stack return and the VFP words
     /// of `System`.
     fn system(self) -> bool {
-        matches!(self, Self::System | Self::Frames | Self::Hints)
+        matches!(self, Self::System | Self::Frames | Self::Hints | Self::Raw)
     }
 
     /// The A32 `NOP` hint continues.
     fn hints(self) -> bool {
-        matches!(self, Self::Frames | Self::Hints)
+        matches!(self, Self::Frames | Self::Hints | Self::Raw)
     }
+}
+
+/// A32 CPS A1 without a processor mode change. Return (disable, AIF).
+/// Reserved imod, an empty mask or a nonzero mode field is not this form.
+pub(crate) fn a32_interrupt_mask(word: u32) -> Option<(bool, u32)> {
+    let flags = (word >> 6) & 7;
+    (word & 0xfffb_fe3f == 0xf108_0000 && flags != 0).then_some((word & (1 << 18) != 0, flags))
 }
 
 /// A32 instructions from a function's entry that are read for its APCS
@@ -164,6 +174,8 @@ mod texts;
 #[cfg(test)]
 #[path = "arm32_texts_tests.rs"]
 mod texts_tests;
+#[path = "arm32_thumb_data.rs"]
+pub(crate) mod thumb_data;
 
 #[derive(Debug, Clone, Copy)]
 struct Direct {
@@ -765,6 +777,15 @@ fn decode_extension(mode: ArmMode, word: u32, profile: DecodeProfile) -> Option<
             ));
         }
         if profile.system() && mode == ArmMode::Arm {
+            if profile == DecodeProfile::Raw
+                && let Some((disable, flags)) = a32_interrupt_mask(word)
+            {
+                return Some(Extension::A32System(
+                    a32_system::Kind::InterruptMask { disable, flags },
+                    word,
+                    FlowControl::Next,
+                ));
+            }
             return a32_system::decode(word);
         }
         return None;

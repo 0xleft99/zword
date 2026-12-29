@@ -1789,3 +1789,68 @@ fn slide_info_problems_and_work_are_bounded() {
     assert!(problems[0].contains("leaves the page"), "{problems:?}");
     assert_eq!(problems[32], "further problems were not recorded");
 }
+
+#[test]
+fn protected_fixup_bytes_never_become_pointer_evidence() {
+    let blob = chained(
+        &only_data(data_starts(format::ARM64E, vec![0], 1)),
+        1,
+        &[],
+        0,
+        NAMES,
+    );
+    let original = image(
+        CPU_TYPE_ARM64,
+        ARM64E_PAC00,
+        BASE,
+        Fixups::Chained(blob),
+        &[slot64(DATA, arm64e_rebase(BASE + 0x1000, 0, 0))],
+    );
+    assert_eq!(decode_bytes(&original).fixups.len(), 1);
+    for (start, cryptid) in [(DATA + 2, 1), (builder::LINKEDIT + 1, 1), (DATA, 0)] {
+        let mut bytes = original.clone();
+        let mut add = |at: usize, n: u32| {
+            let value = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            bytes[at..at + 4].copy_from_slice(&(value + n).to_le_bytes());
+            value as usize
+        };
+        add(16, 1);
+        let at = 32 + add(20, 24);
+        assert!(at + 24 <= CODE as usize);
+        for (word, value) in [0x2c, 24, start as u32, 1, cryptid, 0]
+            .into_iter()
+            .enumerate()
+        {
+            let offset = at + word * 4;
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let touched = std::cell::Cell::new(false);
+        let table = macho_fixups::decode(
+            &|offset, target| {
+                if offset <= start && start < offset + target.len() as u64 {
+                    touched.set(true);
+                }
+                let at = offset as usize;
+                target.copy_from_slice(&bytes[at..at + target.len()]);
+                Ok(())
+            },
+            bytes.len() as u64,
+        );
+        if cryptid == 0 {
+            assert_eq!(table.status, FixupStatus::Complete);
+            assert_eq!(table.fixups.len(), 1);
+        } else {
+            assert!(!touched.get());
+            assert!(!table.is_exhaustive() && table.fixups.is_empty());
+            assert!(matches!(
+                table.status,
+                FixupStatus::Unsupported | FixupStatus::Partial
+            ));
+            assert!(
+                table.warnings.iter().any(|s| s.contains("encrypted")),
+                "{:?}",
+                table.warnings
+            );
+        }
+    }
+}

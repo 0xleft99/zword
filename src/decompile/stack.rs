@@ -243,7 +243,9 @@ impl<'a> Resolver<'a> {
                 self.observe_value(right, binding, accesses);
                 self.observe_value(ge, binding, accesses);
             }
-            Value::Aarch64Intrinsic { operands, .. } => {
+            Value::R5900Packed { operands, .. }
+            | Value::R5900Vector { operands, .. }
+            | Value::Aarch64Intrinsic { operands, .. } => {
                 for operand in operands {
                     self.observe_value(operand, binding, accesses);
                 }

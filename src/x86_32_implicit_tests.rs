@@ -80,6 +80,7 @@ fn a_multiply_or_a_divide_names_its_operand_and_the_width() {
             panic!("{name}: {operand:?}");
         };
         match location.as_ref() {
+            Location::ComputedByte { .. } => panic!("unexpected computed byte in x86 fixture"),
             Location::Register { slice } => {
                 assert_eq!(
                     (&*slice.root, u16::from(slice.bits)),

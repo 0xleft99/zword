@@ -284,12 +284,11 @@ fn a_width_never_replaces_another_type_or_reaches_a_whole_read() {
 
 #[test]
 fn string_slots_refine_only_compatible_parameters_and_keep_word_accesses_explicit() {
-    struct Slots(bool, Option<&'static str>);
+    struct Slots(Option<u8>, Option<&'static str>);
     impl CalleeSource for Slots {
         fn string_slots(&self, address: u64) -> u8 {
-            assert!(self.0, "earlier profile asked for string slots");
             assert_eq!(address, ENTRY);
-            1
+            self.0.expect("earlier profile asked for string slots")
         }
 
         fn call_pointers(&self, _: u64) -> u16 {
@@ -319,7 +318,11 @@ fn string_slots_refine_only_compatible_parameters_and_keep_word_accesses_explici
         } else {
             profile::before_string_slots()
         };
-        pipeline::run_owned_with(graph, &Context::for_profile(profile), &Slots(new, name))
+        pipeline::run_owned_with(
+            graph,
+            &Context::for_profile(profile),
+            &Slots(new.then_some(1), name),
+        )
     };
     let old = render(CALL, false, None);
     let new = render(CALL, true, None);
@@ -327,19 +330,20 @@ fn string_slots_refine_only_compatible_parameters_and_keep_word_accesses_explici
     let slots = pipeline::run_owned_with(
         crate::analysis::test_x64_graph(CALL, ENTRY, ENTRY),
         &Context::for_profile(profile::before_ssa_provenance()),
-        &Slots(true, None),
+        &Slots(Some(1), None),
     );
     assert_eq!(old.profile.id ^ slots.profile.id, 1 << 113);
     let status = pipeline::run_owned_with(
         crate::analysis::test_x64_graph(CALL, ENTRY, ENTRY),
         &Context::for_profile(profile::before_individual_frame_declarations()),
-        &Slots(true, None),
+        &Slots(Some(1), None),
     );
     assert_eq!(status.profile.id ^ slots.profile.id, 1 << 105);
     assert_eq!(
         new.profile.id ^ status.profile.id,
         (1 << 60)
             | (1 << 89)
+            | profile::OUTPUT_REVISION_3
             | (1 << 93)
             | (1 << 94)
             | (1 << 96)
@@ -406,12 +410,49 @@ fn string_slots_refine_only_compatible_parameters_and_keep_word_accesses_explici
             && text.contains("*rdi = (char *)rsi"),
         "{text}"
     );
+    // The stored argument cannot acquire char **. Its destination is a
+    // single-level pointer even with the string-slot evidence enabled.
+    let store = [0x48, 0x89, 0x3e, 0xc3];
+    assert_eq!(
+        render(&store, false, None).decompilation.text(),
+        "void sub_1000(uint64_t rdi, uint64_t rsi) {\n    *(uint64_t*)rsi = rdi;\n}"
+    );
+    assert_eq!(
+        render(&store, true, None).decompilation.text(),
+        "void sub_1000(uint64_t rdi, uint64_t *rsi) {\n    *rsi = rdi;\n}"
+    );
+    // A byte read is not a string slot. Compare the same output revision
+    // with and without slot evidence, then check both published spellings.
+    let byte = &[0x0f, 0xb6, 7, 0xc3];
+    let same_revision = |profile, slots| {
+        let mut graph = crate::analysis::test_x64_graph(byte, ENTRY, ENTRY);
+        graph.format = "elf".into();
+        pipeline::run_owned_with(
+            graph,
+            &Context::for_profile(profile),
+            &Slots(Some(u8::from(slots)), None),
+        )
+        .decompilation
+        .text()
+    };
+    for (profile, qualifier) in [(profile::revision_2(), ""), (profile::current(), "const ")] {
+        let expected = format!(
+            "uint64_t sub_1000({qualifier}uint8_t *rdi) {{
+    return *rdi;
+}}"
+        );
+        assert_eq!(same_revision(profile, true), expected);
+        assert_eq!(same_revision(profile, false), expected);
+    }
+    assert_eq!(
+        render(byte, false, None).decompilation.text(),
+        same_revision(profile::revision_2(), true)
+    );
     for (code, name) in [
         (CALL, Some("strlen")),
         (CALL, Some("malloc")),
         (&[0x48, 0x89, 0xf8, 0xc3][..], None), // return value
-        (&[0x0f, 0xb6, 7, 0xc3], None),        // byte pointer
-        (&[0x48, 0x89, 0x3e, 0xc3], None),     // store of the argument
+        (&[0x40, 0x88, 0x37, 0xc3], None),     // byte write, no const qualification
     ] {
         assert_eq!(
             render(code, true, name).decompilation.text(),

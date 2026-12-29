@@ -41,6 +41,7 @@ fn fh4(continuations: &[u64]) -> PeExceptionScopeEvidence {
         handler_slot_address: None,
         termination_callbacks: Vec::new(),
         witnesses: vec![witness(0x1_4000_4000)],
+        fh3_unresolved_catches: Vec::new(),
         fh4: Some(PeFh4Evidence {
             function_info_address: 0x1_4000_4004,
             unwind_actions: Vec::new(),
@@ -135,6 +136,53 @@ const MOV_EAX_EBX: [u8; 5] = [0x48, 0x8d, 0x44, 0x1b, 0x01];
 
 fn run(graph: &FunctionGraph) -> crate::decompile::Decompilation {
     pipeline::run(graph, &pipeline::Context::current()).decompilation
+}
+
+#[test]
+fn fh3_names_unresolved_catch_routines_without_inventing_a_continuation() {
+    let mut graph = function(&MOV_EAX_1);
+    graph.instruction_count = 6;
+    graph.warnings = vec!["Windows FH3 catch continuations are not decoded".into()];
+    let cleanup = graph.exception_cleanup.as_deref_mut().unwrap();
+    cleanup.blocks.clear();
+    let scope = cleanup.evidence.pe_scope_table.as_mut().unwrap();
+    scope.kind = "fh3_catch".into();
+    scope.fh4 = None;
+    scope.fh3_unresolved_catches = vec![FUNCLET, FUNCLET + 0x20];
+    let result = run(&graph);
+    assert_eq!(result.status, DecompilationStatus::Partial);
+    assert_eq!(
+        result.confidence.as_ref().unwrap().min,
+        crate::decompile::confidence::Confidence::Low
+    );
+    let text = result.text();
+    for address in [FUNCLET, FUNCLET + 0x20] {
+        let mention = format!("FH3 catch handler at 0x{address:x}");
+        assert_eq!(text.matches(&mention).count(), 1, "{text}");
+        assert!(
+            result
+                .unknowns
+                .iter()
+                .any(|u| u.address == Some(address) && u.reason.contains(&mention))
+        );
+        assert!(!text.contains(&format!("sub_{address:x}(")), "{text}");
+    }
+    let old = pipeline::run(
+        &graph,
+        &pipeline::Context::for_profile(profile::outputs_026()),
+    )
+    .decompilation;
+    assert!(!old.text().contains("FH3 catch handler"));
+    let scope = graph
+        .exception_cleanup
+        .as_deref_mut()
+        .unwrap()
+        .evidence
+        .pe_scope_table
+        .as_mut()
+        .unwrap();
+    scope.fh3_unresolved_catches.clear();
+    assert!(!run(&graph).text().contains("FH3 catch handler"));
 }
 
 /// The same twin offsets as `current()` over row `base`.
@@ -834,4 +882,379 @@ fn a_continuation_ends_where_another_continuation_starts() {
         "{:?}",
         now.unknowns
     );
+}
+
+#[test]
+fn call_protection_uses_the_instruction_and_the_original_owner() {
+    use crate::decompile::provenance::CallProtection;
+    let mut graph = function(&MOV_EAX_1);
+    let before = pipeline::run(
+        &graph,
+        &pipeline::Context::for_profile(profile::revision_3()),
+    );
+    assert!(before.provenance.unwrap().calls[0].protection.is_none());
+    let out = pipeline::run(&graph, &pipeline::Context::current());
+    let doc = out.provenance.unwrap();
+    let call = &doc.calls[0];
+    assert_eq!(call.address, ENTRY + 4);
+    let Some(CallProtection::Fh4 {
+        handlers,
+        truncated: false,
+    }) = call.protection.as_deref()
+    else {
+        panic!("missing FH4 call evidence: {call:?}")
+    };
+    assert_eq!(handlers.len(), 1);
+    assert_eq!(handlers[0].handler, FUNCLET);
+    assert_eq!(handlers[0].continuation, CONTINUATION);
+    assert_eq!(handlers[0].protected, ENTRY + 4..ENTRY + 0xa);
+    let encoded = serde_json::to_vec(call).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<crate::decompile::provenance::StoredCall>(&encoded).unwrap(),
+        *call
+    );
+
+    let change = |g: &mut FunctionGraph, range, dest| {
+        let table = g
+            .exception_cleanup
+            .as_deref_mut()
+            .unwrap()
+            .evidence
+            .pe_scope_table
+            .as_mut()
+            .unwrap();
+        let h = &mut table.fh4.as_mut().unwrap().catch_continuations[0];
+        h.protected_ranges = vec![range];
+        h.continuation_address = dest;
+    };
+    for (range, dest) in [
+        (ENTRY..ENTRY + 4, CONTINUATION),
+        (ENTRY + 5..ENTRY + 10, CONTINUATION),
+        (ENTRY - 1..ENTRY + 10, CONTINUATION),
+        (ENTRY..ENTRY + 10, ENTRY + 0x18),
+    ] {
+        change(&mut graph, range, dest);
+        assert!(CallProtection::collect(&graph, profile::current()).is_empty());
+    }
+    change(&mut graph, ENTRY..ENTRY + 10, CONTINUATION);
+    assert_eq!(CallProtection::collect(&graph, profile::current()).len(), 1);
+    graph.blocks[0].instructions[1].flow = "indirect_call".into();
+    assert_eq!(CallProtection::collect(&graph, profile::current()).len(), 1);
+    graph.entry += 1;
+    assert!(CallProtection::collect(&graph, profile::current()).is_empty());
+}
+
+#[test]
+fn check_the_body_and_exception_routine_and_reject_any_changed_suffix() {
+    use crate::decompile::{
+        calls::NoCallees,
+        structure_check::{self, TextCheck},
+    };
+    let graph = function(&MOV_EAX_1);
+    let context = pipeline::Context::current();
+    let (mut out, checks) = structure_check::run_with_routines(&graph, &context, &NoCallees);
+    assert_eq!(out.decompilation.text(), run(&graph).text());
+    assert_eq!(checks.routine_count(), 1);
+    assert_eq!(
+        checks.check(&out, 0..16),
+        TextCheck::Passed { compared: 32 }
+    );
+    assert_eq!(
+        checks.check_abi(&out, 0..16),
+        TextCheck::Passed { compared: 32 }
+    );
+    assert!(matches!(
+        structure_check::check(&out.ir, &out, 0..16),
+        TextCheck::Failed(_)
+    ));
+    let last = out.decompilation.lines.last_mut().unwrap();
+    last.text.push_str(" return 7;");
+    assert!(matches!(checks.check(&out, 0..4), TextCheck::Failed(_)));
+    out.decompilation.lines.pop();
+    assert!(matches!(checks.check_abi(&out, 0..4), TextCheck::Failed(_)));
+}
+
+#[test]
+fn check_fh3_notes_even_when_there_is_no_detached_routine() {
+    use crate::decompile::{
+        calls::NoCallees,
+        structure_check::{self, TextCheck},
+    };
+    let mut graph = function(&MOV_EAX_1);
+    graph.instruction_count = 6;
+    let cleanup = graph.exception_cleanup.as_deref_mut().unwrap();
+    cleanup.blocks.clear();
+    let scope = cleanup.evidence.pe_scope_table.as_mut().unwrap();
+    scope.kind = "fh3_catch".into();
+    scope.fh4 = None;
+    scope.fh3_unresolved_catches = vec![FUNCLET];
+    let (mut out, checks) =
+        structure_check::run_with_routines(&graph, &pipeline::Context::current(), &NoCallees);
+    assert_eq!(checks.routine_count(), 0);
+    assert_eq!(
+        checks.check(&out, 0..16),
+        TextCheck::Passed { compared: 16 }
+    );
+    out.decompilation
+        .lines
+        .last_mut()
+        .unwrap()
+        .text
+        .push_str("changed");
+    assert!(matches!(checks.check(&out, 0..4), TextCheck::Failed(_)));
+}
+
+#[test]
+fn scoped_exception_evidence_survives_relabeling_and_single_line_pages() {
+    use crate::decompile::{
+        literals::{StringEncoding, StringEvidence},
+        origin::Basis,
+        provenance::{
+            Provenance, RoutineKind, StoredRoutine, StoredString, StringUsePage, SwitchUsePage,
+            routines::relabel,
+        },
+        tokens::{EntityRef, Token, TokenKind},
+    };
+    let graph = function(&MOV_EAX_1);
+    let out = pipeline::run(&graph, &pipeline::Context::current());
+    let mut saved = *out.provenance.unwrap();
+    let range = saved.routines[0].annotations.scope;
+    assert_eq!(range.entry, CONTINUATION);
+    assert_eq!(range.kind, RoutineKind::Continuation);
+    let mut body = out.decompilation;
+    assert_eq!(body.library_types.as_ref().unwrap().routines, [range]);
+    assert!(
+        body.lines[range.first_line]
+            .text
+            .contains("exception_continuation_")
+    );
+    assert_eq!(range.first_line + range.line_count, body.lines.len());
+    assert!(!range.contains(range.first_line - 1));
+    assert!(!range.contains(body.lines.len()));
+    assert!(!range.intersects(usize::MAX, 1));
+
+    let mut child = saved.clone();
+    child.routines.clear();
+    child.entry = 0x1000;
+    child.instructions = vec![(0x1000, 3, 1), (0x1003, 2, 1)];
+    child.origins = vec![vec![], vec![0], vec![1]];
+    body.entry = child.entry;
+    body.library_types = None;
+    let (from, to) = routine_names_of(Kind::Continuation, body.entry);
+    let literal = "\"春天 sub_1000\"";
+    let text = format!("sub_1000({literal}, sub_10000()); // sub_1000");
+    let literal_start = text.find(literal).unwrap() as u32;
+    let mut line = comment(text.clone());
+    let token = |kind, start, len, origin| Token {
+        kind,
+        start,
+        len,
+        origin,
+        basis: Basis::Observed,
+        origin_truncated: false,
+        entity: None,
+        assumption: None,
+    };
+    line.tokens = vec![
+        token(TokenKind::Function, 0, 8, 1),
+        Token {
+            entity: Some(EntityRef::Address { address: 0x2000 }),
+            ..token(TokenKind::String, literal_start, literal.len() as u16, 1)
+        },
+        token(
+            TokenKind::Function,
+            text.find("sub_10000").unwrap() as u32,
+            9,
+            1,
+        ),
+    ];
+    let mut header = comment("switch (x) {".into());
+    header.tokens = vec![token(TokenKind::Keyword, 0, 6, 2)];
+    body.lines = vec![line, header];
+    child.strings = vec![StoredString {
+        line: 0,
+        start: literal_start,
+        address: 0x2000,
+        value: 3,
+        evidence: StringEvidence {
+            encoding: StringEncoding::Utf8,
+            byte_len: (literal.len() - 2) as u32,
+            zero_after: Some(true),
+            slice: None,
+            wide_prototype: false,
+            truncated: false,
+        },
+        arguments: vec![],
+        arguments_truncated: false,
+        stores: vec![],
+        stores_truncated: false,
+    }];
+    let mut stored = StoredRoutine::capture(&body, &child, Kind::Continuation, 9, &from, &to);
+    stored.shift(3);
+    saved.routines = vec![stored];
+    let saved: Provenance = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut first = comment(relabel(&body.lines[0], &from, &to));
+    assert_eq!(
+        first.text,
+        format!("{to}({literal}, sub_10000()); // sub_1000")
+    );
+    let strings = |row: &crate::decompile::SourceLine| {
+        StringUsePage::from_lines(12, std::slice::from_ref(row), Some(13), Some(&saved)).uses
+    };
+    let items = strings(&first);
+    let [site] = items.as_slice() else {
+        panic!("expected a single resolved child string")
+    };
+    assert_eq!(
+        (site.line, site.routine, site.rendered.as_str()),
+        (12, Some(0x1000), literal)
+    );
+    assert_eq!(site.instructions, [0x1000]);
+    let d = site.details.as_ref().unwrap();
+    assert_eq!(
+        (d.line, d.start),
+        (12, first.text.find(literal).unwrap() as u32)
+    );
+    first.text = first.text.replace("春天", "秋天");
+    assert!(strings(&first).is_empty());
+
+    let second = [comment("switch (x) {".into())];
+    let pages = |i| SwitchUsePage::from_lines(i, &second, None, Some(&saved)).uses;
+    let switches = pages(13);
+    let [site] = switches.as_slice() else {
+        panic!("expected a single resolved child switch")
+    };
+    assert_eq!(
+        (site.line, site.routine, site.instruction),
+        (13, Some(0x1000), Some(0x1003))
+    );
+    assert!(pages(12).is_empty() && pages(14).is_empty());
+}
+
+/// A split FuncInfo, two states, one protected interval, two catches.
+/// The typed catch may return to either continuation.
+fn fh4_search_graph() -> FunctionGraph {
+    let mut graph = function(&[0xb8, 1, 0, 0, 0]);
+    let scope = graph
+        .exception_cleanup
+        .as_mut()
+        .unwrap()
+        .evidence
+        .pe_scope_table
+        .as_mut()
+        .unwrap();
+    let witness = |rva: u64, bytes: &str| PeExceptionScopeWitness {
+        address: ENTRY - 0x1000 + rva,
+        file_offset: rva,
+        bytes: bytes.to_owned(),
+    };
+    let typed = witness(0x4051, "2200600000003000002224");
+    let fallback = witness(0x405c, "11801030000022");
+    scope.witnesses = vec![
+        witness(0x4000, "04400000182040"),
+        witness(0x4007, "00003040000040400000"),
+        witness(0x4020, "040808"),
+        witness(0x4030, "0200000250400000"),
+        witness(0x4040, "0408020c00"),
+        witness(0x4050, "04"),
+        typed.clone(),
+        fallback.clone(),
+    ];
+    let rows = &mut scope.fh4.as_mut().unwrap().catch_continuations;
+    rows[0].record = typed;
+    rows.push(PeFh4Catch {
+        continuation_address: CONTINUATION + 1,
+        ..rows[0].clone()
+    });
+    rows.push(PeFh4Catch {
+        record: fallback,
+        catch_function_address: FUNCLET + 16,
+        ..rows[0].clone()
+    });
+    graph
+}
+
+#[test]
+fn verified_fh4_queries_types_once_and_never_selects_a_return_pc() {
+    use crate::decompile::provenance::{
+        CallProtection, CatchMatch, ExceptionDecision::*, ExceptionFacts,
+    };
+    let graph = fh4_search_graph();
+    let facts = |answer: Option<bool>| ExceptionFacts::Cpp {
+        matches: answer
+            .into_iter()
+            .map(|matched| CatchMatch {
+                record: ENTRY + 0x3051,
+                matched,
+            })
+            .collect(),
+    };
+    let old = CallProtection::collect(&graph, profile::revision_5());
+    let current = CallProtection::collect(&graph, profile::current());
+    let old = &old[&(ENTRY + 4)];
+    assert!(!serde_json::to_string(old).unwrap().contains("search"));
+    assert_eq!(old.select(&facts(None)).decision, IncompleteTable);
+    let scope = &current[&(ENTRY + 4)];
+    let typed = ENTRY + 0x3051;
+    let other = ENTRY + 0x305c;
+    assert_eq!(
+        scope.select(&facts(None)).decision,
+        NeedMatch {
+            record: typed,
+            descriptor: ENTRY + 0x5000
+        }
+    );
+    assert_eq!(
+        scope.select(&facts(Some(true))).decision,
+        SelectCatch {
+            record: typed,
+            handler: FUNCLET
+        }
+    );
+    let miss = scope.select(&facts(Some(false)));
+    assert_eq!(miss.examined, [typed, other]);
+    assert_eq!(
+        miss.decision,
+        SelectCatch {
+            record: other,
+            handler: FUNCLET + 16
+        }
+    );
+    let incomplete =
+        |s: &CallProtection| assert_eq!(s.select(&facts(Some(false))).decision, IncompleteTable);
+    let mut truncated = scope.clone();
+    if let CallProtection::Fh4 { truncated, .. } = &mut truncated {
+        *truncated = true;
+    }
+    incomplete(&truncated);
+    for case in 0..7 {
+        let mut broken = fh4_search_graph();
+        let t = broken
+            .exception_cleanup
+            .as_mut()
+            .unwrap()
+            .evidence
+            .pe_scope_table
+            .as_mut()
+            .unwrap();
+        let fh = t.fh4.as_mut().unwrap();
+        match case {
+            0 => {
+                t.witnesses.remove(1);
+            }
+            1 => {
+                fh.catch_continuations.pop();
+            }
+            2 => fh.catch_continuations[0].protected_ranges[0].end += 1,
+            3 => fh.catch_continuations[2].record.file_offset += 1,
+            4 => fh.unsupported.push("missing catch".into()),
+            5 => t.witnesses[1].bytes.replace_range(..2, "01"),
+            _ => {
+                let mut w = t.witnesses[2].clone();
+                w.bytes = "00".into();
+                t.witnesses.push(w);
+            }
+        }
+        incomplete(&CallProtection::collect(&broken, profile::current())[&(ENTRY + 4)]);
+    }
 }

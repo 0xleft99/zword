@@ -104,6 +104,7 @@ fn compare(old: &Run, new: &Run, demoted: bool) -> Result<()> {
                 | STATUS_BIT
                 | (1 << 60)
                 | (1 << 89)
+                | profile::OUTPUT_REVISION_7
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 95)
@@ -138,6 +139,7 @@ fn compare_elf(graph: &FunctionGraph, old: &Run, fresh: &Run, demoted: bool) -> 
         before.profile.id ^ after.profile.id,
         (1 << 60)
             | (1 << 89)
+            | profile::OUTPUT_REVISION_3
             | (1 << 93)
             | (1 << 94)
             | (1 << 96)
@@ -166,6 +168,14 @@ fn compare_elf(graph: &FunctionGraph, old: &Run, fresh: &Run, demoted: bool) -> 
         let shown = ["xmm0", "xmm1"].iter().fold(old, |text, name| {
             text.replace(&converted(name, name), &converted(name, "0"))
         });
+        // A full-width store now also proves the type of its base.
+        let shown = if shown.contains("*(uint128_t*)rdi = ") {
+            shown
+                .replace("uint64_t rdi", "uint128_t *rdi")
+                .replace("*(uint128_t*)rdi = ", "*rdi = ")
+        } else {
+            shown
+        };
         assert_eq!(shown, new);
         assert_eq!(before.decompilation.status, coded.status);
         assert_eq!(

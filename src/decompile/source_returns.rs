@@ -337,6 +337,7 @@ fn spills_parameters(entry: &IrBlock, params: &[&str], schema: u32) -> bool {
         for effect in &insn.effects {
             let read = |value: &Value| match value {
                 Value::Read { location } => match location.as_ref() {
+                    Location::ComputedByte { .. } => None,
                     Location::Register { slice } => Some(slice.root.to_string()),
                     Location::Memory { .. } => None,
                 },

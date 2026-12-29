@@ -100,13 +100,18 @@ const PE_I386_IMPORTS_FUNCTION_INDEX_PROFILE: &str = "function-index-v13-pe-i386
 /// edi` (`DiscoveryPolicy::pe_i386_hotpatch_starts`). A v13 index has many of
 /// these two bytes late, so it is built again. (v22 to v25 name the profiles
 /// of other images.)
-const PE_I386_FUNCTION_INDEX_PROFILE: &str = "function-index-v26-pe-i386-hotpatch-starts";
+const PE_I386_HOTPATCH_FUNCTION_INDEX_PROFILE: &str = "function-index-v26-pe-i386-hotpatch-starts";
+/// v28 adds starts in checked MSVC vftables and SafeSEH tables.
+const PE_I386_FUNCTION_INDEX_PROFILE: &str = "function-index-v28-pe-i386-runtime-tables";
 /// A PE32+ x64 image whose exception directory is larger than the readers of
 /// sweep v124 read in full (`Image::pe_x64_large_exception_directory`):
 /// discovery reads every row of it, as sweep v129 does, under the discovery
 /// ceiling of candidates. An index such an image was given under
 /// `FUNCTION_INDEX_PROFILE` left the table out, so it is built again.
 const LARGE_PE_X64_FUNCTION_INDEX_PROFILE: &str = "function-index-v14-pe-x64-any-size-directory";
+/// PE x64 functions reached through dispatch cases, including calls in
+/// cases that the original linear traversal could not reach.
+const PE_X64_DISPATCH_FUNCTION_INDEX_PROFILE: &str = "function-index-v29-pe-x64-dispatch-calls";
 /// v15 discovers a linked ARM32 ELF with the Thumb-only core the ELF
 /// declares in its own metadata as mode evidence
 /// (`Image::arm32_elf_core_mode`), so a stripped Cortex-M image indexes the
@@ -270,7 +275,10 @@ pub mod evidence {
     /// An ARM32 load of a pooled pointer in a raw firmware sweep. Inferred.
     pub const ARM32_LITERAL_POOL: u32 = 1 << 24;
 
-    pub(super) const NAMES: [(u32, &str); 25] = [
+    pub const MSVC_VTABLE: u32 = 1 << 25;
+    pub const SAFE_SEH: u32 = 1 << 26;
+
+    pub(super) const NAMES: [(u32, &str); 27] = [
         (IMAGE_ENTRY, "image_entry"),
         (UNWIND_TABLE, "unwind_table"),
         (SYMBOL, "symbol"),
@@ -296,6 +304,8 @@ pub mod evidence {
         (USER_DEFINITION, "user_definition"),
         (LITERAL_BRANCH, "arm32_literal_branch"),
         (ARM32_LITERAL_POOL, "arm32_literal_pool"),
+        (MSVC_VTABLE, "pe_msvc_vtable"),
+        (SAFE_SEH, "pe_safe_seh"),
     ];
 }
 
@@ -361,6 +371,20 @@ pub struct FunctionIndexHeader {
     /// image without it is built again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_address_reads: bool,
+    /// The index still reports a mapping or name warning after trying
+    /// numbered Mach-O text segments and extended PE names. Prevent
+    /// repeated rebuilding of genuinely malformed inputs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked_extended_metadata: bool,
+    /// ARM32 function discovery read APS2 and RELR interworking pointers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arm32_packed_pointers: bool,
+    /// Discovery considered relocated Itanium virtual methods.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub itanium_vtable_starts: bool,
+    /// The input uses protected fixups or bounded runtime labels.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub macho_runtime: bool,
 }
 
 /// Union sizes within the image's file-backed executable virtual mappings.
@@ -492,7 +516,7 @@ impl Function {
     }
 
     pub fn arm_mode(&self) -> Option<ArmMode> {
-        match (self.flags >> 5) & 3 {
+        match (self.flags >> 5) & 7 {
             1 => Some(ArmMode::Arm),
             2 => Some(ArmMode::Thumb),
             _ => None,
@@ -502,13 +526,20 @@ impl Function {
     pub fn evidence(&self) -> Vec<&'static str> {
         evidence::NAMES
             .iter()
-            .filter(|(bit, _)| (self.flags >> 8) & bit != 0)
+            .filter(|(bit, _)| self.has_evidence(*bit))
             .map(|(_, name)| *name)
             .collect()
     }
 
     pub fn has_evidence(&self, bit: u32) -> bool {
-        (self.flags >> 8) & bit != 0
+        // PE32 uses bit 7 to distinguish table evidence from an ARM
+        // mode. Keep the existing 24-byte row and every older bit intact.
+        let extra = if self.flags & 0x80 != 0 {
+            ((self.flags >> 5) & 3) << 25
+        } else {
+            0
+        };
+        ((self.flags >> 8) | extra) & bit != 0
     }
 
     pub fn contains(&self, address: u64) -> bool {
@@ -556,7 +587,7 @@ pub struct FunctionIndex {
     name_count: usize,
     // Presentation overrides by function ordinal. The saved aliases and index
     // identity remain valid for callers using an index from an earlier build.
-    aarch64_elf_names: Vec<(usize, Option<usize>)>,
+    arm_elf_names: Vec<(usize, Option<usize>)>,
     legacy_extent_coverage: OnceLock<FunctionExtentCoverage>,
     // What the `_Z` names of this index can be spelled as, read once for
     // this loaded index (`onecall`'s search by a decoded C++ name).
@@ -656,18 +687,21 @@ impl FunctionIndex {
 
     /// The names that can be Itanium C++ names: `_Z..`, and on Mach-O,
     /// which adds an underscore, `__Z..`.
-    fn itanium_candidates(&self) -> impl Iterator<Item = Name<'_>> {
+    pub(crate) fn itanium_ordinals(&self) -> impl Iterator<Item = usize> + '_ {
         let macho = (self.header.format == "macho").then(|| self.names_with_prefix("__Z"));
-        self.names_with_prefix("_Z")
-            .chain(macho.unwrap_or(0..0))
+        self.names_with_prefix("_Z").chain(macho.unwrap_or(0..0))
+    }
+
+    fn itanium_candidates(&self) -> impl Iterator<Item = Name<'_>> {
+        self.itanium_ordinals()
             .map(|ordinal| self.name(ordinal))
             .filter(|name| name.kind != NameKind::Import)
     }
 
     /// Whether the index names a symbol that can be an Itanium C++ name
-    /// (`_Z..`): two binary searches.
+    /// (`_Z..`, or `__Z..` with the additional Mach-O underscore).
     pub(crate) fn has_itanium_names(&self) -> bool {
-        !self.names_with_prefix("_Z").is_empty()
+        self.itanium_ordinals().next().is_some()
     }
 
     /// Whether this is a schema 1 index of an image with C++ names: their
@@ -812,21 +846,18 @@ impl FunctionIndex {
     /// The primary name of this function, if any.
     pub fn function_name(&self, function: &Function) -> Option<Name<'_>> {
         if let Ok(index) = self
-            .aarch64_elf_names
+            .arm_elf_names
             .binary_search_by_key(&function.ordinal, |&(ordinal, _)| ordinal)
         {
-            return self.aarch64_elf_names[index].1.map(|name| self.name(name));
+            return self.arm_elf_names[index].1.map(|name| self.name(name));
         }
         (function.name != NONE).then(|| self.name(function.name as usize))
     }
 
-    fn resolve_aarch64_elf_names(
-        &mut self,
-        read_symbols: impl FnOnce() -> Option<FunctionSymbols>,
-    ) {
+    fn resolve_arm_elf_names(&mut self, read_symbols: impl FnOnce() -> Option<FunctionSymbols>) {
         if self.header.profile != FUNCTION_INDEX_PROFILE
             || self.header.format != "elf"
-            || self.header.architecture != "aarch64"
+            || !matches!(self.header.architecture.as_str(), "arm" | "aarch64")
         {
             return;
         }
@@ -835,7 +866,10 @@ impl FunctionIndex {
             .map(|ordinal| self.function(ordinal))
             .filter(|function| {
                 function.name != NONE
-                    && aarch64_elf_mapping_name(self.name(function.name as usize).name)
+                    && arm_mapping_name(
+                        &self.header.architecture,
+                        self.name(function.name as usize).name,
+                    )
             })
             .collect();
         if affected.is_empty() {
@@ -846,7 +880,7 @@ impl FunctionIndex {
         // Require a declared function name at the exact entry, since other
         // aliases in this index may only label the same address.
         let symbols = read_symbols();
-        self.aarch64_elf_names = affected
+        self.arm_elf_names = affected
             .iter()
             .map(|function| {
                 let name = symbols
@@ -860,7 +894,7 @@ impl FunctionIndex {
             })
             .collect();
         self.header.named_function_count = self.header.named_function_count.saturating_sub(
-            self.aarch64_elf_names
+            self.arm_elf_names
                 .iter()
                 .filter(|(_, name)| name.is_none())
                 .count(),
@@ -1174,6 +1208,14 @@ fn aarch64_elf_mapping_name(name: &str) -> bool {
     )
 }
 
+fn arm_mapping_name(architecture: &str, name: &str) -> bool {
+    if architecture == "arm" {
+        crate::elf_rel::is_arm_mapping_name(name)
+    } else {
+        aarch64_elf_mapping_name(name)
+    }
+}
+
 fn declared_elf_name(symbols: &FunctionSymbols, address: u64) -> Option<&str> {
     symbols.entries.get(&address)?.name.as_deref()
 }
@@ -1194,7 +1236,9 @@ fn open(
             || (is_pe_i386(&header.format, &header.architecture)
                 && matches!(
                     header.profile.as_str(),
-                    PE_I386_FUNCTION_INDEX_PROFILE | PE_I386_IMPORTS_FUNCTION_INDEX_PROFILE
+                    PE_I386_FUNCTION_INDEX_PROFILE
+                        | PE_I386_IMPORTS_FUNCTION_INDEX_PROFILE
+                        | PE_I386_HOTPATCH_FUNCTION_INDEX_PROFILE
                 ))
             || (header.format == "elf"
                 && header.architecture == "x86_64"
@@ -1215,7 +1259,10 @@ fn open(
                 && header.profile == AARCH64_ELF_FUNCTION_INDEX_PROFILE)
             || (header.format == "pe"
                 && header.architecture == "x86_64"
-                && header.profile == LARGE_PE_X64_FUNCTION_INDEX_PROFILE)
+                && matches!(
+                    header.profile.as_str(),
+                    LARGE_PE_X64_FUNCTION_INDEX_PROFILE | PE_X64_DISPATCH_FUNCTION_INDEX_PROFILE
+                ))
             || (header.format == "elf"
                 && header.architecture == "arm"
                 && header.profile == ARM32_ELF_FUNCTION_INDEX_PROFILE)
@@ -1284,11 +1331,11 @@ fn open(
         unchecked_backing: false,
         header,
         loaded,
-        aarch64_elf_names: Vec::new(),
+        arm_elf_names: Vec::new(),
         legacy_extent_coverage: OnceLock::new(),
         spelling_words: OnceLock::new(),
     };
-    index.resolve_aarch64_elf_names(read_symbols);
+    index.resolve_arm_elf_names(read_symbols);
     Ok(index)
 }
 
@@ -1331,6 +1378,17 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
             let image = Image::open(&snapshot).ok()?;
             image.function_symbols(MAX_SYMBOL_ROWS).ok()
         }) {
+            // Earlier indexes on disk can hide the very entries the
+            // current loader now recognizes. A detached store cannot
+            // rebuild them, so preserve access and the original warning.
+            Ok(index)
+                if (crate::go_pclntab::has_legacy_extent_warning(&index.header.warnings)
+                    || (!index.header.checked_extended_metadata
+                        && needs_metadata_check(&index.header.format, &index.header.warnings)))
+                    && open_snapshot(root, binary_id).is_ok() =>
+            {
+                Stored::Absent
+            }
             Ok(index) if obsolete_native_index(&path, &index.header) => Stored::Absent,
             // Built from an ARM32 relocatable object as it is stored,
             // before such objects were laid out.
@@ -1361,9 +1419,15 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
             Ok(index) if lacks_frame_starts(&index.header) => Stored::Absent,
             // Built when the file header of an ELF image could be a function.
             Ok(index) if index.lists_elf_header(&path) => Stored::Absent,
-            // A PE i386 index built before hot-patchable functions started
-            // at their first instruction (v13).
-            Ok(index) if index.header.profile == PE_I386_IMPORTS_FUNCTION_INDEX_PROFILE => {
+            // PE32 indexes before v28 omitted virtual-only methods and
+            // SafeSEH handlers. Keep these headers readable for rebuilding.
+            Ok(index)
+                if matches!(
+                    index.header.profile.as_str(),
+                    PE_I386_IMPORTS_FUNCTION_INDEX_PROFILE
+                        | PE_I386_HOTPATCH_FUNCTION_INDEX_PROFILE
+                ) =>
+            {
                 Stored::Absent
             }
             // Built before ELF PLT stubs answered to their bare symbol (v15).
@@ -1375,6 +1439,59 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
             // Built before the user's function definitions last changed.
             Ok(index) if !definitions_current(root, binary_id, &index.header)? => Stored::Absent,
             Ok(mut index) => {
+                if index.header.format == "macho" && !index.header.macho_runtime {
+                    match crate::store::known_macho_runtime(root, binary_id) {
+                        Some(true) => return Ok(Stored::Absent),
+                        Some(false) => {}
+                        None => {
+                            index.unchecked_backing = true;
+                            index.header.warnings.push(
+                                "the input is unavailable to check earlier Mach-O runtime evidence"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+                if !index.header.itanium_vtable_starts
+                    && crate::classes::discovery::reads(
+                        &index.header.format,
+                        &index.header.architecture,
+                    )
+                {
+                    if path
+                        .parent()
+                        .and_then(|dir| {
+                            crate::elf_relr::of_stored_input(dir, |file| {
+                                file.is_file().then_some(())
+                            })
+                        })
+                        .is_some()
+                    {
+                        return Ok(Stored::Absent);
+                    }
+                    // A detached index remains queryable, but must be
+                    // reconsidered when the original image is restored.
+                    index.unchecked_backing = true;
+                    index.header.warnings.push(
+                        "the input file is unavailable to check Itanium vtable entries".to_owned(),
+                    );
+                }
+                if index.header.format == "elf"
+                    && index.header.architecture == "arm"
+                    && !index.header.arm32_packed_pointers
+                {
+                    match path
+                        .parent()
+                        .and_then(crate::elf_relr::stored_arm32_packing)
+                    {
+                        Some(true) => return Ok(Stored::Absent),
+                        Some(false) => {}
+                        None => {
+                            index.unchecked_backing = true;
+                            index.header.warnings.push("the input file is unavailable to check packed ARM32 function pointers".to_owned());
+                        }
+                    }
+                }
                 if index.header.format == "elf"
                     && index.header.elf_aps2 != Some(crate::elf_aps2::VERSION)
                 {
@@ -1555,22 +1672,44 @@ fn unlaid_vita_index(path: &Path, header: &FunctionIndexHeader) -> bool {
         })
 }
 
+/// Only these older failed reads can acquire names or instruction
+/// sections. Keep clean indexes and the identities derived from them.
+fn needs_metadata_check(format: &str, warnings: &[String]) -> bool {
+    // Retry once with support for longer Go names and larger PE tables.
+    if warnings.iter().any(|warning| {
+        warning == "Go runtime function names unavailable or invalid"
+            || warning == "PE Go discovery metadata skipped: Go PE build info found without a verified module and function table"
+    }) {
+        return true;
+    }
+    match format {
+        "pe" => warnings.iter().any(|warning| {
+            warning.contains("invalid or overlong PE string")
+                || warning.starts_with(crate::pe_metadata::PARTIAL_IMPORTS_WARNING_PREFIX)
+        }),
+        "macho" => warnings
+            .iter()
+            .any(|warning| warning.contains("invalid Mach-O instruction section mapping skipped")),
+        _ => false,
+    }
+}
+
 fn obsolete_native_index(path: &Path, header: &FunctionIndexHeader) -> bool {
-    let Some(directory) = path
-        .parent()
-        .filter(|_| header.profile == FUNCTION_INDEX_PROFILE)
-    else {
+    let Some(directory) = path.parent() else {
         return false;
     };
     let input = directory.join("input.bin");
     if header.format == "pe" && header.architecture == "x86_64" {
-        // Built before discovery read every row of a large directory.
-        return File::open(&input).is_ok_and(|mut file| {
-            crate::image::pe_x64_exception_directory_rows(&mut file)
-                .is_some_and(|rows| rows > crate::image::PE_X64_LEGACY_EXCEPTION_ROWS)
+        // Keep detached indexes readable. With the original image, rebuild
+        // only where a nonempty directory can supply an owner for a table.
+        return matches!(
+            header.profile.as_str(),
+            FUNCTION_INDEX_PROFILE | LARGE_PE_X64_FUNCTION_INDEX_PROFILE
+        ) && File::open(&input).is_ok_and(|mut file| {
+            crate::image::pe_x64_exception_directory_rows(&mut file).is_some_and(|rows| rows > 0)
         });
     }
-    if header.format != "elf" {
+    if header.profile != FUNCTION_INDEX_PROFILE || header.format != "elf" {
         return false;
     }
     match header.architecture.as_str() {
@@ -1716,10 +1855,14 @@ fn evidence_bits(evidence: &[CandidateEvidence]) -> (u32, Option<u64>) {
             | CandidateEvidence::ElfPltResolver { .. } => {
                 bits |= evidence::PLT_PATTERN;
             }
-            CandidateEvidence::DataPointer { .. } | CandidateEvidence::PpuDescriptor { .. } => {
+            CandidateEvidence::DataPointer { .. }
+            | CandidateEvidence::PpuDescriptor { .. }
+            | CandidateEvidence::ItaniumVtable { .. } => {
                 bits |= evidence::DATA_POINTER;
             }
             CandidateEvidence::PeControlFlowGuard { .. } => bits |= evidence::GUARD_TABLE,
+            CandidateEvidence::PeMsvcVtable { .. } => bits |= evidence::MSVC_VTABLE,
+            CandidateEvidence::PeSafeSeh { .. } => bits |= evidence::SAFE_SEH,
             CandidateEvidence::PaddingAlignedStart => bits |= evidence::PADDING_START,
             CandidateEvidence::CodeReference { .. } => bits |= evidence::CODE_REFERENCE,
             CandidateEvidence::TailJump { .. } => bits |= evidence::TAIL_JUMP,
@@ -2059,6 +2202,7 @@ fn thunk_slot(isa: InstructionSet, address: u64, bytes: &[u8]) -> Option<u64> {
         | InstructionSet::Power(_)
         | InstructionSet::Sparc(_)
         | InstructionSet::Avr
+        | InstructionSet::Retro(_)
         | InstructionSet::Xtensa => None,
         // A 16-bit memory operand is a segment offset, not the linearized
         // address of a slot, and NE imports are relocation records.
@@ -2592,7 +2736,25 @@ fn build_index(
     // `objc_msgSend$sel` stubs, Swift metadata type metadata accessors and
     // the entry point, where no symbol names them (objc-swift track). The
     // name is observed; the start is the runtime's contract.
-    if macho && let Ok(Some(md)) = crate::macho_meta_query::read_image(image) {
+    let mut runtime_partial = false;
+    let metadata = if macho {
+        match crate::macho_meta_query::read_image(image) {
+            Ok(value) => value,
+            Err(error) if matches!(image.info.architecture.as_str(), "aarch64" | "x86_64") => {
+                runtime_partial = true;
+                warnings.push(format!("Mach-O runtime metadata skipped: {error}"));
+                None
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    if let Some(md) = metadata {
+        if let Some(note) = md.incomplete_note() {
+            runtime_partial = true;
+            warnings.push(note);
+        }
         let named: std::collections::HashSet<u64> = names
             .iter()
             .filter(|name| name.kind == NameKind::Function)
@@ -2949,10 +3111,10 @@ fn build_index(
             })
             .or_insert(ordinal);
     }
-    if image.info.format == "elf" && image.info.architecture == "aarch64" {
+    if image.info.format == "elf" && matches!(image.info.architecture.as_str(), "arm" | "aarch64") {
         let symbols = OnceCell::new();
         primary.retain(|&address, ordinal| {
-            if !aarch64_elf_mapping_name(&names[*ordinal].name) {
+            if !arm_mapping_name(&image.info.architecture, &names[*ordinal].name) {
                 return true;
             }
             let name = symbols
@@ -2989,7 +3151,9 @@ fn build_index(
                 (None, None) => (address, 0),
             },
         };
+        let pe_tables = (function.evidence >> 25) & 3;
         let mode = match function.arm_mode {
+            None if pe_tables != 0 => 4 | pe_tables,
             None => 0_u32,
             Some(ArmMode::Arm) => 1,
             Some(ArmMode::Thumb) => 2,
@@ -3053,6 +3217,7 @@ fn build_index(
         IndexStatus::Unsupported
     } else if discovery.status == DiscoveryStatus::Complete
         && !kernel_names_failed
+        && !runtime_partial
         && !imports_partial
         && invalid_split_starts == 0
         && !candidates_truncated
@@ -3079,8 +3244,8 @@ fn build_index(
             profile
         } else if is_pe_i386(&image.info.format, &image.info.architecture) {
             PE_I386_FUNCTION_INDEX_PROFILE
-        } else if image.pe_x64_large_exception_directory() {
-            LARGE_PE_X64_FUNCTION_INDEX_PROFILE
+        } else if image.pe_x64_exception_rows().is_some_and(|rows| rows > 0) {
+            PE_X64_DISPATCH_FUNCTION_INDEX_PROFILE
         } else if image.info.format == "elf"
             && crate::cell_decode::CellIsa::for_architecture(&image.info.architecture).is_some()
         {
@@ -3127,6 +3292,13 @@ fn build_index(
         elf_aps2: (image.info.format == "elf" && crate::elf_relr::file_has_older_packing(snapshot))
             .then_some(crate::elf_aps2::VERSION),
         own_address_reads: crate::analysis::knows_own_address_reads(
+            &image.info.format,
+            &image.info.architecture,
+        ),
+        checked_extended_metadata: needs_metadata_check(&image.info.format, &warnings),
+        macho_runtime: macho && crate::store::known_macho_runtime(root, binary_id) == Some(true),
+        arm32_packed_pointers: image.info.format == "elf" && image.info.architecture == "arm",
+        itanium_vtable_starts: crate::classes::discovery::reads(
             &image.info.format,
             &image.info.architecture,
         ),
@@ -3204,6 +3376,44 @@ mod tests {
         let loaded = nav_file::pack(MAGIC, &[&bytes, &[], &[], &[]], MAX_INDEX_BYTES).unwrap();
         let old = open(loaded, &header.binary_id, || None).unwrap();
         publish(root, &header.binary_id, old).unwrap();
+    }
+
+    #[test]
+    fn macho_runtime_index_is_rechecked_after_reattaching_its_input() {
+        let bytes = crate::store::runtime_fixture(41, true, true);
+        let (scratch, id, mut index) = built("fnidx-macho-runtime", &bytes);
+        let root = &scratch.0;
+        assert!(index.header.macho_runtime);
+        assert!(
+            index
+                .header
+                .warnings
+                .iter()
+                .any(|w| w.contains("runtime metadata"))
+        );
+        assert_ne!(index.header.status, IndexStatus::Complete);
+        let current = index.index_id().to_owned();
+        index.header.macho_runtime = false;
+        publish_empty(root, &index, &index.header.profile);
+        let input = open_snapshot(root, &id).unwrap();
+        let aside = root.join("aside");
+        std::fs::rename(&input, &aside).unwrap();
+        crate::store::forget_input_policy(&id);
+        let Stored::Ready(detached) = load(root, &id).unwrap() else {
+            panic!("an older detached index is still readable");
+        };
+        assert!(detached.unchecked_backing);
+        assert!(
+            detached
+                .header
+                .warnings
+                .iter()
+                .any(|w| w.contains("earlier Mach-O runtime"))
+        );
+        std::fs::rename(aside, input).unwrap();
+        assert!(matches!(load(root, &id).unwrap(), Stored::Absent));
+        assert_eq!(build_stored(root, &id).index_id(), current);
+        assert!(matches!(load(root, &id).unwrap(), Stored::Ready(_)));
     }
 
     fn check_kernel_upgrade(
@@ -3587,6 +3797,72 @@ mod tests {
             panic!("the slice index should be reused");
         };
         assert_eq!(stored.index_id(), index.index_id());
+    }
+
+    #[test]
+    fn legacy_go_extent_warning_rebuilds_only_with_the_input() -> Result<()> {
+        let (scratch, id, mut current) = built("fnidx-go-extent", &fixtures::elf64());
+        let root = &scratch.0;
+        let original = current.index_id().to_owned();
+        current
+            .header
+            .warnings
+            .push(crate::go_pclntab::LEGACY_EXTENT_WARNING.to_owned());
+        publish_empty(root, &current, &current.header.profile);
+        let input = open_snapshot(root, &id)?;
+        let aside = root.join("aside");
+        std::fs::rename(&input, &aside)?;
+        assert!(matches!(load(root, &id)?, Stored::Ready(_)));
+        std::fs::rename(&aside, input)?;
+        assert!(matches!(load(root, &id)?, Stored::Absent));
+        assert_eq!(build_stored(root, &id).index_id(), original);
+        assert!(matches!(load(root, &id)?, Stored::Ready(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn extended_metadata_retries_an_older_failed_read_once() -> Result<()> {
+        let pe = include_bytes!("../tests/fixtures/own_address/x86_64.exe");
+        for (bytes, warning) in [
+            (
+                fixtures::elf64(),
+                "Go runtime function names unavailable or invalid",
+            ),
+            (
+                fixtures::macho64(),
+                "invalid Mach-O instruction section mapping skipped",
+            ),
+            (
+                pe.to_vec(),
+                "PE exports were not read: invalid or overlong PE string",
+            ),
+            (
+                pe.to_vec(),
+                "PE imports were not read: reading PE ordinary import index: invalid or overlong PE string",
+            ),
+        ] {
+            let (scratch, id, current) = built("fnidx-retry-metadata", &bytes);
+            let root = &scratch.0;
+            assert!(!current.header.checked_extended_metadata);
+            let install = |checked| -> Result<()> {
+                let mut header = current.header.clone();
+                header.warnings.push(warning.to_owned());
+                header.checked_extended_metadata = checked;
+                let bytes = serde_json::to_vec(&header)?;
+                let [functions, names, text] = [1, 2, 3].map(|part| current.loaded.section(part));
+                let parts: [&[u8]; 4] = [&bytes, functions, names, text];
+                let loaded = nav_file::pack(MAGIC, &parts, MAX_INDEX_BYTES)?;
+                publish(root, &id, open(loaded, &id, || None)?)?;
+                Ok(())
+            };
+            install(false)?;
+            assert!(matches!(load(root, &id)?, Stored::Absent));
+            assert_eq!(build_stored(root, &id).index_id(), current.index_id());
+            assert!(matches!(load(root, &id)?, Stored::Ready(_)));
+            install(true)?;
+            assert!(matches!(load(root, &id)?, Stored::Ready(_)));
+        }
+        Ok(())
     }
 
     #[test]
@@ -5022,6 +5298,7 @@ mod tests {
             ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             LARGE_PE_X64_FUNCTION_INDEX_PROFILE,
+            PE_X64_DISPATCH_FUNCTION_INDEX_PROFILE,
             I386_ELF_FUNCTION_INDEX_PROFILE,
             FRAME_STARTS_FUNCTION_INDEX_PROFILE,
         ];

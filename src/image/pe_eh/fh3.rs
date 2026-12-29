@@ -454,6 +454,105 @@ pub(super) fn parse_general<'a>(
     Ok(out)
 }
 
+/// A local handler carries no imported identity. Require the versioned
+/// 40-byte header, a strictly ordered IP map attached to this owner,
+/// executable callbacks and a terminating unwind chain in addition to
+/// all of the usual checks in parse_general. Never use the IPs as new
+/// control-flow edges. The associated states describe cleanup context.
+pub(super) fn validate_local<'a>(
+    owner: Range<u64>,
+    base: u64,
+    read: impl Fn(u64, u64) -> Option<(u64, &'a [u8])>,
+    code: impl Fn(u64) -> bool,
+    parsed: &Fh3Data,
+    witnesses: &mut Vec<ScopeEvidence>,
+) -> Result<(), &'static str> {
+    let header = parsed
+        .witnesses
+        .get(1)
+        .filter(|w| w.bytes.len() == 28)
+        .ok_or("local FH3 lacks FuncInfo evidence")?;
+    let info = header
+        .address
+        .checked_sub(base)
+        .ok_or("local FH3 FuncInfo is outside the image")?;
+    let [magic, states, unwind, tries, try_map, ip_count, ip_map] = words(&header.bytes);
+    if magic != FH3_MAGIC
+        || states > MAX_STATES
+        || tries > MAX_TRIES
+        || (tries == 0) != (try_map == 0)
+        || (states == 0) != (unwind == 0)
+        || !(1..=2048).contains(&ip_count)
+        || ip_map == 0
+        || ip_map % 4 != 0
+    {
+        return Err("unsupported local FH3 state or IP table");
+    }
+    let (tail, proof) = evidence(
+        &read,
+        base,
+        info.checked_add(28)
+            .ok_or("invalid local FH3 FuncInfo RVA")?,
+        12,
+        "truncated local FH3 FuncInfo suffix",
+    )?;
+    let [_, spec, flags] = words(tail);
+    if spec != 0 || flags & !7 != 0 {
+        return Err("unsupported local FH3 exception specification or flags");
+    }
+    witnesses.push(proof);
+    if parsed
+        .unwind_actions
+        .iter()
+        .chain(&parsed.catch_functions)
+        .any(|&cb| !cb.checked_sub(base).is_some_and(&code))
+    {
+        return Err("local FH3 callback is not immutable original code");
+    }
+    if states != 0 {
+        let (_, all) = read(u64::from(unwind), 8 * u64::from(states))
+            .ok_or("unavailable local FH3 unwind rows")?;
+        if all.len() != 8 * states as usize {
+            return Err("truncated local FH3 unwind rows");
+        }
+        for (i, row) in all.as_chunks::<8>().0.iter().enumerate() {
+            let to = word(&row[..4]) as i32;
+            if to < -1 || to >= i as i32 {
+                return Err("local FH3 unwind state does not decrease");
+            }
+        }
+    }
+    let mut last = None;
+    let mut attached = false;
+    let start = witnesses.len();
+    table_evidence(
+        &read,
+        base,
+        ip_map.into(),
+        8 * u64::from(ip_count),
+        "unavailable local FH3 IP map",
+        witnesses,
+    )?;
+    for row in witnesses[start..]
+        .iter()
+        .flat_map(|w| w.bytes.as_chunks::<8>().0.iter())
+    {
+        let [ip, state] = words(row);
+        let state = state as i32;
+        let ip = u64::from(ip);
+        if state < -1 || state >= states as i32 || !code(ip) || last.is_some_and(|prev| prev >= ip)
+        {
+            return Err("invalid or unordered local FH3 IP/state pair");
+        }
+        last = Some(ip);
+        attached |= owner.contains(&ip);
+    }
+    if !attached {
+        return Err("local FH3 IP map contains no point in this owner");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,5 +890,53 @@ mod tests {
             run(&big, false).unwrap_err(),
             "FH3 FuncInfo exceeds its callback limit"
         );
+    }
+
+    #[test]
+    fn local_fh3_needs_a_valid_ip_map_and_strict_unwind_progress() {
+        fn verify(data: &[u8], allow_callback: bool) -> Result<Vec<ScopeEvidence>, &'static str> {
+            let read = |rva: u64, len: u64| {
+                Some((
+                    rva + 0x1000,
+                    data.get(rva as usize..rva as usize + len as usize)?,
+                ))
+            };
+            let parsed = parse_general(0x104, BASE, read, |_| true)?;
+            let mut proof = Vec::new();
+            validate_local(
+                0x300..0x338,
+                BASE,
+                read,
+                |ip| ip == PROTECTED as u64 || allow_callback && ip == CATCH as u64,
+                &parsed,
+                &mut proof,
+            )?;
+            Ok(proof)
+        }
+        let data = fixture();
+        let proof = verify(&data, true).unwrap();
+        assert_eq!(proof.len(), 2);
+        assert_eq!(proof[1].bytes, data[0x1f8..0x200]);
+        assert!(verify(&data, false).is_err());
+        for (offset, word) in [
+            (0x180, 0x1993_0521u32), // unsupported version
+            (0x194, 2049),           // too many IPs
+            (0x198, 0x1f9),          // misalignment
+            (0x1a0, 1),              // exception specification
+            (0x1a4, 0x800),          // unknown flags
+            (0x1c0, 0),              // self-edge
+            (0x1c8, 1),              // unwind cycle
+            (0x1f8, CATCH as u32),   // a different owner
+            (0x1fc, 2),              // nonexistent state
+            (0x1fc, (-2i32) as u32), // invalid sentinel
+        ] {
+            let mut bad = data.clone();
+            bad[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+            assert!(verify(&bad, true).is_err(), "{offset:x} {word:x}");
+        }
+        let mut duplicate = data.clone();
+        duplicate[0x194..0x198].copy_from_slice(&2u32.to_le_bytes());
+        duplicate.copy_within(0x1f8..0x200, 0x200);
+        assert!(verify(&duplicate, true).is_err());
     }
 }

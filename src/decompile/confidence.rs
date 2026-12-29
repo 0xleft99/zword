@@ -16,6 +16,10 @@ pub enum Confidence {
 pub struct ConfidenceSummary {
     /// Calls whose effect assumes the convention inferred from the image.
     pub abi_assumed_calls: u32,
+    /// Result assumptions from register use in the function or its callers.
+    /// Separate from calls executed by the function itself.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub abi_result_assumptions: u32,
     pub prototype_calls: u32,
     /// Prototype calls whose fixed arity follows an exact libobjc binding
     /// and the documented ARC runtime signature. Their ABI effects still
@@ -39,11 +43,27 @@ pub struct ConfidenceSummary {
     /// when set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undecided_result: bool,
+    /// The inferred header uses the width of an ABI register even though
+    /// every observed return fits a narrower unsigned carrier. This is
+    /// evidence about bits, independent of the source declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_width_fallback: Option<ReturnWidthFallback>,
+    /// The header describes register flow. No calling convention proves
+    /// parameter positions, source-level types or a return value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub register_convention_unknown: bool,
     /// The parameters the header marks with `/*?*/`, in its order: nothing
     /// proves that the function takes them. Every other parameter is settled.
     /// Written only when there is one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncertain_parameters: Vec<UncertainParameter>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReturnWidthFallback {
+    pub register: String,
+    pub register_bits: u16,
+    pub value_bits_at_most: u16,
 }
 
 /// A register the header declares although nothing proves that the function

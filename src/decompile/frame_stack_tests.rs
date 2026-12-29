@@ -976,43 +976,216 @@ fn a_frame_object_in_the_home_space_ends_with_it() {
 }
 
 #[test]
-fn a_hidden_register_save_inside_a_frame_object_is_padding() {
+fn a_trailing_register_save_ends_a_frame_object() {
     // push rbx; sub rsp, 0x40; mov rbx, rsi; the two-field object at entry
     // offset -0x28; add rax, rbx; add rsp, 0x40; pop rbx; ret. The save of
-    // rbx at entry offset -8 lies inside the object, which reaches the
-    // entry stack pointer; the text shows neither the save nor its
-    // restore, so the definition has no field there.
-    let (_, after) = texts(
-        "elf",
-        &[],
-        &[
-            &[0x53],
-            &[0x48, 0x83, 0xec, 0x40],
-            &[0x48, 0x89, 0xf3],
-            &[0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00],
-            &[0x48, 0x89, 0x74, 0x24, 0x28],
-            &[0x48, 0x8d, 0x7c, 0x24, 0x20],
-            &[0xe8, 0],
-            &[0x8b, 0x44, 0x24, 0x20],
-            &[0x48, 0x03, 0x44, 0x24, 0x28],
-            &[0x48, 0x01, 0xd8],
-            &[0x48, 0x83, 0xc4, 0x40],
-            &[0x5b],
-            &[0xc3],
-        ],
-    );
+    // rbx at entry offset -8 used to become trailing padding. The revised
+    // object ends before it and shows neither the save nor its restore.
+    let instructions: &[&[u8]] = &[
+        &[0x53],
+        &[0x48, 0x83, 0xec, 0x40],
+        &[0x48, 0x89, 0xf3],
+        &[0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00],
+        &[0x48, 0x89, 0x74, 0x24, 0x28],
+        &[0x48, 0x8d, 0x7c, 0x24, 0x20],
+        &[0xe8, 0],
+        &[0x8b, 0x44, 0x24, 0x20],
+        &[0x48, 0x03, 0x44, 0x24, 0x28],
+        &[0x48, 0x01, 0xd8],
+        &[0x48, 0x83, 0xc4, 0x40],
+        &[0x5b],
+        &[0xc3],
+    ];
+    let (_, after) = texts("elf", &[], instructions);
+    let (_, prior) = texts_under(profile::outputs_026(), "elf", &[], instructions);
+    has(&prior, "uint8_t pad_10[0x18];");
     let definition = [
         "struct s_1000_1 {",
         "    uint32_t field_0;",
         "    uint8_t pad_4[4];",
         "    uint64_t field_8;",
-        "    uint8_t pad_10[0x18];",
+        "    uint8_t pad_10[0x10];",
         "};",
     ]
     .join("\n");
     assert!(after.starts_with(&definition), "{after}");
     has(&after, "struct s_1000_1 local_28;");
     assert!(after.contains("saves of rbx not shown"), "{after}");
+}
+
+/// A series of stores of RSI to contiguous words. The only escaping
+/// address is that of the first word, the call can change them all.
+fn word_table(count: u32, guard: bool, omit: Option<u32>) -> FunctionGraph {
+    counted_table(count, guard, omit, 0, &[])
+}
+
+fn counted_table(
+    count: u32,
+    guard: bool,
+    omit: Option<u32>,
+    padding: u32,
+    calls: &[u32],
+) -> FunctionGraph {
+    let mut code = Vec::<Vec<u8>>::new();
+    let bytes = count * 8 + 0x28 + u32::from(guard) * 8 + padding;
+    let disp = |op: &[u8], n: u32| [op, &n.to_le_bytes()].concat();
+    code.push(disp(&[0x48, 0x81, 0xec], bytes)); // sub rsp,bytes
+    if guard {
+        code.push(vec![0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0, 0, 0]);
+        code.push(disp(&[0x48, 0x89, 0x84, 0x24], bytes - 8));
+    }
+    for i in 0..count {
+        if omit != Some(i) {
+            code.push(disp(&[0x48, 0x89, 0xb4, 0x24], 0x28 + 8 * i));
+        }
+    }
+    for i in 0..calls.len().max(1) {
+        code.push(vec![0x48, 0x8d, 0x7c, 0x24, 0x28]); // lea rdi,[rsp+0x28]
+        if let Some(&n) = calls.get(i) {
+            code.push(disp(&[0xbe], n)); // mov esi,n
+        }
+        code.push(vec![0xe8, 0]);
+    }
+    code.push(disp(&[0x48, 0x8b, 0x84, 0x24], 0x28 + 8 * (count - 1)));
+    code.push(disp(&[0x48, 0x81, 0xc4], bytes));
+    code.push(vec![0xc3]);
+    let instructions: Vec<_> = code.iter().map(Vec::as_slice).collect();
+    block("elf", &instructions)
+}
+
+#[test]
+fn counted_sysv_arrays_use_the_entry_stack_residue_for_every_element_width() {
+    let source = Named {
+        format: "elf",
+        names: &[],
+    };
+    let stores: &[(u32, &[u8])] = &[
+        (8, &[0x40, 0x88, 0xb4, 0x24]),         // mov byte [rsp+disp],sil
+        (16, &[0x66, 0x89, 0xb4, 0x24]),        // mov word [rsp+disp],si
+        (32, &[0x89, 0xb4, 0x24]),              // mov dword [rsp+disp],esi
+        (64, &[0x48, 0x89, 0xb4, 0x24]),        // mov qword [rsp+disp],rsi
+        (128, &[0xf3, 0x0f, 0x7f, 0x84, 0x24]), // movdqu [rsp+disp],xmm0
+    ];
+    for &(bits, store) in stores {
+        let step = bits / 8;
+        for (count, displacement) in [(4u32, 0u32), (65, 0), (4, 8)] {
+            if displacement != 0 && bits != 128 {
+                continue;
+            }
+            // The return address accounts for eight bytes of alignment.
+            let frame = (count * step + 7) / 16 * 16 + 8;
+            let imm = |op: &[u8], n: u32| [op, &n.to_le_bytes()].concat();
+            let mut code = vec![imm(&[0x48, 0x81, 0xec], frame)];
+            for index in 0..count {
+                code.push(imm(store, index * step + displacement));
+            }
+            code.push(imm(&[0x48, 0x8d, 0xbc, 0x24], displacement)); // lea rdi,[rsp+disp]
+            code.push(imm(&[0xbe], count));
+            code.push(vec![0xe8, 0]);
+            code.push(imm(&[0x48, 0x81, 0xc4], frame));
+            code.push(vec![0xc3]);
+            let insns: Vec<_> = code.iter().map(Vec::as_slice).collect();
+            let body = block("elf", &insns);
+            let text = run_with(&body, profile::current(), &source)
+                .decompilation
+                .text();
+            let local = format!("local_{:x}", frame - displacement);
+            let declaration = format!("uint{bits}_t {local}[{count}];");
+            assert_eq!(
+                text.contains(&declaration),
+                displacement == 0,
+                "{declaration}\n{text}"
+            );
+            if displacement == 0 {
+                assert!(text.contains(&format!("sub_9000({local},")), "{text}");
+                assert!(
+                    text.contains(&format!("{local}[{}] =", count - 1)),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_count_can_confirm_unaccessed_alignment_padding_but_never_replace_a_missing_field() {
+    let source = Named {
+        format: "elf",
+        names: &[],
+    };
+    for (count, padding, omit, lengths, array) in [
+        (4, 8, None, vec![4], true),
+        (96, 8, None, vec![96], true),
+        (4, 8, None, vec![], false),
+        (4, 8, None, vec![5], false),
+        (4, 8, None, vec![4, 5], false),
+        (4, 16, None, vec![4], false),
+        (5, 8, Some(2), vec![4], false),
+        (3, 8, None, vec![3], false),
+    ] {
+        let graph = counted_table(count, true, omit, padding, &lengths);
+        let shown = run_with(&graph, profile::current(), &source)
+            .decompilation
+            .text();
+        let local = format!("local_{:x}", count * 8 + 8 + padding);
+        assert_eq!(
+            shown.contains(&format!("uint64_t {local}[{count}];")),
+            array,
+            "{shown}"
+        );
+        assert_eq!(
+            shown.contains(&format!("sub_9000({local},")),
+            array,
+            "{shown}"
+        );
+        let old = run_with(&graph, profile::outputs_026(), &source)
+            .decompilation
+            .text();
+        assert!(!old.contains(&format!("{local}[0]")), "{old}");
+    }
+}
+
+#[test]
+fn contiguous_escaping_tables_are_arrays_up_to_the_guard_and_past_the_field_limit() {
+    let source = Named {
+        format: "elf",
+        names: &[],
+    };
+    for (count, guard) in [(4, false), (4, true), (65, false)] {
+        let body = word_table(count, guard, None);
+        let name = format!("local_{:x}", (count + u32::from(guard)) * 8);
+        let prior = run_with(&body, profile::outputs_026(), &source)
+            .decompilation
+            .text();
+        assert!(!prior.contains(&format!("{name}[0]")), "{prior}");
+        let output = run_with(&body, profile::current(), &source).decompilation;
+        let text = output.text();
+        has(&text, &format!("uint64_t {name}[{count}];"));
+        for i in 0..count {
+            assert!(text.contains(&format!("{name}[{i}] = ")), "{text}");
+        }
+        assert!(text.contains(" = rsi;"), "{text}");
+        has(&text, &format!("return {name}[{}];", count - 1));
+        assert!(text.contains(&format!("sub_9000({name}")), "{text}");
+        assert!(
+            !text.contains(&format!("&{name}")) && !text.contains(".field_"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_short_or_sparse_table_stays_a_struct() {
+    let source = Named {
+        format: "elf",
+        names: &[],
+    };
+    for body in [word_table(3, false, None), word_table(5, false, Some(2))] {
+        let text = run_with(&body, profile::current(), &source)
+            .decompilation
+            .text();
+        assert!(text.contains(".field_") && !text.contains("[0]"), "{text}");
+    }
 }
 
 #[test]

@@ -1,4 +1,6 @@
-use crate::dex::{DexInstruction, DexPayload};
+use crate::dex::{DexBytes, DexInstruction, DexPayload};
+mod index;
+pub(crate) use index::{Index, Mark};
 
 const MAX_SWITCH_CASES: usize = 96;
 const MAX_DIAGNOSTICS: usize = 16;
@@ -12,6 +14,12 @@ pub(crate) enum ControlFlow {
     },
     Switch {
         cases: Vec<(i32, usize)>,
+        default: usize,
+    },
+    /// The payload retains every key. The flow graph only needs each
+    /// distinct successor once, rebased for this particular instruction.
+    SwitchTable {
+        targets: Vec<usize>,
         default: usize,
     },
     Terminal,
@@ -33,7 +41,8 @@ enum FlowIssue {
 }
 
 struct Method<'a> {
-    code: &'a [u8],
+    code: DexBytes<'a>,
+    index: Option<&'a Index<'a>>,
     rows: &'a [DexInstruction],
     fully_decoded: bool,
     prefix_end: usize,
@@ -41,7 +50,8 @@ struct Method<'a> {
 
 pub(crate) fn analyze(code: &[u8], rows: &[DexInstruction], fully_decoded: bool) -> FlowAnalysis {
     let method = Method {
-        code,
+        code: code.into(),
+        index: None,
         rows,
         fully_decoded,
         prefix_end: rows.last().map_or(0, next_unit),
@@ -87,6 +97,10 @@ pub(crate) fn analyze(code: &[u8], rows: &[DexInstruction], fully_decoded: bool)
                 for &(_, target) in cases {
                     enqueue(target);
                 }
+            }
+            ControlFlow::SwitchTable { targets, default } => {
+                enqueue(*default);
+                targets.iter().copied().for_each(enqueue);
             }
             ControlFlow::Unknown if method.alignment_nop(row) => {
                 result.report(
@@ -139,14 +153,20 @@ impl Method<'_> {
             .ok()
     }
 
-    fn boundary(&self, target: usize) -> Result<&DexInstruction, FlowIssue> {
+    fn boundary(&self, target: usize) -> Result<DexInstruction, FlowIssue> {
         if target >= self.code.len() / 2 {
             return Err(FlowIssue::Failed(
                 "control-flow target is outside the method",
             ));
         }
-        if let Some(index) = self.row_index(target) {
-            return Ok(&self.rows[index]);
+        if let Some(index) = self.index {
+            if index.has(target, Mark::Start) {
+                return index
+                    .decode(target)
+                    .map_err(|(_, issue)| FlowIssue::Failed(issue.message));
+            }
+        } else if let Some(index) = self.row_index(target) {
+            return Ok(self.rows[index].clone());
         }
         if !self.fully_decoded && target >= self.prefix_end {
             return Err(FlowIssue::Partial(
@@ -159,6 +179,12 @@ impl Method<'_> {
     }
 
     fn executable(&self, target: usize) -> Result<(), FlowIssue> {
+        if let Some(index) = self.index
+            && index.has(target, Mark::Start)
+            && !index.has(target, Mark::Payload)
+        {
+            return Ok(());
+        }
         if self.boundary(target)?.payload.is_some() {
             return Err(FlowIssue::Failed("control flow enters payload data"));
         }
@@ -179,9 +205,13 @@ impl Method<'_> {
         let next = next_unit(row);
         row.opcode_unit == 0
             && next % 2 == 0
-            && self
-                .row_index(next)
-                .is_some_and(|index| self.rows[index].payload.is_some())
+            && self.index.map_or_else(
+                || {
+                    self.row_index(next)
+                        .is_some_and(|index| self.rows[index].payload.is_some())
+                },
+                |index| index.has(next, Mark::Payload),
+            )
     }
 
     fn transfer(&self, row: &DexInstruction) -> Result<ControlFlow, FlowIssue> {
@@ -211,10 +241,7 @@ impl Method<'_> {
                 let cases = self.switch_cases(row);
                 let default = self.executable(next);
                 match (cases, default) {
-                    (Ok(cases), Ok(())) => Ok(ControlFlow::Switch {
-                        cases,
-                        default: next,
-                    }),
+                    (Ok(transfer), Ok(())) => Ok(transfer),
                     (Err(issue @ FlowIssue::Failed(_)), _) | (_, Err(issue)) | (Err(issue), _) => {
                         Err(issue)
                     }
@@ -250,7 +277,7 @@ impl Method<'_> {
             .ok_or(FlowIssue::Failed("missing Dalvik target"))
     }
 
-    fn switch_cases(&self, row: &DexInstruction) -> Result<Vec<(i32, usize)>, FlowIssue> {
+    fn switch_layout(&self, row: &DexInstruction) -> Result<SwitchLayout, FlowIssue> {
         let at = self.target(row)?;
         let payload = self.boundary(at)?;
         let (count, first_key) = match (&payload.payload, row.opcode_unit as u8) {
@@ -271,7 +298,7 @@ impl Method<'_> {
                 2 + count * 2
             };
         let end = target_start + count * 2;
-        if at % 2 != 0 || end != next_unit(payload) || end > self.code.len() / 2 {
+        if at % 2 != 0 || end != next_unit(&payload) || end > self.code.len() / 2 {
             return Err(FlowIssue::Failed(
                 "invalid switch payload bounds or alignment",
             ));
@@ -279,26 +306,45 @@ impl Method<'_> {
         if first_key.is_some_and(|key| count > 0 && key.checked_add((count - 1) as i32).is_none()) {
             return Err(FlowIssue::Failed("packed switch key range overflows"));
         }
-        let mut cases = Vec::with_capacity(count.min(MAX_SWITCH_CASES));
-        let mut issue =
-            (count > MAX_SWITCH_CASES).then_some(FlowIssue::Partial("switch case limit exceeded"));
-        let mut last_key = None;
-        for index in 0..count.min(MAX_SWITCH_CASES) {
-            let key =
-                first_key.map_or_else(|| self.i32_at(at + 2 + index * 2), |key| key + index as i32);
-            if last_key.is_some_and(|last| key <= last) {
-                return Err(FlowIssue::Failed(
-                    "sparse switch keys are not strictly increasing",
+        Ok(SwitchLayout {
+            at,
+            count,
+            first_key,
+            target_start,
+        })
+    }
+
+    fn switch_cases(&self, row: &DexInstruction) -> Result<ControlFlow, FlowIssue> {
+        let layout = self.switch_layout(row)?;
+        let default = next_unit(row);
+        let count = layout.count;
+        // Legacy profiles deliberately cap the first 96 cases. Indexed
+        // methods validate the entire table and page its representation.
+        let limit = match self.index {
+            None => MAX_SWITCH_CASES,
+            Some(index) if index.has(row.unit_offset, Mark::Limited) => {
+                return Err(FlowIssue::Partial(
+                    "shared switch tables exceed the control-flow work budget",
                 ));
             }
-            last_key = Some(key);
-            let delta = self.i32_at(target_start + index * 2);
-            let target =
-                row.unit_offset
-                    .checked_add_signed(delta as isize)
-                    .ok_or(FlowIssue::Failed(
-                        "switch case target is outside the method",
-                    ))?;
+            Some(_) => count,
+        };
+        if let Some(offsets) = self.index.and_then(|index| index.shared_offsets(layout.at)) {
+            let offsets = offsets?;
+            let mut targets = Vec::with_capacity(offsets.len());
+            for &delta in offsets.iter() {
+                let target = switch_target(row, delta)?;
+                self.executable(target)?;
+                targets.push(target);
+            }
+            return Ok(ControlFlow::SwitchTable { targets, default });
+        }
+        let mut cases = Vec::with_capacity(count.min(limit));
+        let mut issue = (count > limit).then_some(FlowIssue::Partial("switch case limit exceeded"));
+        let mut last_key = None;
+        for index in 0..count.min(limit) {
+            let (key, delta) = layout.entry(self, index, &mut last_key)?;
+            let target = switch_target(row, delta)?;
             match self.executable(target) {
                 Ok(()) => cases.push((key, target)),
                 Err(failed @ FlowIssue::Failed(_)) => return Err(failed),
@@ -309,17 +355,62 @@ impl Method<'_> {
         }
         match issue {
             Some(issue) => Err(issue),
-            None => Ok(cases),
+            None => Ok(ControlFlow::Switch { cases, default }),
         }
     }
 
-    fn i32_at(&self, unit: usize) -> i32 {
-        let at = unit * 2;
-        i32::from_le_bytes(
-            self.code[at..at + 4]
-                .try_into()
-                .expect("validated switch payload bounds"),
-        )
+    fn i32_at(&self, unit: usize) -> Result<i32, FlowIssue> {
+        self.code
+            .u32(unit * 2)
+            .map(|n| n as i32)
+            .map_err(|(_, issue)| FlowIssue::Failed(issue.message))
+    }
+}
+
+fn switch_target(row: &DexInstruction, delta: i32) -> Result<usize, FlowIssue> {
+    row.unit_offset
+        .checked_add_signed(delta as isize)
+        .ok_or(FlowIssue::Failed(
+            "switch case target is outside the method",
+        ))
+}
+
+struct SwitchLayout {
+    at: usize,
+    count: usize,
+    first_key: Option<i32>,
+    target_start: usize,
+}
+
+impl SwitchLayout {
+    fn entry(
+        &self,
+        method: &Method<'_>,
+        index: usize,
+        previous: &mut Option<i32>,
+    ) -> Result<(i32, i32), FlowIssue> {
+        let key = match self.first_key {
+            Some(key) => key + index as i32,
+            None => method.i32_at(self.at + 2 + index * 2)?,
+        };
+        if previous.is_some_and(|last| key <= last) {
+            return Err(FlowIssue::Failed(
+                "sparse switch keys are not strictly increasing",
+            ));
+        }
+        *previous = Some(key);
+        Ok((key, method.i32_at(self.target_start + index * 2)?))
+    }
+
+    fn offsets(&self, method: &Method<'_>) -> Result<std::rc::Rc<[i32]>, FlowIssue> {
+        let mut offsets = Vec::with_capacity(self.count);
+        let mut last_key = None;
+        for i in 0..self.count {
+            offsets.push(self.entry(method, i, &mut last_key)?.1);
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        Ok(offsets.into())
     }
 }
 

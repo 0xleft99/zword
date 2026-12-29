@@ -1,12 +1,12 @@
+#[cfg(any(feature = "dex", all(test, feature = "native")))]
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-use super::{
-    BatchRecord, EncodedBatch, MAX_INDEX, MAX_ROW_BYTES, STATUSES, SweepResultStatus,
-    append_json_row, body_digest, status_code, valid_result_digest,
-};
+#[cfg(any(feature = "dex", all(test, feature = "native")))]
+use super::{BatchRecord, EncodedBatch, append_json_row, body_digest, status_code};
+use super::{MAX_INDEX, MAX_ROW_BYTES, STATUSES, SweepResultStatus, valid_result_digest};
 
 pub(crate) const MAX_DEX_RUN_ROWS: usize = 128;
 const MAX_STATUS_BYTES: usize = MAX_DEX_RUN_ROWS.div_ceil(4);
@@ -76,6 +76,7 @@ pub(super) fn parse_filename<'a>(
     Ok((count, digest))
 }
 
+#[cfg(any(feature = "dex", all(test, feature = "native")))]
 pub(super) fn encode<'a, R: BatchRecord + 'a>(
     results: &Path,
     mut rows: impl Iterator<Item = &'a (usize, R)>,
@@ -112,6 +113,7 @@ pub(super) fn encode<'a, R: BatchRecord + 'a>(
     Ok(EncodedBatch {
         destination,
         body,
+        #[cfg(feature = "native")]
         sha256,
     })
 }

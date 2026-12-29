@@ -1325,7 +1325,6 @@ pub struct OpenedSparseCacheImage {
 
 /// Explicit opt-in V3 selection. No full backing file is copied into the
 /// store; only bounded, verified ranges are published.
-#[cfg(test)]
 pub(crate) fn open_cache_image_sparse_with_limit(
     root: &Path,
     cache: &Path,
@@ -1776,6 +1775,7 @@ fn sparse_selection_captures_the_shared_objective_c_strings() {
 }
 
 #[cfg(test)]
+#[cfg(zword_commands)]
 #[test]
 fn sparse_cli_selection_is_explicit_and_leaves_v2_default() {
     use test_builder::{Arch, Slide, Spec, build};

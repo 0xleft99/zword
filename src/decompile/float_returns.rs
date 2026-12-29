@@ -66,6 +66,8 @@
 //! that was cleared and then only stored whole is taken for what cleared
 //! memory, and the text says so ([`super::hir::Function::float_leftover`]).
 
+pub(super) mod stored;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::abi::ParamKind;
@@ -359,6 +361,7 @@ fn copies(effect: &Effect, root: &str) -> bool {
     };
     slice.root == root
         && match location.as_ref() {
+            Location::ComputedByte { .. } => false,
             Location::Memory { bits, .. } => *bits == 64,
             Location::Register { slice } => {
                 slice.bits == 64 && !super::xmm_results::vector_register(&slice.root)
@@ -460,6 +463,9 @@ pub struct Returns {
     /// Those of [`Self::alone`] at which the second register may hold a
     /// result too.
     pub second: BTreeSet<u64>,
+    /// SysV x86-64 returns where every path leaves a new, unread value in
+    /// XMM1. A caller merely passing its XMM1 through is weaker evidence.
+    pub computed_xmm1: BTreeSet<u64>,
     /// The calls, and the jumps out of the function, whose callee returns
     /// one floating-point value, by the address of the instruction, with the
     /// width of the value (`Register`: not known).
@@ -894,6 +900,9 @@ pub(crate) fn find(
         }
         if second {
             found.second.insert(last.address);
+            if convention == FloatConvention::SysVAmd64 && state.second == MADE {
+                found.computed_xmm1.insert(last.address);
+            }
         }
     }
     let takes = |instruction: &InstructionIr| may_take_first(instruction, registers.calls, callees);
@@ -1101,6 +1110,68 @@ pub(crate) fn note_width(function: &mut Function, found: &Returns) {
         }
     }
     function.float_width = width;
+}
+
+/// A common unoptimized SysV return spills two doubles and reloads *both*
+/// with a 128-bit move into XMM0, then places the upper double separately
+/// in XMM1. It is safe to show the low scalar when those bytes come directly
+/// from the two last stores and the independently observed XMM1 agrees.
+/// XMM1 remains a possible result, not a recovered structure declaration.
+pub(super) fn spilled_pair_head(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+    load: ValueId,
+) -> Option<ValueId> {
+    let Op::Load { mut mem, addr } = function.value(load).op else {
+        return None;
+    };
+    if function.value(load).bits != 128 || function.memory_order(load).is_some() {
+        return None;
+    }
+    // Only the revised SysV policy places XMM1 in the list of registers
+    // left for the caller. Never infer a pair from a wide load alone.
+    let second = values.iter().find_map(|&(loc, id)| match loc {
+        RetLoc::Left(var) if function.var_is(var, "xmm1") => Some(id),
+        _ => None,
+    })?;
+    let sp = values.iter().find_map(|&(loc, _)| match loc {
+        RetLoc::Preserved(var) if function.var_is(var, "rsp") => Some(var),
+        _ => None,
+    })?;
+    let base = super::calls::entry_stack_offset(function, addr, sp)?;
+    if base > -16 {
+        return None;
+    }
+    let mut halves = [None; 2];
+    for _ in 0..2 {
+        let Op::Store { mem_in, addr, v } = function.value(mem).op else {
+            return None;
+        };
+        if function.memory_order(mem).is_some() || function.value(v).bits != 64 {
+            return None;
+        }
+        let at = super::calls::entry_stack_offset(function, addr, sp)?;
+        let idx = match at.checked_sub(base)? {
+            0 => 0,
+            8 => 1,
+            _ => return None,
+        };
+        let Op::Extract { lo: 0, v: source } = function.value(v).op else {
+            return None;
+        };
+        if super::calls::float_lane(function, source)?.1 != FloatLane::Double {
+            return None;
+        }
+        halves[idx] = Some((v, source));
+        mem = mem_in;
+    }
+    let (stored, original) = halves[1]?;
+    if second != original
+        && !matches!(function.value(second).op, Op::Ext { signed: false, v } if v == stored)
+    {
+        return None;
+    }
+    Some(halves[0]?.0)
 }
 
 /// Tell the function which of its tail calls give it a floating-point
@@ -1314,3 +1385,291 @@ pub(crate) fn settle_others(function: &mut Function) {
 #[cfg(test)]
 #[path = "float_returns_tests.rs"]
 pub(in crate::decompile) mod tests;
+
+/// Keep V0 as raw register bits when the return analysis finds a single,
+/// unused packed result on every normal exit. This augments scalar lane
+/// selection only for returns. It makes no claim about a callee prototype,
+/// the type or order of incoming arguments, or V0 after a call.
+pub(super) fn packed_v0(function: &Function, found: &Returns) -> bool {
+    packed_result(function, found, "v0")
+}
+
+/// A complete vector calculation used through XMM0 by a caller. Keep
+/// all 128 bits, without selecting a scalar lane or a source-language
+/// vector type. Preserve the existing answer for ambiguous results.
+pub(super) fn packed_xmm0(
+    function: &Function,
+    found: &Returns,
+    callees: &dyn CalleeSource,
+) -> bool {
+    use super::return_uses::float_results::{FloatResult, Shown};
+    if found.register != Some("xmm0")
+        || !packed_result(function, found, "xmm0")
+        || callees
+            .prototype(&super::calls::Callee::Address(function.entry))
+            .is_some()
+    {
+        return false;
+    }
+    match callees.float_result(function.entry,Shown::Integer){
+        Some(FloatResult::One | FloatResult::OneOf(_) | FloatResult::WithInteger)=>true,
+        // An observed reader alone is insufficient to displace RAX.
+        // It can support the only register this function returns.
+        Some(FloatResult::Read)=>!function.blocks.iter().any(|b|matches!(&b.term,
+            Terminator::Return{values,..} if values.iter().any(|(loc,_)|matches!(loc, RetLoc::Integer(_)|RetLoc::Second(_))))),
+        _=>false
+    }
+}
+
+fn packed_result(function: &Function, found: &Returns, root: &str) -> bool {
+    use super::hir::{IntrinsicDef, ValueOp};
+    let xmm = root == "xmm0";
+    if found.register != Some(root)
+        || found.alone.is_empty()
+        || !found.open.is_empty()
+        || found.holds_none()
+        || found.integer_beside
+    {
+        return false;
+    }
+    let mut work = Vec::new();
+    for block in &function.blocks {
+        match &block.term {
+            Terminator::TailCall { .. } => return false,
+            Terminator::Unrecovered { .. } | Terminator::IndirectJump { .. } if xmm => {
+                return false;
+            }
+            Terminator::Return { values, .. } => {
+                if !last_address(function, block).is_some_and(|at| found.alone.contains(&at)) {
+                    return false;
+                }
+                let Some(id) = values.iter().find_map(|&(loc, id)| match loc {
+                    RetLoc::Vector(var) if function.var_is(var, root) => Some(id),
+                    _ => None,
+                }) else {
+                    return false;
+                };
+                if function.value(id).bits != 128 {
+                    return false;
+                }
+                work.push(id);
+            }
+            _ => {}
+        }
+    }
+    // Walk joins once, including loops, and require a packed producer
+    // (not just an arbitrary store, constant, scalar or entry register).
+    let mut visited = BTreeSet::new();
+    let mut producer = false;
+    while let Some(id) = work.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let value = function.value(id);
+        if value.tainted || value.class != Class::Int || !matches!(value.bits, 64 | 128) {
+            return false;
+        }
+        match &value.op {
+            Op::Phi { inputs, .. } if !inputs.is_empty() => {
+                work.extend(inputs.iter().map(|&(_, id)| id))
+            }
+            Op::Ext { signed: false, v }
+                if !xmm && value.bits == 128 && function.value(*v).bits == 64 =>
+            {
+                work.push(*v)
+            }
+            Op::Result { of, index } => {
+                let Op::Intrinsic { name, .. } = function.value(*of).op else {
+                    return false;
+                };
+                let Some(IntrinsicDef::Effect { effect, writes, .. }) =
+                    function.intrinsics.get(name as usize)
+                else {
+                    return false;
+                };
+                let destination = match effect.as_ref() {
+                    Effect::Aarch64VectorFloat { destination, .. } if !xmm => destination,
+                    Effect::X86Float { op, register, .. } if xmm && op.is_packed() => register,
+                    _ => return false,
+                };
+                if !writes
+                    .get(usize::from(*index))
+                    .is_some_and(|&w| function.var_is(w, &destination.root))
+                {
+                    return false;
+                }
+                producer = true;
+            }
+            Op::Intrinsic { name, .. } => {
+                let Some(IntrinsicDef::Value { op }) = function.intrinsics.get(*name as usize)
+                else {
+                    return false;
+                };
+                if xmm {
+                    use crate::ir::{PackedBinaryOp, X86PackedOp};
+                    match op {
+                        ValueOp::PackedBinary {
+                            op:
+                                PackedBinaryOp::X86(
+                                    X86PackedOp::ScalarCompare { .. }
+                                    | X86PackedOp::StringIndex { .. }
+                                    | X86PackedOp::TestBits
+                                    | X86PackedOp::SignMask,
+                                ),
+                            ..
+                        } => return false,
+                        ValueOp::RepeatLane { .. }
+                        | ValueOp::PackedShiftLeft { .. }
+                        | ValueOp::PackedBinary { .. } => {}
+                        _ => return false,
+                    }
+                } else if !matches!(
+                    op,
+                    ValueOp::RepeatLane { .. }
+                        | ValueOp::PackedBinary { .. }
+                        | ValueOp::Aarch64Intrinsic {
+                            op: crate::ir::Aarch64IntrinsicOp::IntegerLanes { .. }
+                        }
+                ) {
+                    return false;
+                }
+                producer = true;
+            }
+            Op::Bin(
+                crate::ir::BinaryOp::Xor | crate::ir::BinaryOp::Or | crate::ir::BinaryOp::And,
+                a,
+                b,
+            ) if xmm
+                && value.bits == 128
+                && a != b
+                && function.value(*a).bits == 128
+                && function.value(*b).bits == 128 =>
+            {
+                // Full-register logical operations. A self-XOR
+                // is often a scalar initializer or a memory clear.
+                producer = true
+            }
+            _ => return false,
+        }
+    }
+    producer
+}
+
+/// AAPCS64 section 6.9 passes an ordinary result in the registers of a
+/// single argument of that type. A direct consumer of a value made in X0
+/// can therefore disambiguate an untouched V0 from a second return value.
+/// Do not infer a void function, speculate that a call overwrote V0, or
+/// change a single returned expression. The text must already return X0
+/// on every normal exit. Preserve the caller's address in the explanation.
+pub(super) fn observed_integer(
+    function: &mut Function,
+    found: &Returns,
+    kept: &[super::xmm_results::Hidden],
+    callees: &dyn CalleeSource,
+) {
+    use super::library_types::OwnResult;
+    use super::pair_results::ResultUse;
+    use super::xmm_results::{ENTRY, RESULT};
+
+    if !function.has_issue(IssueKind::FloatReturnNotRendered)
+        || function.omitted_issues > 0
+        || function.undecided_result
+        || function.packed_v0_return
+        || function.float_tail.is_some()
+        || !function.float_tails.is_empty()
+        || function.result_of_pointer.is_some()
+        || function.float_result_left.is_some()
+        || function.float_result_jump.is_some()
+        || function.float_result_calls.is_some()
+        || found.holds_none()
+        || !found.alone.is_empty()
+        || !found.open.is_empty()
+        || !found.used.is_empty()
+        || !found.second.is_empty()
+        || found.integer_beside
+        || function.issues.iter().any(|issue| {
+            !matches!(
+                issue.kind,
+                IssueKind::FloatReturnNotRendered | IssueKind::InferredCallAbi
+            )
+        })
+    {
+        return;
+    }
+
+    let mut sites = BTreeSet::new();
+    let mut made = false;
+    for block in &function.blocks {
+        match &block.term {
+            Terminator::TailCall { .. } => return,
+            Terminator::Return { values, .. } => {
+                let Some((RetLoc::Integer(var), value)) =
+                    super::emit::returned_at(function, values)
+                else {
+                    return;
+                };
+                if !function.var_is(var, "x0")
+                    || function.value(value).tainted
+                    || values
+                        .iter()
+                        .any(|(loc, _)| matches!(loc, RetLoc::Second(_)))
+                {
+                    return;
+                }
+                let Some(last) = last_address(function, block) else {
+                    return;
+                };
+                made |= !matches!(function.value(value).op, Op::LiveIn(same) if same==var);
+                sites.insert(last);
+            }
+            _ => {}
+        }
+    }
+    if !made || sites.is_empty() {
+        return;
+    }
+    let mut definitions = BTreeSet::new();
+    for hidden in kept
+        .iter()
+        .filter(|h| h.kind == IssueKind::FloatReturnNotRendered)
+    {
+        if hidden.register != 0
+            || hidden.origins == 0
+            || hidden.origins & !(ENTRY | RESULT) != 0
+            || hidden.read
+            || !sites.contains(&hidden.site)
+        {
+            return;
+        }
+        definitions.insert(hidden.definition);
+    }
+    if function.issues.iter().any(|issue| {
+        issue.kind == IssueKind::FloatReturnNotRendered
+            && issue.address.is_none_or(|at| !definitions.contains(&at))
+    }) {
+        return;
+    }
+
+    // Keeping X0 in a spill slot or reading a value the callee simply
+    // preserved is insufficient. Known noninteger or void prototypes win.
+    let Some(read) = function
+        .result_read
+        .or_else(|| callees.result_read(function.entry))
+    else {
+        return;
+    };
+    if read.kept
+        || read.by != ResultUse::Read
+        || callees.returns_void(&Callee::Address(function.entry))
+        || matches!(
+            super::library_types::own_symbol_result(callees, "elf", true, function.entry),
+            Some(OwnResult::Void | OwnResult::Other)
+        )
+    {
+        return;
+    }
+    function.aapcs64_integer_use = Some(read.call);
+    function
+        .issues
+        .retain(|issue| issue.kind != IssueKind::FloatReturnNotRendered);
+}

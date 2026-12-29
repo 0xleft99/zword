@@ -86,7 +86,7 @@ fn an_index_scaled_by_the_element_size_is_a_subscript() {
     // `rcx[rdx]` of a `uint32_t *` is the 32 bits at `rcx + rdx * 4`.
     has(
         &after,
-        "uint64_t sub_140001000(uint32_t *rcx, uint64_t rdx) {",
+        "uint64_t sub_140001000(const uint32_t *rcx, uint64_t rdx) {",
     );
     has(&after, "return rcx[rdx];");
 }

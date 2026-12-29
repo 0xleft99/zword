@@ -2026,3 +2026,29 @@ fn a_kept_stub_slot_is_the_one_of_its_target() {
     assert_eq!(import_stub_slot(&image, behind), None);
     assert_eq!(import_stub_slot(&image, u64::MAX), None);
 }
+
+#[test]
+fn marked_elf_plans_keep_their_own_landing_pad_analyzer() {
+    use crate::analysis::AnalysisProfile;
+    let mut bytes = crate::decompile::unwind_parts::tests::elf_with_parts();
+    bytes[18..20].copy_from_slice(&183u16.to_le_bytes());
+    let image = Image::open_snapshot_bytes("pads.elf".as_ref(), bytes.as_slice().into()).unwrap();
+    let latest = super::super::profile::current().id;
+    let mut distinct = std::collections::HashSet::new();
+    for profile in [
+        AnalysisProfile::PreOutputs026,
+        AnalysisProfile::SelectedTables,
+        AnalysisProfile::Current,
+    ] {
+        let _plan = plan_analysis(profile).made_with_outputs_025(true);
+        assert!(landing_pad_analysis_profile(&image) == profile);
+        assert!(analyzes_as_current());
+        assert!(distinct.insert(signature_partition(latest)));
+    }
+    {
+        let _old = plan_analysis(AnalysisProfile::PreOutputs026);
+        assert!(landing_pad_analysis_profile(&image) == AnalysisProfile::PreOutputs025);
+    }
+    assert!(landing_pad_analysis_profile(&image) == AnalysisProfile::Current);
+    assert_eq!(signature_partition(latest), None);
+}

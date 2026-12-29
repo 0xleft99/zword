@@ -1,12 +1,16 @@
 //! Bounded XML property list reader for BuildManifest.plist, Restore.plist,
 //! per-component `.im4p.plist` digests and SHSH blobs.
 //!
-//! Binary plists are reported as unsupported. Limits: input size, nesting
-//! depth and value count.
+//! The manifest parser accepts XML, with size, depth and value limits.
+//! The separate bundle reader accepts selected keys from binary plists too.
 
 use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use quick_xml::{Reader, events::Event};
+
+#[path = "build_manifest_plist/bundle.rs"]
+mod bundle;
+pub use bundle::{BundleInfo, MAX_BUNDLE_INFO_BYTES, PlistEncoding, parse_bundle_info};
 
 pub const MAX_PLIST_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;

@@ -1,3 +1,5 @@
+pub(crate) use crate::store::open_checked;
+use crate::store::open_checked_with_write_sharing;
 use crate::store::{ImportExclusions, ImportRootAnchor, Materialization};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
@@ -6,12 +8,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 const FORMAT: &str = "zword-source-v1";
 const STORE_DIRECTORY: &str = "source-v1";
+#[cfg(feature = "source")]
 const SYMBOL_STORE_DIRECTORY: &str = "source-symbols-v1";
 const MAX_PATHS: usize = 4096;
 const MAX_ENTRIES_SCANNED: usize = 65_536;
@@ -568,6 +571,7 @@ fn page_limit(limit: usize) -> Result<usize> {
     Ok(limit.min(MAX_PAGE_SIZE))
 }
 
+#[cfg(feature = "source")]
 /// Visit captured Rust files in path order using one verified snapshot handle.
 pub(crate) fn visit_rust_files(
     store_root: &Path,
@@ -695,6 +699,7 @@ fn source_store(root: &Path, create: bool) -> Result<(PathBuf, File)> {
     Ok((directory, file))
 }
 
+#[cfg(feature = "source")]
 pub(crate) fn symbol_directory(root: &Path, id: &str, create: bool) -> Result<(PathBuf, File)> {
     validate_snapshot_id(id)?;
     let parent = root.join(SYMBOL_STORE_DIRECTORY);
@@ -748,10 +753,6 @@ fn open_source_root(path: &Path) -> Result<(PathBuf, Vec<File>)> {
     }
     ensure!(!opened.is_empty(), "source directory must be absolute");
     Ok((absolute.canonicalize()?, opened))
-}
-
-pub(crate) fn open_checked(path: &Path, directory: bool) -> std::io::Result<File> {
-    open_checked_with_write_sharing(path, directory, false)
 }
 
 #[derive(Clone, Copy)]
@@ -955,7 +956,7 @@ fn child_kind(directory: &File, path: &Path, name: &OsStr) -> io::Result<ChildKi
         };
         #[cfg(not(windows))]
         let metadata = fs::symlink_metadata(directory_access(directory, path).join(name))?;
-        Ok(if is_redirect(&metadata) {
+        Ok(if crate::store::is_redirect(&metadata) {
             ChildKind::Redirect
         } else if metadata.is_dir() {
             ChildKind::Directory
@@ -1071,71 +1072,6 @@ fn posix_child_stat(directory: &File, name: &std::ffi::CStr) -> io::Result<libc:
     Ok(unsafe { stat.assume_init() })
 }
 
-fn open_checked_with_write_sharing(
-    path: &Path,
-    directory: bool,
-    #[cfg_attr(not(windows), allow(unused_variables))] share_write: bool,
-) -> std::io::Result<File> {
-    let before = fs::symlink_metadata(path)?;
-    if is_redirect(&before) || !expected_kind(&before, directory) {
-        return Err(std::io::Error::other(
-            "redirected or unexpected source entry",
-        ));
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW and O_NONBLOCK prevent final-component redirects and FIFO blocking.
-        // Their values differ by architecture (aarch64 Linux and Android) and
-        // operating system (the BSDs), so they come from libc.
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Darwin's open flags differ from Linux's.
-        const O_NOFOLLOW: i32 = 0x0100;
-        const O_NONBLOCK: i32 = 0x0004;
-        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT and FILE_FLAG_BACKUP_SEMANTICS.
-        options.custom_flags(0x00200000 | 0x02000000);
-        // The store directory permits hard-link publication while its handle is
-        // open. Both share modes omit FILE_SHARE_DELETE to pin the directory.
-        const FILE_SHARE_READ: u32 = 0x1;
-        const FILE_SHARE_WRITE: u32 = 0x2;
-        options.share_mode(FILE_SHARE_READ | if share_write { FILE_SHARE_WRITE } else { 0 });
-    }
-    let file = options.open(path)?;
-    let after = file.metadata()?;
-    if is_redirect(&after) || !expected_kind(&after, directory) {
-        return Err(std::io::Error::other(
-            "source entry redirected or changed while opening",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if before.ino() != after.ino() || before.dev() != after.dev() {
-            return Err(std::io::Error::other("source entry changed while opening"));
-        }
-    }
-    Ok(file)
-}
-
-fn expected_kind(metadata: &Metadata, directory: bool) -> bool {
-    if directory {
-        metadata.is_dir()
-    } else {
-        metadata.is_file()
-    }
-}
-
 pub(crate) fn directory_access(file: &File, path: &Path) -> PathBuf {
     #[cfg(any(zword_linux, zword_android))]
     {
@@ -1149,16 +1085,6 @@ pub(crate) fn directory_access(file: &File, path: &Path) -> PathBuf {
         let _ = file;
         path.to_owned()
     }
-}
-
-fn is_redirect(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    metadata.file_type().is_symlink()
 }
 
 fn valid_name(name: &str) -> bool {

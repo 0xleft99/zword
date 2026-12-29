@@ -148,6 +148,9 @@ fn both_readers_make_the_same_index() -> Result<()> {
 /// by `damage`, and what its index then says.
 fn damaged(damage: impl FnOnce(&mut Image)) -> Result<(Image, PeImportIndex)> {
     let mut all = libraries(10_000, 2, false, false);
+    // Leave room for the unterminated-name case without corrupting
+    // hundreds of following names or spending the whole text budget.
+    all[0].imports[1] = Import::Name("a".repeat(MAX_NAME - 1));
     all.extend(libraries(10, 1, true, false));
     let mut image = image_of(&all);
     damage(&mut image);
@@ -178,20 +181,22 @@ fn rows_of_a_damaged_large_table_are_kept_and_the_gap_is_stated() -> Result<()> 
     assert_eq!(index.name(image.slots[8]), Some("Import000008"));
 
     // Reserved ordinal bits, and a name that never ends.
-    let (_, index) = damaged(|image| {
+    let (image, index) = damaged(|image| {
         let at = lookup_of(image, 0);
         put32(&mut image.bytes, at + 4, 0x8000_0001);
         let (file, rva) = image.tables;
         let name = (get32(&image.bytes, at + 8) - rva) as usize + file;
-        image.bytes[name + 2..name + 2 + 2000].fill(b'a');
+        let terminator = name + 2 + MAX_NAME - 1;
+        assert_eq!(image.bytes[terminator], 0);
+        image.bytes[terminator] = b'a';
     })?;
-    assert!(
-        index
-            .incomplete()
-            .unwrap()
-            .ends_with("imports have no readable name or ordinal")
+    assert_eq!(
+        index.incomplete(),
+        Some("2 imports have no readable name or ordinal")
     );
-    assert!(index.len() > 9_800);
+    assert_eq!(index.len(), 10_008);
+    assert!(index.unread(image.slots[0]) && index.unread(image.slots[1]));
+    assert_eq!(index.name(image.slots[2]), Some("Import000002"));
 
     // A library name outside the file: its rows are lost, not the others.
     let (_, index) = damaged(|image| {
@@ -327,8 +332,8 @@ fn hostile_tables_end_at_a_bound() {
     let index = hostile(&image.bytes);
     assert!(index.incomplete().is_some());
 
-    // 40,000 names of the greatest length: 40 MiB of text.
-    let long = "n".repeat(MAX_NAME - 1);
+    // 40,000 names of 1 KiB each, including the NUL: 40 MiB of text.
+    let long = "n".repeat(1023);
     let image = image_of(&[Library {
         name: "long.dll".to_owned(),
         delay: false,
@@ -352,6 +357,82 @@ fn hostile_tables_end_at_a_bound() {
     image.bytes[first + 40..first + 80].fill(0x11);
     let index = hostile(&image.bytes);
     assert!(index.incomplete().is_some());
+}
+
+#[test]
+fn long_msvc_names_keep_the_rest_of_both_import_tables() -> Result<()> {
+    for wide in [false, true] {
+        let libs = [false, true].map(|delay| Library {
+            name: "demo.dll".to_owned(),
+            delay,
+            imports: vec![
+                Import::Name(format!("?{}", "A".repeat(1340))),
+                Import::Name("B".repeat(MAX_NAME - 1)),
+                Import::Name("AfterLongName".to_owned()),
+            ],
+        });
+        let file = image(wide, &libs, &[]);
+        let names = index(wide, &file.bytes)?.unwrap();
+        assert_named(&file, &libs, &names);
+        let over = image(
+            wide,
+            &[Library {
+                name: "demo.dll".to_owned(),
+                delay: false,
+                imports: vec![Import::Name("Z".repeat(MAX_NAME))],
+            }],
+            &[],
+        );
+        assert!(index(wide, &over.bytes).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_long_msvc_export_does_not_hide_the_next_entry() -> Result<()> {
+    for wide in [false, true] {
+        let mut file = image(
+            wide,
+            &[Library {
+                name: "space.dll".into(),
+                delay: false,
+                imports: vec![Import::Name("A".repeat(1800))],
+            }],
+            &[],
+        );
+        // Reuse the fixture's mapped .rdata for a two-entry export table.
+        let (at, rva) = file.tables;
+        let bytes = &mut file.bytes;
+        bytes[at..].fill(0);
+        let directory = file.directory - 8;
+        put32(bytes, directory, rva);
+        put32(bytes, directory + 4, 1600);
+        put32(bytes, directory + 8, 0);
+        put32(bytes, directory + 12, 0);
+        for (offset, value) in [
+            (16, 1),
+            (20, 2),
+            (24, 2),
+            (28, rva + 40),
+            (32, rva + 48),
+            (36, rva + 56),
+            (40, 0x1000),
+            (44, 0x1001),
+            (48, rva + 64),
+            (52, rva + 1500),
+        ] {
+            put32(bytes, at + offset, value);
+        }
+        bytes[at + 58] = 1;
+        bytes[at + 64..at + 64 + 1341].fill(b'A');
+        bytes[at + 1500..at + 1513].copy_from_slice(b"OrtGetApiBase");
+        let (_, page) = read_exports_for_discovery(input(bytes), 256)?;
+        assert_eq!(page.status, "complete");
+        assert_eq!(page.records.len(), 2);
+        assert_eq!(page.records[0].name.as_ref().unwrap().text.len(), 1341);
+        assert_eq!(page.records[1].name.as_ref().unwrap().text, "OrtGetApiBase");
+    }
+    Ok(())
 }
 
 /// The index costs what the rows and their text need, not a map of strings.
@@ -398,10 +479,10 @@ fn an_unread_slot_is_a_gap_of_the_function_that_calls_it() -> Result<()> {
             "zword-unread-import-{}-{wide}.bin",
             std::process::id()
         ));
-        std::fs::write(&path, &image.bytes)?;
+        std::fs::write(&path, &image.bytes).context("writing the PE import fixture")?;
         let opened = crate::image::Image::open(&path);
-        std::fs::remove_file(&path)?;
-        let opened = opened?;
+        std::fs::remove_file(&path).context("removing the open PE import fixture")?;
+        let opened = opened.context("opening the PE import fixture")?;
         let graph = |address| {
             crate::analysis::analyze_function(
                 &opened,
@@ -412,7 +493,7 @@ fn an_unread_slot_is_a_gap_of_the_function_that_calls_it() -> Result<()> {
                 },
             )
         };
-        let lost = graph(image.functions[0])?;
+        let lost = graph(image.functions[0]).context("analyzing the unread import")?;
         let warning = lost
             .warnings
             .iter()
@@ -422,7 +503,7 @@ fn an_unread_slot_is_a_gap_of_the_function_that_calls_it() -> Result<()> {
             "{wide}: {:?}",
             lost.warnings
         );
-        let named = graph(image.functions[1])?;
+        let named = graph(image.functions[1]).context("analyzing the named import")?;
         assert!(
             named
                 .warnings

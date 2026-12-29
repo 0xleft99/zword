@@ -124,7 +124,7 @@ impl Default for SweepRunOptions {
 
 impl SweepRunOptions {
     /// The size of the worker pool these options select.
-    fn pool_workers(&self) -> usize {
+    pub(crate) fn pool_workers(&self) -> usize {
         self.workers
             .unwrap_or_else(default_sweep_workers)
             .clamp(1, MAX_SWEEP_WORKERS)

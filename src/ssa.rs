@@ -356,6 +356,30 @@ fn populate(ir: &FunctionIr, result: &mut FunctionSsa) -> Result<(), SsaIssue> {
                     Clobber::Call(*convention)
                 }
                 _ if is_bounded => Clobber::Bounded,
+                // These operations exist only in revision 1 IR. As in the
+                // native builder, keep their normal-path outputs only for
+                // an exact match to the bytes, operands and slot shape.
+                // A slot carrying a call is still an unbounded clobber.
+                _ if instruction.status == LiftStatus::Partial
+                    && (crate::ir::r5900_ir::vu_word(instruction)
+                        || instruction.effects.iter().any(|effect| {
+                            matches!(
+                                effect,
+                                Effect::R5900Merge { .. }
+                                    | Effect::R5900Float { .. }
+                                    | Effect::R5900Accumulator { .. }
+                                    | Effect::Write {
+                                        value: Value::R5900Packed { .. },
+                                        ..
+                                    }
+                            ) || matches!(effect, Effect::Write {
+                            destination:Location::Register {slice}, ..
+                        } if slice.root==crate::ir::r5900_ir::SHIFT_AMOUNT)
+                        }))
+                    && crate::ir::r5900_ir::defined_domain_partial(instruction) =>
+                {
+                    Clobber::None
+                }
                 _ if ir.schema_version >= crate::ir::R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION
                     && crate::ir::r5900_float_memory_partial(instruction) =>
                 {
@@ -824,6 +848,13 @@ pub(crate) fn simple_effect_variables<'a>(
                 return Some(false);
             }
             match destination {
+                Location::ComputedByte { address } => {
+                    if value_reads_each([address.as_ref()], read, &mut remaining_nodes).is_err() {
+                        return Some(false);
+                    }
+                    read(Read::Variable(Variable::Memory));
+                    write(Read::Variable(Variable::Memory));
+                }
                 Location::Register { slice } => {
                     let root_bits = slice.root_bits();
                     let full_write = slice.low_bit == 0
@@ -918,6 +949,27 @@ fn flags_guarded(effect: &Effect, schema_version: u32) -> Result<bool, SsaIssue>
     } else {
         false
     };
+    if matches!(rule, FlagRule::X86PackedTest | FlagRule::X86StringIndex)
+        && (schema_version < crate::ir::X86_PACKED_IR_SCHEMA_VERSION
+            || guarded
+            || *bits
+                != (if *rule == FlagRule::X86StringIndex {
+                    64
+                } else {
+                    8
+                })
+            || *op != BinaryOp::Or)
+    {
+        return Err(SsaIssue::SourceSchema);
+    }
+    if matches!(rule, FlagRule::X86Adcx | FlagRule::X86Adox)
+        && (schema_version < crate::ir::X86_PACKED_IR_SCHEMA_VERSION
+            || guarded
+            || !matches!(bits, 32 | 64)
+            || *op != BinaryOp::Add)
+    {
+        return Err(SsaIssue::SourceSchema);
+    }
     if rule.is_x86_core()
         && (schema_version < X86_CORE_IR_SCHEMA_VERSION
             || guarded
@@ -943,6 +995,11 @@ fn effect_access(
         } => {
             value_reads([value], &mut access.reads, remaining_nodes)?;
             access.writes = Writes::One(match destination {
+                Location::ComputedByte { address } => {
+                    value_reads([address.as_ref()], &mut access.reads, remaining_nodes)?;
+                    access.reads.insert(Variable::Memory);
+                    Variable::Memory
+                }
                 Location::Register { slice } => {
                     let variable = register(&slice.root);
                     let root_bits = slice.root_bits();
@@ -1065,6 +1122,54 @@ fn effect_access(
             }
             access.writes = Writes::One(flags);
         }
+        Effect::R5900Merge {
+            op, base, register, ..
+        } => {
+            access.writes = writes_from(
+                op.access(*base, *register, &mut access.reads)
+                    .ok_or(SsaIssue::SourceSchema)?,
+            );
+        }
+        Effect::R5900Accumulator {
+            op,
+            operands,
+            destination,
+        } => {
+            access.writes = writes_from(
+                op.access(operands, *destination, &mut access.reads)
+                    .ok_or(SsaIssue::SourceSchema)?,
+            );
+        }
+        Effect::R5900VuMath { math } => {
+            access.writes = writes_from(
+                math.access(&mut access.reads)
+                    .ok_or(SsaIssue::SourceSchema)?,
+            );
+        }
+        Effect::R5900Float {
+            op,
+            operands,
+            destination,
+        } => {
+            access.writes = writes_from(
+                op.access(operands, destination.as_ref(), &mut access.reads)
+                    .ok_or(SsaIssue::SourceSchema)?,
+            );
+        }
+        Effect::MosArithmetic { operand, .. } => {
+            value_reads([operand], &mut access.reads, remaining_nodes)?;
+            access.writes = writes_from(
+                mos_arithmetic_access(operand, &mut access.reads).ok_or(SsaIssue::SourceSchema)?,
+            );
+        }
+        Effect::X86WordArithmetic { .. } | Effect::X86WordString { .. } => {
+            if let Effect::X86WordArithmetic { operand, .. } = effect {
+                value_reads([operand], &mut access.reads, remaining_nodes)?;
+            }
+            access.writes = writes_from(
+                x86_word_access(effect, &mut access.reads).ok_or(SsaIssue::SourceSchema)?,
+            );
+        }
         Effect::X86Divide {
             divisor,
             bits,
@@ -1123,13 +1228,15 @@ fn effect_access(
         } => {
             if schema_version < crate::ir::NATIVE_COVERAGE_IR_SCHEMA_VERSION
                 || !matches!(bits, 32 | 64)
+                || (op.packed_arithmetic().is_some()
+                    && schema_version < crate::ir::X86_PACKED_IR_SCHEMA_VERSION)
                 || !crate::decompile::ssa_build::x86_float_valid(*op, *bits, *integer_bits, slice)
             {
                 return Err(SsaIssue::SourceSchema);
             }
             value_reads([source], &mut access.reads, remaining_nodes)?;
             let root = register(&slice.root);
-            if !op.to_integer() && !op.is_packed() {
+            if op.reads_xmm() {
                 access.reads.insert(root.clone());
             }
             access.reads.insert(register("mxcsr"));
@@ -1187,13 +1294,14 @@ fn effect_access(
                 || !valid_width
                 || operands.len() != op.operand_count()
                 || destination.is_none() != op.is_comparison()
-                || destination.is_some() != merge_from.is_some()
+                || (destination.is_some() && *op != Aarch64FloatOp::PairAdd) != merge_from.is_some()
                 || !destination.as_ref().is_none_or(full_vector)
                 || !merge_from.as_ref().is_none_or(full_vector)
             {
                 return Err(SsaIssue::SourceSchema);
             }
             let input_bits = match (*op, *bits) {
+                (Aarch64FloatOp::PairAdd, width) => width * 2,
                 (Aarch64FloatOp::Convert, 32) => 64,
                 (Aarch64FloatOp::Convert, 64) => 32,
                 _ => *bits,
@@ -1202,7 +1310,12 @@ fn effect_access(
                 let valid = match operand {
                     Value::Read { location } => matches!(
                         location.as_ref(),
-                        Location::Register { slice } if aarch64_fp_register(slice, input_bits)
+                        Location::Register { slice } if
+                         if index==1 && op.indexed() {
+                             crate::ir::valid_aarch64_element(slice,input_bits)
+                         } else {
+                             aarch64_fp_register(slice, input_bits)
+                         }
                     ),
                     Value::Constant { value: 0, bits } => {
                         index == 1 && op.is_comparison() && *bits == input_bits
@@ -1239,26 +1352,9 @@ fn effect_access(
             operands,
             destination,
         } => {
-            let (input_bits, preserve_low, valid_width) = match op {
-                Aarch64VectorFloatOp::NarrowConvert { upper } => {
-                    let result_bits = if *upper { 128 } else { 64 };
-                    (128, *upper, *bits == result_bits && *lane_bits == 32)
-                }
-                _ => (
-                    *bits,
-                    false,
-                    matches!((bits, lane_bits), (64, 32) | (128, 32 | 64)),
-                ),
-            };
+            let preserve_low = matches!(op, Aarch64VectorFloatOp::NarrowConvert { upper: true });
             if schema_version < AARCH64_PACKED_FP_IR_SCHEMA_VERSION
-                || !valid_width
-                || !aarch64_fp_register(destination, 128)
-                || operands.len() != op.operand_count()
-                || operands
-                    .iter()
-                    .any(|operand| !aarch64_fp_register(operand, input_bits))
-                || (*op == Aarch64VectorFloatOp::FusedMultiplyAdd
-                    && operands[0].root != destination.root)
+                || !op.valid_operands(*bits, *lane_bits, operands, destination)
             {
                 return Err(SsaIssue::SourceSchema);
             }
@@ -1438,7 +1534,11 @@ fn effect_access(
         }
         // Return represents a control effect in IR v1. The implicit stack
         // behavior and ABI are outside the modeled register/memory effects.
-        Effect::Return { .. } | Effect::Nop | Effect::X86Endbranch | Effect::Opaque { .. } => {}
+        Effect::Return { .. }
+        | Effect::Nop
+        | Effect::R5900Sync { .. }
+        | Effect::X86Endbranch
+        | Effect::Opaque { .. } => {}
         Effect::X86Lock
         | Effect::X86FlagUpdate { .. }
         | Effect::X86LoadAh { .. }
@@ -1470,6 +1570,102 @@ fn effect_access(
     Ok(access)
 }
 
+pub(crate) fn mos_arithmetic_access(
+    operand: &Value,
+    reads: &mut BTreeSet<Variable>,
+) -> Option<Vec<Variable>> {
+    if direct_value_bits(operand) != Some(8) {
+        return None;
+    }
+    reads.extend(["mos_a", "mos_c", "mos_d"].map(register));
+    Some(
+        ["mos_a", "mos_c", "mos_n", "mos_z", "mos_v"]
+            .map(register)
+            .to_vec(),
+    )
+}
+
+/// Shared with the native SSA builder. Both read the explicit arithmetic
+/// operand separately, under their respective expression budgets.
+pub(crate) fn x86_word_access(
+    effect: &Effect,
+    reads: &mut BTreeSet<Variable>,
+) -> Option<Vec<Variable>> {
+    let mut writes = Vec::new();
+    match effect {
+        Effect::X86WordArithmetic { op, bits, operand } if matches!(bits, 8 | 16) => {
+            let Value::Read { location } = operand else {
+                return None;
+            };
+            if match location.as_ref() {
+                Location::ComputedByte { .. } => true,
+                Location::Register { slice } => {
+                    u16::from(slice.bits) != *bits
+                        || slice.root_bits() != 16 && slice.root != crate::ir::X86_MEMORY_OPERAND
+                }
+                Location::Memory {
+                    bits: width,
+                    address,
+                } => *width != *bits || address.address_bits != 16,
+            } {
+                return None;
+            }
+            reads.insert(register("AX"));
+            writes.push(register("AX"));
+            if *bits == 16 {
+                if op.divide() {
+                    reads.insert(register("DX"));
+                }
+                writes.push(register("DX"));
+            }
+            writes.push(Variable::Flags);
+        }
+        Effect::X86WordString {
+            op,
+            element_bits,
+            repeat,
+            source_segment,
+        } if matches!(element_bits, 8 | 16)
+            && repeat.valid_for(*op)
+            && (op.reads_source_index() || *source_segment == crate::ir::X86WordSegment::Ds) =>
+        {
+            reads.insert(Variable::DirectionFlag);
+            reads.insert(Variable::Memory);
+            if op.reads_source_index() {
+                reads.extend([register(source_segment.root()), register("SI")]);
+                writes.push(register("SI"));
+            }
+            if op.reads_destination_index() {
+                reads.extend([register("ES"), register("DI")]);
+                writes.push(register("DI"));
+            }
+            if *repeat != X86Repeat::None {
+                reads.insert(register("CX"));
+                writes.push(register("CX"));
+            }
+            if *op == X86StringOp::Load {
+                if *element_bits == 8 || *repeat != X86Repeat::None {
+                    reads.insert(register("AX"));
+                }
+                writes.push(register("AX"));
+            } else if op.reads_accumulator() {
+                reads.insert(register("AX"));
+            }
+            if op.writes_memory() {
+                writes.push(Variable::Memory);
+            }
+            if op.compares() {
+                if *repeat != X86Repeat::None {
+                    reads.insert(Variable::Flags);
+                }
+                writes.push(Variable::Flags);
+            }
+        }
+        _ => return None,
+    }
+    Some(writes)
+}
+
 fn writes_from(mut variables: Vec<Variable>) -> Writes {
     match variables.len() {
         0 => Writes::None,
@@ -1486,6 +1682,7 @@ fn x86_core_access(
     remaining_nodes: &mut usize,
 ) -> Result<(), SsaIssue> {
     let width_matches = |location: &Location, bits: u16| match location {
+        Location::ComputedByte { .. } => false,
         Location::Register { slice } => u16::from(slice.bits) == bits,
         Location::Memory { bits: width, .. } => *width == bits,
     };
@@ -1558,7 +1755,7 @@ fn x86_core_access(
         Effect::X86CountBranch {
             counter, zero_flag, ..
         } => {
-            if counter.root != "rcx" || counter.low_bit != 0 || !matches!(counter.bits, 32 | 64) {
+            if !crate::ir::valid_x86_counter(counter) {
                 return Err(SsaIssue::SourceSchema);
             }
             access.reads.insert(register(&counter.root));
@@ -1610,6 +1807,21 @@ fn x86_core_access(
             access.writes = writes_from(writes);
         }
         Effect::X86System { op } => match op {
+            X86SystemOp::DosMachine(op) => {
+                let (reads, writes) = op.access();
+                access.reads.extend(reads);
+                access.writes = writes_from(writes);
+            }
+            X86SystemOp::DosInterrupt(int) => {
+                access
+                    .reads
+                    .extend(int.inputs().iter().copied().map(register));
+                access.reads.insert(Variable::Memory);
+                let mut writes: Vec<_> =
+                    crate::dos::CLOBBERS.iter().copied().map(register).collect();
+                writes.extend([Variable::Flags, Variable::Memory]);
+                access.writes = writes_from(writes);
+            }
             X86SystemOp::Cpuid => {
                 access.reads.insert(register("rax"));
                 access.reads.insert(register("rcx"));
@@ -1669,7 +1881,9 @@ fn register(root: &str) -> Variable {
 }
 
 fn address_reads(address: &EffectiveAddress, reads: &mut BTreeSet<Variable>) {
-    if let Some(segment) = &address.segment {
+    if let Some(root) = crate::dos::segment_register(address) {
+        reads.insert(register(root));
+    } else if let Some(segment) = &address.segment {
         reads.insert(Variable::SegmentBase {
             segment: segment.clone(),
         });
@@ -1681,7 +1895,9 @@ fn address_reads(address: &EffectiveAddress, reads: &mut BTreeSet<Variable>) {
 
 /// The variables `address_reads` collects, passed one at a time.
 fn address_reads_each<'a>(address: &'a EffectiveAddress, each: &mut impl FnMut(Read<'a>)) {
-    if let Some(segment) = &address.segment {
+    if let Some(root) = crate::dos::segment_register(address) {
+        each(Read::Root(root));
+    } else if let Some(segment) = &address.segment {
         each(Read::Variable(Variable::SegmentBase {
             segment: segment.clone(),
         }));
@@ -1709,6 +1925,7 @@ impl Read<'_> {
 
 fn location_variable(location: &Location, reads: &mut BTreeSet<Variable>) -> Variable {
     match location {
+        Location::ComputedByte { .. } => Variable::Memory,
         Location::Register { slice } => register(&slice.root),
         Location::Memory { address, .. } => {
             address_reads(address, reads);
@@ -1803,14 +2020,40 @@ fn value_reads_each<'a>(
         *remaining_nodes -= 1;
         match value {
             Value::Read { location } => match location.as_ref() {
+                Location::ComputedByte { address } => {
+                    pending.push(address);
+                    each(Read::Variable(Variable::Memory));
+                }
                 Location::Register { slice } => each(Read::Root(&slice.root)),
                 Location::Memory { address, .. } => {
                     address_reads_each(address, each);
                     each(Read::Variable(Variable::Memory));
                 }
             },
-            // IR schema 47, which the legacy SSA never reads.
+            // The return-register analysis uses this reader as well.
+            // Only revision 2's register-only integer lane operations enter here.
+            Value::Aarch64Intrinsic { op, operands }
+                if matches!(op, crate::ir::Aarch64IntrinsicOp::IntegerLanes { .. }) =>
+            {
+                if !op.valid_inputs(operands, &op.operand_bits()) {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                pending.extend(operands.iter());
+            }
+            // Other schema 47 operations remain native-only.
             Value::Aarch64Intrinsic { .. } => return Err(SsaIssue::SourceSchema),
+            Value::R5900Packed { op, operands } => {
+                if !op.valid_operands(operands) {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                pending.extend(operands.iter());
+            }
+            Value::R5900Vector { op, operands } => {
+                if !op.valid_operands(operands) {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                pending.extend(operands.iter());
+            }
             Value::ReadMemoryLanes {
                 address,
                 bits,
@@ -1837,7 +2080,7 @@ fn value_reads_each<'a>(
                 pending.extend([left.as_ref(), right.as_ref()]);
             }
             Value::MipsDivide { left, right, .. } => {
-                if direct_value_bits(left) != Some(32) || direct_value_bits(right) != Some(32) {
+                if !crate::ir::division_words(left, right) {
                     return Err(SsaIssue::SourceSchema);
                 }
                 pending.extend([left.as_ref(), right.as_ref()]);
@@ -1941,6 +2184,7 @@ pub(crate) fn direct_value_bits(value: &Value) -> Option<u16> {
     match value {
         Value::Constant { bits, .. } => Some(*bits),
         Value::Read { location } => match location.as_ref() {
+            Location::ComputedByte { .. } => Some(8),
             Location::Register { slice } => Some(u16::from(slice.bits)),
             Location::Memory { bits, .. } => Some(*bits),
         },

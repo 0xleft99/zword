@@ -409,7 +409,7 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     // Bit 60 stands over the graph's profile whichever layers lie below it.
     assert_eq!(
         *current_output.profile,
-        profile::with_outputs_025(verified.profile)
+        profile::with_revised_arm_outputs(verified.profile)
     );
     let earlier = pipeline::run_with(&saved_x12, &prior, &NoCallees);
     let unverified = pipeline::run_with(&saved_x12, &current, &NoCallees);
@@ -436,7 +436,7 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     );
     assert_eq!(
         *unverified.profile,
-        profile::with_outputs_025(before.profile)
+        profile::with_revised_arm_outputs(before.profile)
     );
     profile::assert_status_layer(earlier.profile, before.profile);
     assert_eq!(

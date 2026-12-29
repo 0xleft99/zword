@@ -34,7 +34,7 @@
 //! preserves, and a table whose recovery relies on such a register records
 //! that assumption in its evidence.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iced_x86::{
     Code, FlowControl, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
@@ -231,6 +231,7 @@ fn preserved(format: &str, index: usize) -> bool {
 pub(super) struct Facts {
     index: BlockIndex,
     entry: EntryStates,
+    leaf_calls: BTreeMap<u64, u16>,
     tracks_address_copies: bool,
     pe_profile: PeSwitchProfile,
     interior_call_paths: BTreeSet<u64>,
@@ -248,11 +249,47 @@ impl Facts {
         Self::compute_for(format, graph, prospero, pe_profile)
     }
 
+    /// Replayable without an image. A hoisted PE base must reach the load
+    /// on all paths, including loops and the paths from interior calls.
+    pub(super) fn pe_table_bases(graph: &FunctionGraph) -> Self {
+        Self::compute_for("pe", graph, true, PeSwitchProfile::Bounds)
+    }
+
     fn compute_for(
         format: &str,
         graph: &FunctionGraph,
         tracks_address_copies: bool,
         pe_profile: PeSwitchProfile,
+    ) -> Self {
+        Self::compute_with(
+            format,
+            graph,
+            tracks_address_copies,
+            pe_profile,
+            BTreeMap::new(),
+        )
+    }
+
+    pub(super) fn using_leaf_calls(image: &Image, graph: &FunctionGraph) -> Option<Self> {
+        let calls = leaf_calls(image, graph, None);
+        if calls.is_empty() {
+            return None;
+        }
+        Some(Self::compute_with(
+            "pe",
+            graph,
+            true,
+            PeSwitchProfile::Bounds,
+            calls,
+        ))
+    }
+
+    fn compute_with(
+        format: &str,
+        graph: &FunctionGraph,
+        tracks_address_copies: bool,
+        pe_profile: PeSwitchProfile,
+        leaf_calls: BTreeMap<u64, u16>,
     ) -> Self {
         let index = BlockIndex::new(&graph.blocks);
         // Only block starts are ever read; an entry that starts no block
@@ -281,12 +318,13 @@ impl Facts {
             let block = &graph.blocks[position];
             let mut state = *entry.get(slot).expect("a queued block has an entry state");
             for record in &block.instructions {
-                transfer(
+                along(
                     format,
                     record,
                     &mut state,
                     tracks_address_copies,
                     pe_profile,
+                    &leaf_calls,
                 );
             }
             for successor in &block.successors {
@@ -362,6 +400,7 @@ impl Facts {
         Self {
             index,
             entry,
+            leaf_calls,
             tracks_address_copies,
             pe_profile,
             interior_call_paths,
@@ -381,12 +420,13 @@ impl Facts {
         }
         let mut state = self.entry_at(block.start)?;
         for record in block.instructions.get(..end)? {
-            transfer(
+            along(
                 format,
                 record,
                 &mut state,
                 self.tracks_address_copies,
                 self.pe_profile,
+                &self.leaf_calls,
             );
         }
         Some(state)
@@ -406,6 +446,129 @@ impl Facts {
             Fact::Address { address, assumed } => Some((address, assumed)),
             _ => None,
         }
+    }
+}
+
+// Try a direct callee only when a volatile register actually receives
+// a RIP-relative address before the call. A direct leaf proof is about
+// that callee, never about all calls using the same ABI.
+fn leaf_calls(
+    image: &Image,
+    graph: &FunctionGraph,
+    bases: Option<&BTreeSet<u64>>,
+) -> BTreeMap<u64, u16> {
+    // Discover nearby LEAs before the data-flow pass. A recovered case
+    // may split a block immediately after an LEA. Proximity only budgets
+    // the callee queries, the reaching fact is still required at the call.
+    let addresses: BTreeMap<_, _> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter_map(decode_any)
+        .filter(|i| i.code() == Code::Lea_r64_m && i.memory_base() == Register::RIP)
+        .filter(|i| bases.is_none_or(|set| set.contains(&i.ip_rel_memory_address())))
+        .filter_map(|i| Some((i.ip(), gpr(i.op0_register())?)))
+        .filter(|&(_, index)| !preserved("pe", index) && index != 0)
+        .collect();
+    if addresses.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut proofs = BTreeMap::new();
+    let mut calls = BTreeMap::new();
+    for block in &graph.blocks {
+        for call in &block.instructions {
+            if call.flow != "call" || call.go_call.is_some() || calls.len() >= 32 {
+                continue;
+            }
+            let Some(insn) = super::decode(call).filter(|i| i.code() == Code::Call_rel32_64) else {
+                continue;
+            };
+            let target = insn.near_branch_target();
+            if target == graph.entry || (proofs.len() >= 4 && !proofs.contains_key(&target)) {
+                continue;
+            }
+            let candidates = addresses
+                .range(call.address.saturating_sub(96)..call.address)
+                .fold(0u16, |mask, (_, &i)| mask | (1 << i));
+            if candidates == 0 {
+                continue;
+            }
+            let kept = proofs.entry(target).or_insert_with(|| {
+                crate::callee_effects::pe_table_leaf::prove(image, target).map_or(0, |summary| {
+                    REGISTER_NAMES
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, name)| summary.kept.contains(name))
+                        .fold(0u16, |mask, (i, _)| mask | (1 << i))
+                })
+            });
+            if *kept & candidates != 0 {
+                calls.insert(call.address, *kept & candidates);
+            }
+        }
+    }
+    calls
+}
+
+/// A local proof used in dispatch recovery must also reach the lift.
+/// Keep just the base registers for tables actually present. Substituting
+/// every preserved volatile at every call can make a byte argument
+/// incorporate an unrelated previous value of its high bits.
+pub(crate) fn remap_call_bases(
+    image: &Image,
+    graph: &FunctionGraph,
+) -> BTreeMap<u64, Vec<&'static str>> {
+    let mut bases = BTreeSet::new();
+    let instructions = || graph.blocks.iter().flat_map(|b| &b.instructions);
+    for t in instructions().filter_map(|r| r.jump_table.as_deref()) {
+        if let Some(map) = &t.index_remap {
+            bases.extend([t.table_address, map.address]);
+            bases.extend(t.target_base);
+        }
+    }
+    if bases.is_empty() {
+        return BTreeMap::new();
+    }
+    let calls = leaf_calls(image, graph, Some(&bases));
+    let mut by_target = BTreeMap::new();
+    for r in instructions() {
+        let Some(mask) = calls.get(&r.address) else {
+            continue;
+        };
+        let Some(i) = super::decode(r) else { continue };
+        let entry: &mut Vec<&'static str> = by_target.entry(i.near_branch_target()).or_default();
+        for (pos, root) in REGISTER_NAMES.into_iter().enumerate() {
+            if mask & (1 << pos) != 0 && !entry.contains(&root) {
+                entry.push(root);
+            }
+        }
+    }
+    by_target
+}
+
+// Restore only fully proved address facts. A narrower selector, a call
+// result, an overwritten LEA or a different register cannot cross a call
+// on the strength of a leaf summary for the table base.
+fn along(
+    format: &str,
+    record: &InstructionRecord,
+    state: &mut State,
+    copies: bool,
+    profile: PeSwitchProfile,
+    calls: &BTreeMap<u64, u16>,
+) {
+    if record.flow == "call"
+        && let Some(&mask) = calls.get(&record.address)
+    {
+        let before = *state;
+        transfer(format, record, state, copies, profile);
+        for (i, old) in before.into_iter().enumerate() {
+            if mask & (1 << i) != 0 && matches!(old, Fact::Address { .. }) {
+                state[i] = old;
+            }
+        }
+    } else {
+        transfer(format, record, state, copies, profile);
     }
 }
 
@@ -567,6 +730,251 @@ enum Abstract {
     },
 }
 
+// A remap loop can enter after a short prologue. A stack reload or
+// RIP-relative base is allowed only if the guarded selector is intact.
+// These instructions remain on their original edge in SSA and output.
+fn prologue_successor<'g>(
+    graph: &'g FunctionGraph,
+    block: &crate::analysis::Block,
+    selector: Register,
+) -> Option<&'g crate::analysis::Block> {
+    if !(1..=4).contains(&block.instructions.len()) {
+        return None;
+    }
+    let mut next = block.start;
+    for record in &block.instructions {
+        if record.address != next || record.flow != "next" {
+            return None;
+        }
+        let insn = decode_any(record)?;
+        if insn.flow_control() != FlowControl::Next
+            || record.successors.as_slice() != [insn.next_ip()]
+        {
+            return None;
+        }
+        if insn.mnemonic() != iced_x86::Mnemonic::Nop {
+            if !plain(record)
+                || insn.op0_kind() != OpKind::Register
+                || insn.op1_kind() != OpKind::Memory
+                || insn.segment_prefix() != Register::None
+                || insn.memory_index() != Register::None
+                || insn.op0_register().full_register() == selector.full_register()
+                || matches!(
+                    insn.op0_register().full_register(),
+                    Register::RSP | Register::RBP
+                )
+            {
+                return None;
+            }
+            match insn.code() {
+                Code::Lea_r64_m if insn.memory_base() == Register::RIP => {}
+                Code::Mov_r32_rm32 | Code::Mov_r64_rm64
+                    if matches!(insn.memory_base(), Register::RSP | Register::RBP) => {}
+                _ => return None,
+            }
+        }
+        next = insn.next_ip();
+    }
+    if block.successors.as_slice() != [next] {
+        return None;
+    }
+    graph.blocks.iter().find(|b| b.start == next)
+}
+
+/// The same unsigned comparison runs on both incoming paths. The
+/// two out-of-range paths can differ for a direct relative table. Keep
+/// both branches in the emitted control flow. For a remapped table,
+/// require the same default and allow a short, verified entry block.
+pub(crate) fn shared_entry(
+    graph: &FunctionGraph,
+    evidence: &super::JumpTableEvidence,
+) -> Option<(u64, u64)> {
+    let alternate = evidence.alternate_guard_address?;
+    let tail = |at| {
+        graph
+            .blocks
+            .iter()
+            .find(|b| b.instructions.last().is_some_and(|r| r.address == at))
+    };
+    let first = tail(evidence.guard_address)?;
+    let other_way = tail(alternate)?;
+    let [.., cmp, primary] = first.instructions.as_slice() else {
+        return None;
+    };
+    let [.., other, secondary] = other_way.instructions.as_slice() else {
+        return None;
+    };
+    let main = decode_any(primary)?;
+    let second = decode_any(secondary)?;
+    let selector = decode_any(cmp)?;
+    if !matches!(main.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
+        || !matches!(second.code(), Code::Jbe_rel8_64 | Code::Jbe_rel32_64)
+        || cmp.bytes != other.bytes
+        || !plain(cmp)
+        || selector.mnemonic() != iced_x86::Mnemonic::Cmp
+        || selector.op0_kind() != OpKind::Register
+        || selector.next_ip() != main.ip()
+        || decode_any(other)?.next_ip() != second.ip()
+        || guarded_count(&selector)? as usize != evidence.entries.len()
+        || evidence.default_address != Some(main.near_branch_target())
+        || (evidence.index_remap.is_some() && second.next_ip() != main.near_branch_target())
+        || !plain(primary)
+        || !plain(secondary)
+        || !matches!(selector.op0_register().size(), 1 | 2 | 4 | 8)
+        || evidence.selector != format!("{:?}", selector.op0_register()).to_ascii_lowercase()
+        || ![first, other_way]
+            .into_iter()
+            .zip([main, second])
+            .all(|(block, branch)| {
+                branch.near_branch_target() != branch.next_ip()
+                    && block.successors.len() == 2
+                    && block.successors.contains(&branch.near_branch_target())
+                    && block.successors.contains(&branch.next_ip())
+            })
+    {
+        return None;
+    }
+    let target = second.near_branch_target();
+    if main.next_ip() != target {
+        evidence.index_remap.as_ref()?;
+        let padding = graph.blocks.iter().find(|b| b.start == main.next_ip())?;
+        if prologue_successor(graph, padding, selector.op0_register())?.start != target {
+            return None;
+        }
+    }
+    Some((alternate, target))
+}
+
+/// A previously unseen case may loop back with a second bounds check.
+/// Recompute all pointer and extension facts on the expanded graph and
+/// read the two arrays again. The new guard cannot change any table row.
+pub(crate) fn shared_pe_dispatch(
+    image: &Image,
+    graph: &FunctionGraph,
+    table: &Dispatch,
+    forms: super::DispatchForms,
+) -> Option<Dispatch> {
+    let evidence = &table.evidence;
+    if !forms.pe_x64_current
+        || image.info.format != "pe"
+        || (evidence.index_remap.is_none() && evidence.encoding != "x86_64_rip_relative_i32")
+        || evidence.alternate_guard_address.is_some()
+        || evidence.selector_proof.is_some()
+        || !graph.blocks.iter().any(|b| {
+            b.instructions.last().is_some_and(|r| {
+                r.address != evidence.guard_address
+                    && !(table.protected_start..=table.jump_address).contains(&r.address)
+                    && r.successors
+                        .iter()
+                        .any(|&dest| evidence.guard_address < dest && dest <= table.jump_address)
+            })
+        })
+    {
+        return None;
+    }
+    let main = graph.blocks.iter().find(|b| {
+        b.instructions
+            .last()
+            .is_some_and(|r| r.address == evidence.guard_address)
+    })?;
+    let profile = PeSwitchProfile::Bounds;
+    let facts = Facts::compute(image, graph, false, profile);
+    let recovered = infer(image, graph, &facts, main, false, profile, forms)?;
+    let other = &recovered.evidence;
+    if recovered.jump_address != table.jump_address
+        || recovered.compare_address != table.compare_address
+        || recovered.protected_start != table.protected_start
+        || other.encoding != evidence.encoding
+        || other.guard_address != evidence.guard_address
+        || other.default_address != evidence.default_address
+        || other.table_address != evidence.table_address
+        || other.target_base != evidence.target_base
+        || other.index_remap != evidence.index_remap
+        || other.entries != evidence.entries
+        || other.selector != evidence.selector
+    {
+        return None;
+    }
+    shared_entry(graph, other)?;
+    Some(recovered)
+}
+
+/// A fallthrough reached by testing an unsigned register against an
+/// immediate. JA admits the limit itself and JAE excludes it. A scheduler
+/// can move an unrelated load, register copy or stack spill between the
+/// comparison and its branch. Keep every such effect in the actual block.
+/// This proof is deliberately unavailable for memory selectors, reentry
+/// guards and legacy graphs.
+fn scheduled_pe_guard<'a>(
+    before: &'a [InstructionRecord],
+    branch: &Instruction,
+) -> Option<(&'a InstructionRecord, u64)> {
+    use iced_x86::Mnemonic;
+    let exclusive = match branch.code() {
+        Code::Jae_rel8_64 | Code::Jae_rel32_64 => true,
+        Code::Ja_rel8_64 | Code::Ja_rel32_64 => false,
+        _ => return None,
+    };
+    let mut at = branch.ip();
+    let mut written = 0u16;
+    for (gap, record) in before.iter().rev().take(4).enumerate() {
+        let i = decode_any(record)?;
+        if record.flow != "next"
+            || i.next_ip() != at
+            || !plain(record)
+            || i.flow_control() != FlowControl::Next
+        {
+            return None;
+        }
+        at = i.ip();
+        if i.mnemonic() == Mnemonic::Cmp {
+            if (!exclusive && gap == 0)
+                || i.op0_kind() != OpKind::Register
+                || written & (1 << gpr(i.op0_register())?) != 0
+            {
+                return None;
+            }
+            let limit = guard_limit(&i)?;
+            let count = if exclusive {
+                limit
+            } else {
+                limit.checked_add(1)?
+            };
+            return (1..=MAX_ENTRIES)
+                .contains(&count)
+                .then_some((record, count));
+        }
+        // Use an allowlist as well as checking the flags. In particular a
+        // call and a conditional move can have hidden dependencies.
+        if i.rflags_modified() != 0 || i.rflags_read() != 0 {
+            return None;
+        }
+        match i.code() {
+            Code::Mov_r64_rm64
+            | Code::Mov_r32_rm32
+            | Code::Mov_rm64_r64
+            | Code::Mov_rm32_r32
+            | Code::Mov_r64_imm64
+            | Code::Mov_r32_imm32
+            | Code::Mov_rm64_imm32
+            | Code::Mov_rm32_imm32
+            | Code::Lea_r64_m
+            | Code::Lea_r32_m
+            | Code::Movzx_r32_rm8
+            | Code::Movzx_r32_rm16
+            | Code::Movsxd_r64_rm32 => match i.op0_kind() {
+                OpKind::Register => written |= 1 << gpr(i.op0_register())?,
+                OpKind::Memory
+                    if matches!(i.memory_base(), Register::RSP | Register::RBP)
+                        && i.memory_index() == Register::None => {}
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub(super) fn infer(
     image: &Image,
     graph: &FunctionGraph,
@@ -574,14 +982,26 @@ pub(super) fn infer(
     block: &crate::analysis::Block,
     prospero: bool,
     pe_profile: PeSwitchProfile,
-    unoptimized: bool,
+    forms: super::DispatchForms,
 ) -> Option<Dispatch> {
+    let unoptimized = forms.unoptimized;
     let format = image.info.format.as_str();
     let [.., compare_record, branch_record] = block.instructions.as_slice() else {
         return None;
     };
-    let compare = decode_any(compare_record)?;
     let branch = decode_any(branch_record)?;
+    let extended = (forms.pe_x64_current
+        && format == "pe"
+        && pe_profile == PeSwitchProfile::Bounds
+        && matches!(
+            branch.code(),
+            Code::Jae_rel8_64 | Code::Jae_rel32_64 | Code::Ja_rel8_64 | Code::Ja_rel32_64
+        )
+        && plain(branch_record))
+    .then(|| scheduled_pe_guard(&block.instructions[..block.instructions.len() - 1], &branch))
+    .flatten();
+    let compare_record = extended.map_or(compare_record, |(r, _)| r);
+    let compare = decode_any(compare_record)?;
     // Clang without optimization tests `sub r32, imm` and keeps the
     // selector in a frame slot for the dispatch (`spilled_selector`).
     let subtracted = unoptimized
@@ -595,8 +1015,9 @@ pub(super) fn infer(
                 | Code::Sub_RAX_imm32
         )
         && compare.op0_kind() == OpKind::Register;
-    if !matches!(branch.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
-        || compare.next_ip() != branch.ip()
+    if (extended.is_none()
+        && (!matches!(branch.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
+            || compare.next_ip() != branch.ip()))
         || (compare.mnemonic() != iced_x86::Mnemonic::Cmp && !subtracted)
         || !plain(compare_record)
     {
@@ -608,7 +1029,9 @@ pub(super) fn infer(
     } else {
         None
     };
-    let immediate_count = guarded_count(&compare);
+    let immediate_count = extended
+        .map(|(_, count)| count)
+        .or_else(|| guarded_count(&compare));
     if immediate_count.is_none()
         && (pe_profile != PeSwitchProfile::Bounds
             || !matches!(compare.code(), Code::Cmp_rm32_r32 | Code::Cmp_r32_rm32)
@@ -641,6 +1064,26 @@ pub(super) fn infer(
         .blocks
         .iter()
         .find(|candidate| candidate.start == fallthrough)?;
+    // A loop backedge can enter after alignment padding. Only a
+    // register compared to an immediate can share the dispatch here:
+    // memory and register bounds would need their own reaching proofs.
+    let shared = forms.pe_x64_current
+        && extended.is_none()
+        && format == "pe"
+        && pe_profile == PeSwitchProfile::Bounds
+        && !subtracted
+        && immediate_count.is_some()
+        && matches!(selector, Selector::Register { .. });
+    let first_way = dispatch;
+    let padding = shared
+        .then(|| prologue_successor(graph, dispatch, compare.op0_register()))
+        .flatten();
+    let primary = if padding.is_some() {
+        dispatch.start
+    } else {
+        block.start
+    };
+    let dispatch = padding.unwrap_or(dispatch);
     let max_instructions = if prospero {
         MAX_PROSPERO_DISPATCH_INSTRUCTIONS
     } else {
@@ -676,15 +1119,37 @@ pub(super) fn infer(
         }
         None => return None,
     };
-    let mut state = facts.at(format, block, block.instructions.len() - 2)?;
+    // A scheduled write can replace a table base. Use the facts just
+    // before the branch in this case, not those before the comparison.
+    let tail = if extended.is_some() { 1 } else { 2 };
+    let mut state = if padding.is_some() {
+        facts.at(format, first_way, first_way.instructions.len())?
+    } else {
+        facts.at(format, block, block.instructions.len() - tail)?
+    };
     let mut assumptions = Vec::new();
     let mut alternate_guard_address = None;
-    if prospero {
-        // Clang can duplicate the compare, with JA leaving the dispatch and
+    let shared = shared
+        && (padding.is_some()
+            || graph.blocks.iter().any(|other| {
+                other.start != primary
+                    && other.successors.contains(&dispatch.start)
+                    && other
+                        .instructions
+                        .last()
+                        .and_then(decode_any)
+                        .is_some_and(|i| {
+                            matches!(i.code(), Code::Jbe_rel8_64 | Code::Jbe_rel32_64)
+                                && i.near_branch_target() == dispatch.start
+                                && i.next_ip() != dispatch.start
+                        })
+            }));
+    if prospero || shared {
+        // Compilers can duplicate the compare, with JA leaving the dispatch and
         // JBE entering it. The two admitted paths must agree on the incoming
         // register facts used to evaluate the same table.
         for predecessor in graph.blocks.iter().filter(|candidate| {
-            candidate.start != block.start && candidate.successors.contains(&fallthrough)
+            candidate.start != primary && candidate.successors.contains(&dispatch.start)
         }) {
             let [.., other_compare, other_branch] = predecessor.instructions.as_slice() else {
                 return None;
@@ -697,8 +1162,9 @@ pub(super) fn infer(
                     .checked_add(u64::from(other_compare.size))
                     != Some(other_jump.ip())
                 || !matches!(other_jump.code(), Code::Jbe_rel8_64 | Code::Jbe_rel32_64)
-                || other_jump.near_branch_target() != fallthrough
-                || other_jump.next_ip() != default_address
+                || other_jump.near_branch_target() != dispatch.start
+                || other_jump.next_ip() == dispatch.start
+                || (prospero && other_jump.next_ip() != default_address)
             {
                 return None;
             }
@@ -708,6 +1174,9 @@ pub(super) fn infer(
             }
             alternate_guard_address = Some(other_jump.ip());
         }
+    }
+    if padding.is_some() && alternate_guard_address.is_none() {
+        return None;
     }
     let mut registers = [Abstract::Unknown; 16];
     for (index, fact) in state.iter().enumerate() {
@@ -760,19 +1229,38 @@ pub(super) fn infer(
         let source = spill.as_ref().unwrap_or(&compare);
         // The unoptimized forms are tried only where the others find no
         // table, so that every table they find is found as before.
+        let mode =
+            if forms.pe_x64_current && format == "pe" && pe_profile == PeSwitchProfile::Bounds {
+                Evaluation::PeCurrent
+            } else {
+                Evaluation::Normal
+            };
         evaluate_dispatch(
-            dispatch, source, selector, count, registers, pe_profile, false,
+            dispatch, source, selector, count, registers, pe_profile, mode,
         )
         .or_else(|| {
             unoptimized
                 .then(|| {
                     evaluate_dispatch(
-                        dispatch, source, selector, count, registers, pe_profile, true,
+                        dispatch,
+                        source,
+                        selector,
+                        count,
+                        registers,
+                        pe_profile,
+                        Evaluation::Unoptimized,
                     )
                 })
                 .flatten()
         })?
     };
+    if shared
+        && alternate_guard_address.is_some()
+        && remap_address.is_none()
+        && (padding.is_some() || !(signed && row_bytes == 4 && base == Some(table_address)))
+    {
+        return None;
+    }
     let dispatch_end = jump.next_ip();
     let guarded_start = compare.ip();
     let valid_destination = |address: u64| {
@@ -1049,7 +1537,7 @@ fn masked_dispatch(
         count,
         registers,
         pe_profile,
-        false,
+        Evaluation::Normal,
     )?;
     if remap_address.is_some() || table_address % u64::from(row_bytes) != 0 {
         return None;
@@ -1229,8 +1717,8 @@ fn spilled_selector(before: &[InstructionRecord], register: Register) -> Option<
     None
 }
 
-fn guarded_count(compare: &Instruction) -> Option<u64> {
-    let limit = match compare.op1_kind() {
+fn guard_limit(compare: &Instruction) -> Option<u64> {
+    Some(match compare.op1_kind() {
         OpKind::Immediate8 => u64::from(compare.immediate8()),
         OpKind::Immediate16 => u64::from(compare.immediate16()),
         OpKind::Immediate32 => u64::from(compare.immediate32()),
@@ -1239,8 +1727,13 @@ fn guarded_count(compare: &Instruction) -> Option<u64> {
         OpKind::Immediate8to64 => compare.immediate8to64() as u64,
         OpKind::Immediate32to64 => compare.immediate32to64() as u64,
         _ => return None,
-    };
-    limit.checked_add(1).filter(|count| *count <= MAX_ENTRIES)
+    })
+}
+
+fn guarded_count(compare: &Instruction) -> Option<u64> {
+    guard_limit(compare)?
+        .checked_add(1)
+        .filter(|count| *count <= MAX_ENTRIES)
 }
 
 struct EvaluatedDispatch {
@@ -1252,6 +1745,13 @@ struct EvaluatedDispatch {
     remap_address: Option<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Evaluation {
+    Normal,
+    PeCurrent,
+    Unoptimized,
+}
+
 fn evaluate_dispatch(
     dispatch: &crate::analysis::Block,
     compare: &Instruction,
@@ -1259,7 +1759,7 @@ fn evaluate_dispatch(
     count: u64,
     registers: [Abstract; 16],
     pe_profile: PeSwitchProfile,
-    unoptimized: bool,
+    mode: Evaluation,
 ) -> Option<EvaluatedDispatch> {
     evaluate_records(
         dispatch.start,
@@ -1269,7 +1769,7 @@ fn evaluate_dispatch(
         count,
         registers,
         pe_profile,
-        unoptimized,
+        mode,
     )
 }
 
@@ -1284,8 +1784,9 @@ fn evaluate_records(
     count: u64,
     mut registers: [Abstract; 16],
     pe_profile: PeSwitchProfile,
-    unoptimized: bool,
+    mode: Evaluation,
 ) -> Option<EvaluatedDispatch> {
+    let unoptimized = mode == Evaluation::Unoptimized;
     let mut expected = start;
     let [setup @ .., jump_record] = records else {
         return None;
@@ -1294,7 +1795,7 @@ fn evaluate_records(
         if record.address != expected {
             return None;
         }
-        let instruction = decode_any(record)?;
+        let mut instruction = decode_any(record)?;
         expected = instruction.next_ip();
         if instruction.flow_control() != FlowControl::Next {
             return None;
@@ -1308,6 +1809,25 @@ fn evaluate_records(
         }
         if !plain(record) {
             return None;
+        }
+        // At scale one the two addends of a byte remap are interchangeable.
+        // Only canonicalize a full-width, proved constant plus a proved
+        // unsigned selector. The row reader still checks segment and scale.
+        if mode == Evaluation::PeCurrent
+            && instruction.code() == Code::Movzx_r32_rm8
+            && instruction.op1_kind() == OpKind::Memory
+            && instruction.memory_index_scale() == 1
+            && instruction.memory_base().size() == 8
+            && instruction.memory_index().size() == 8
+            && matches!(registers[gpr(instruction.memory_base())?], Abstract::Index)
+            && matches!(
+                registers[gpr(instruction.memory_index())?],
+                Abstract::Constant(_)
+            )
+        {
+            let guarded = instruction.memory_base();
+            instruction.set_memory_base(instruction.memory_index());
+            instruction.set_memory_index(guarded);
         }
         step(
             &instruction,
@@ -1442,7 +1962,7 @@ pub(super) fn replay_from_guard(graph: &FunctionGraph, table: &Dispatch) -> Opti
         } else {
             PeSwitchProfile::Original
         },
-        false,
+        Evaluation::Normal,
     )?;
     (jump.ip() == table.jump_address
         && address == table.evidence.table_address
@@ -1462,7 +1982,7 @@ const REGISTER_NAMES: [&str; 16] = [
     "r14", "r15",
 ];
 
-fn register_is_high_byte(register: Register) -> bool {
+pub(super) fn register_is_high_byte(register: Register) -> bool {
     matches!(
         register,
         Register::AH | Register::BH | Register::CH | Register::DH
@@ -2181,7 +2701,11 @@ mod tests {
                 5,
                 [Abstract::Unknown; 16],
                 PeSwitchProfile::Original,
-                unoptimized,
+                if unoptimized {
+                    Evaluation::Unoptimized
+                } else {
+                    Evaluation::Normal
+                },
             )
         };
         assert!(evaluate(false).is_none());
@@ -2202,7 +2726,7 @@ mod tests {
                 5,
                 [Abstract::Unknown; 16],
                 PeSwitchProfile::Original,
-                true,
+                Evaluation::Unoptimized,
             )
             .is_none()
         );
@@ -2230,7 +2754,11 @@ mod tests {
                 8,
                 [Abstract::Unknown; 16],
                 PeSwitchProfile::Original,
-                unoptimized,
+                if unoptimized {
+                    Evaluation::Unoptimized
+                } else {
+                    Evaluation::Normal
+                },
             )
         };
         assert!(evaluate(&block, false).is_none());
@@ -2310,7 +2838,7 @@ mod tests {
             8,
             [Abstract::Unknown; 16],
             PeSwitchProfile::Original,
-            true,
+            Evaluation::Unoptimized,
         )
         .expect("the reloaded selector indexes the table");
         assert_eq!(dispatch.table_address, 0x201c);
@@ -2336,7 +2864,15 @@ mod tests {
         registers[8] = Abstract::Index;
         registers[10] = Abstract::Constant(0x180000000);
         let evaluate = |block: &Block, profile| {
-            evaluate_dispatch(block, &compare, selector, 16, registers, profile, false)
+            evaluate_dispatch(
+                block,
+                &compare,
+                selector,
+                16,
+                registers,
+                profile,
+                Evaluation::Normal,
+            )
         };
         assert!(evaluate(&block, PeSwitchProfile::Remapped).is_none());
         let dispatch = evaluate(&block, PeSwitchProfile::Bounds).unwrap();
@@ -2458,3 +2994,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "jump_table_general_shared_tests.rs"]
+mod shared_tests;

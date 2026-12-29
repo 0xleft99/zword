@@ -255,7 +255,10 @@ fn selector_references_at_the_declared_maximum() {
     section.size = 0x7fff_ffff_ffff_fff8;
     let ((rows, total), peak) =
         peak_of(|| dyld_objc::selector_references(&files, &layout, 0, 1).unwrap());
-    assert_eq!(total, 0x0fff_ffff_ffff_ffff);
+    // The file declares 2^60 - 1 slots. The public page count saturates
+    // at the host's usize limit while the page still contains one row.
+    let declared = 0x0fff_ffff_ffff_ffff_u64;
+    assert_eq!(total as u64, declared.min(usize::MAX as u64));
     assert_eq!(rows.len(), 1);
     assert!(peak < 2 * MIB);
     let _ = std::fs::remove_dir_all(dir);
@@ -371,4 +374,56 @@ fn slide_chain_delta_near_the_address_space_leaves_the_page() {
             .any(|problem| problem.contains("leaves the page") || problem.contains("delta mask")),
         "{problems:?}"
     );
+}
+
+/// The same class and two 4-KiB selectors may appear through many list
+/// aliases. Charge the expanded labels before handing them to the symbol
+/// table, whose own deduplication and memory limits are applied later.
+#[test]
+fn shared_selectors_have_a_budget_before_symbol_insertion() {
+    let dir = scratch("long-selectors");
+    let mut built = build(&Spec::new(Arch::Arm64, Slide::V2));
+    let main = &mut built.files[0].1;
+    let start = (SELECTORS - B) as usize;
+    main[start..start + 4095].fill(b's');
+    main[start + 4095] = 0;
+    let slots = T1 + 0x2000;
+    let at = (slots - B) as usize;
+    for slot in main[at..at + 2048].chunks_exact_mut(8) {
+        slot.copy_from_slice(&CLASS.to_le_bytes());
+    }
+    let path = built.write(&dir, "cache");
+    {
+        let files = DyldFiles::open(&path).unwrap();
+        let mut layout = (*files.layout(1).unwrap()).clone();
+        let mut entry = layout
+            .sections
+            .iter()
+            .find(|s| s.name == "__objc_classlist")
+            .unwrap()
+            .clone();
+        layout.sections.retain(|s| s.name != "__objc_classlist");
+        entry.address = slots;
+        entry.size = 2048;
+        layout.sections.extend(std::iter::repeat_n(entry, 48));
+        let ((names, issue), peak) =
+            peak_of(|| dyld_objc::method_names(&files, &layout, 1 << 20).unwrap());
+        let text = names.iter().map(|(_, s)| s.len()).sum::<usize>();
+        eprintln!(
+            "{} names, {text} bytes, peak {peak}, {issue:?}",
+            names.len()
+        );
+        assert!(!names.is_empty());
+        assert_eq!(names[0].0, METHOD);
+        assert!(names[0].1.starts_with("-[FooClass sss"));
+        assert!(text <= zword::objc::MAX_TOTAL_TEXT_BYTES);
+        assert!(
+            issue
+                .as_deref()
+                .is_some_and(|v| v.contains("method name bytes")),
+            "{issue:?}"
+        );
+        assert!(peak < 72 * MIB, "shared selector expansion reached {peak}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -131,6 +131,7 @@ impl Machine {
 
     fn read(&self, location: &Location) -> u64 {
         match location {
+            Location::ComputedByte { .. } => panic!("unexpected computed byte in x86 fixture"),
             Location::Register { slice } => {
                 assert!(!self.undefined.contains(slice.root.as_str()));
                 (self.register(&slice.root) >> slice.low_bit) & mask(u16::from(slice.bits))
@@ -166,6 +167,7 @@ impl Machine {
     fn width(value: &Value) -> u16 {
         match value {
             Value::Read { location } => match location.as_ref() {
+                Location::ComputedByte { .. } => panic!("unexpected computed byte in x86 fixture"),
                 Location::Register { slice } => u16::from(slice.bits),
                 Location::Memory { bits, .. } => *bits,
             },
@@ -238,6 +240,7 @@ impl Machine {
 
     fn write(&self, after: &mut Machine, destination: &Location, value: u64, zero_upper: bool) {
         match destination {
+            Location::ComputedByte { .. } => panic!("unexpected computed byte in x86 fixture"),
             Location::Register { slice } => {
                 let bits = u16::from(slice.bits);
                 let field = mask(bits) << slice.low_bit;
@@ -413,6 +416,9 @@ impl Machine {
                     self.update(after, destination, old);
                 } else if count > width {
                     match destination {
+                        Location::ComputedByte { .. } => {
+                            panic!("unexpected computed byte in x86 fixture")
+                        }
                         Location::Register { slice } => {
                             after.undefined.insert(slice.root.as_str().to_owned());
                         }
@@ -613,6 +619,37 @@ impl Machine {
             FlagRule::X86Add => self.add(left, right, false, bits),
             FlagRule::X86Subtract => self.subtract(left, right, false, bits),
             FlagRule::X86AddCarry => self.add(left, right, carry(), bits),
+            FlagRule::X86StringIndex => {
+                let f = (left | right) >> 32;
+                Flags {
+                    cf: Some(f & 1 != 0),
+                    zf: Some(f & 64 != 0),
+                    af: Some(false),
+                    pf: Some(false),
+                    sf: Some(f & 128 != 0),
+                    of: Some(f & 2048 != 0),
+                    df: self.flags.df,
+                }
+            }
+            FlagRule::X86PackedTest => Flags {
+                cf: Some((left | right) & 2 == 0),
+                zf: Some((left | right) & 1 == 0),
+                af: Some(false),
+                pf: Some(false),
+                sf: Some(false),
+                of: Some(false),
+                df: self.flags.df,
+            },
+            FlagRule::X86Adcx => Flags {
+                cf: self.add(left, right, carry(), bits).cf,
+                ..self.flags
+            },
+            FlagRule::X86Adox => Flags {
+                of: self
+                    .add(left, right, self.flags.of.expect("defined overflow"), bits)
+                    .cf,
+                ..self.flags
+            },
             FlagRule::X86SubtractBorrow => self.subtract(left, right, carry(), bits),
             FlagRule::X86Increment => Flags {
                 cf: self.flags.cf,

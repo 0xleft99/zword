@@ -96,6 +96,8 @@ pub struct Options {
     pub conditions: bool,
     /// Signed A64 comparisons recovered from addition with a known operand.
     pub aarch64_signed_add: bool,
+    /// Signed x86 arithmetic with one known operand, including OF.
+    pub x64_boundaries: bool,
     /// Recover addition hidden by mixed Boolean-arithmetic.
     pub mba_add: bool,
     /// Recover addition from XOR and a shifted carry.
@@ -119,6 +121,7 @@ impl Default for Options {
             constants: true,
             conditions: true,
             aarch64_signed_add: false,
+            x64_boundaries: false,
             mba_add: false,
             mba_carry_add: false,
             arm_predicated_selects: false,
@@ -333,7 +336,7 @@ fn kind_index(kind: Kind) -> usize {
 type RuleBuckets = [Vec<&'static Rule>; rules::KIND_COUNT];
 
 fn rule_buckets(options: &Options) -> &'static RuleBuckets {
-    static BUCKETS: [OnceLock<RuleBuckets>; 192] = [const { OnceLock::new() }; 192];
+    static BUCKETS: [OnceLock<RuleBuckets>; 384] = [const { OnceLock::new() }; 384];
     let conditions = options.conditions;
     let signed_add = conditions && options.aarch64_signed_add;
     let index = usize::from(conditions)
@@ -343,12 +346,15 @@ fn rule_buckets(options: &Options) -> &'static RuleBuckets {
         + 12 * usize::from(options.arm_predicated_selects)
         + 24 * usize::from(options.arm_subtract_zero_selects)
         + 48 * usize::from(options.opposite_selects)
-        + 96 * usize::from(options.low_part_operations);
+        + 96 * usize::from(options.low_part_operations)
+        + 192 * usize::from(conditions && options.x64_boundaries);
     BUCKETS[index].get_or_init(|| {
         let mut buckets = std::array::from_fn(|_| Vec::new());
         for rule in RULES {
             if (!rule.condition || conditions)
                 && (rule.id != rules::COND_AARCH64_SIGNED_ADD || signed_add)
+                && (options.x64_boundaries
+                    || !matches!(rule.id, rules::COND_X64_BOUNDARY | rules::FLAG_X64_OVERFLOW))
                 && (rule.id != rules::MBA_ADD || options.mba_add)
                 && (rule.id != rules::MBA_CARRY_ADD || options.mba_carry_add)
                 && (rule.id != rules::INSERT_LOW_OPERATION || options.low_part_operations)

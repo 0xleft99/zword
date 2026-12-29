@@ -33,6 +33,54 @@ use crate::ssa::Variable;
 /// loops settle in a few.
 const MAX_ROUNDS: usize = 64;
 
+/// A scalar EE result is an extract of the low 64 bits of V0. When
+/// the extract is the join's only reader, move it onto the incoming
+/// writes. This avoids both an artificial dependency on the old V0
+/// and 128-bit temporaries for 64-bit values. An MMI input, a full GPR
+/// read elsewhere, or even one path keeping V0 prevents the rewrite.
+pub(super) fn ee_scalar_joins(function: &mut Function) {
+    let mut changed = false;
+    for index in 0..function.values.len() {
+        let read = &function.values[index];
+        let Op::Extract { lo: 0, v } = read.op else {
+            continue;
+        };
+        let join = function.value(v);
+        let Op::Phi { var, inputs } = &join.op else {
+            continue;
+        };
+        if read.bits != 64
+            || join.bits != 128
+            || join.uses != 1
+            || !function.var_is(*var, "r5900_r2")
+            || inputs.is_empty()
+        {
+            continue;
+        }
+        let Some(scalars) = inputs
+            .iter()
+            .map(|&(from, write)| match function.value(write).op {
+                Op::Insert { lo: 0, v, .. } if function.value(v).bits == 64 => Some((from, v)),
+                _ => None,
+            })
+            .collect::<Option<Box<[_]>>>()
+        else {
+            continue;
+        };
+        let op = Op::Phi {
+            var: *var,
+            inputs: scalars,
+        };
+        let join = &mut function.values[v as usize];
+        join.bits = 64;
+        join.op = op;
+        changed = true;
+    }
+    if changed {
+        function.recount();
+    }
+}
+
 fn mask(bits: u16) -> u128 {
     if bits >= 128 {
         u128::MAX
@@ -697,6 +745,9 @@ fn slice_reads(function: &Function, name: u32, result: u128, x86: bool) -> Optio
                 floating_bits,
                 ..
             } => (vec![source.as_ref()], merge_from.as_ref(), *floating_bits),
+            // Packed arithmetic consumes whole vectors and must not use
+            // a scalar demand mask for its left operand.
+            Effect::X86Float { op, .. } if op.packed_arithmetic().is_some() => return None,
             // An integer result keeps nothing, nor does a packed one.
             Effect::X86Float {
                 op,
@@ -848,6 +899,63 @@ mod tests {
     }
 
     type VarIdOf = super::super::hir::VarId;
+
+    #[test]
+    fn r5900_project_only_scalar_joins_with_one_low_reader() {
+        for mixed in [false, true] {
+            for other_read in [false, true] {
+                let mut sketch = Sketch::new();
+                let (var, _, first) = after_call(&mut sketch, "r5900_r2");
+                let second = if mixed {
+                    sketch.int(128)
+                } else {
+                    let scalar = sketch.int(64);
+                    sketch.op(
+                        Op::Insert {
+                            lo: 0,
+                            into: first,
+                            v: scalar,
+                        },
+                        128,
+                    )
+                };
+                let cond = sketch.int(1);
+                let right = sketch.block();
+                let exit = sketch.block();
+                let join = sketch.op(
+                    Op::Phi {
+                        var,
+                        inputs: Box::new([(0, first), (right, second)]),
+                    },
+                    128,
+                );
+                let low = sketch.op(Op::Extract { lo: 0, v: join }, 64);
+                sketch.terminate(
+                    0,
+                    Terminator::Branch {
+                        cond,
+                        then_: right,
+                        else_: exit,
+                    },
+                );
+                sketch.terminate(right, Terminator::Jump(exit));
+                let outputs = [low, join];
+                sketch.returns(exit, &outputs[..if other_read { 2 } else { 1 }]);
+                let mut function = sketch.finish();
+                ee_scalar_joins(&mut function);
+                let width = if mixed || other_read { 128 } else { 64 };
+                assert_eq!(function.value(join).bits, width);
+                let Op::Phi { inputs, .. } = &function.value(join).op else {
+                    unreachable!()
+                };
+                assert!(
+                    inputs
+                        .iter()
+                        .all(|&(_, input)| function.value(input).bits == width)
+                );
+            }
+        }
+    }
 
     /// `fcmp d8, d8` after a call reads only D8, so the upper half of V8
     /// the call left unknown reaches nothing, with bit 66; without it the

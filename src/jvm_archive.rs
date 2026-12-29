@@ -6,8 +6,11 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result};
+#[cfg(feature = "archive")]
+use anyhow::Context;
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "archive")]
 use zip::{
     ZipReadOptions,
     read::{ArchiveOffset, Config as ZipConfig},
@@ -15,17 +18,21 @@ use zip::{
     unstable::read::ZipIterable,
 };
 
+#[cfg(feature = "archive")]
+use crate::{artifact::MAX_CLASS_BYTES, store};
 use crate::{
-    artifact::{self, ArtifactKind, MAX_CLASS_BYTES},
-    dex_store::checked_file,
+    artifact::{self, ArtifactKind},
     jvm::JvmError,
     jvm_store::{self, JvmInputCache},
-    store::{self, Materialization},
+    store::checked_file,
 };
 
+#[cfg(feature = "archive")]
 const MAX_EXPANDED_CLASS_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_ARCHIVE_ENTRIES: usize = 1_000_000;
-pub(crate) const MAX_CLASSES: usize = 4_096;
+// Admit the stock java.base module while retaining independent member,
+// path, byte, plan size and method limits.
+pub(crate) const MAX_CLASSES: usize = 8_192;
 pub(crate) const MAX_ENTRY_NAME_BYTES: usize = 4_096;
 pub(crate) const MAX_TOTAL_NAME_BYTES: usize = 2 * 1024 * 1024;
 
@@ -45,6 +52,53 @@ pub(crate) enum MemberIssue {
     Failed(String),
 }
 
+#[cfg(feature = "archive")]
+/// Tag only errors *from the decoder* as member damage. The same error
+/// kinds from a failed staging write or a corrupt store must abort preparation.
+struct ClassStream<'a> {
+    reader: &'a mut dyn Read,
+    remaining: u64,
+    issue: Option<MemberIssue>,
+}
+
+#[cfg(feature = "archive")]
+fn damaged_payload(error: &io::Error) -> bool {
+    error.raw_os_error().is_none()
+        && matches!(
+            error.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::UnexpectedEof
+        )
+}
+
+#[cfg(feature = "archive")]
+impl Read for ClassStream<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        match self.reader.read(out) {
+            Ok(n)
+                if n as u64 > self.remaining
+                    || (n == 0 && self.remaining > 0 && !out.is_empty()) =>
+            {
+                let message = "decoded class length disagrees with ZIP directory";
+                self.issue = Some(MemberIssue::Failed(message.into()));
+                Err(io::Error::new(io::ErrorKind::InvalidData, message))
+            }
+            Ok(n) => {
+                self.remaining -= n as u64;
+                Ok(n)
+            }
+            Err(error) => {
+                if damaged_payload(&error) {
+                    self.issue = Some(MemberIssue::Failed(format!(
+                        "class ZIP checksum or decoding failed: {}",
+                        error.to_string().chars().take(96).collect::<String>()
+                    )));
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
 pub(crate) fn inventory(
     cache: &JvmInputCache,
     root: &Path,
@@ -53,33 +107,48 @@ pub(crate) fn inventory(
 ) -> Result<Vec<ClassMember>> {
     let mut reader = checked_file(path, OpenOptions::new().read(true))?;
     let mut signature = [0; 4];
-    let archive_offset = match reader.read_exact(&mut signature) {
-        Ok(()) => match &signature {
-            b"JM\x01\x00" => ArchiveOffset::Known(4),
-            b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08" => ArchiveOffset::Detect,
-            b"\xca\xfe\xba\xbe" if artifact::kind(path)? == ArtifactKind::JavaClass => {
-                let mut member = ClassMember {
-                    entry_index: None,
-                    entry_name: None,
-                    binary_id: None,
-                    method_count: 0,
-                    issue: None,
-                };
-                inspect_class(&mut member, cache, root, binary_id, path)?;
-                return Ok(vec![member]);
-            }
-            _ => {
-                return Err(unsupported(
-                    "input is outside JVM class, ZIP, and JMOD formats",
-                ));
-            }
-        },
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+    if let Err(error) = reader.read_exact(&mut signature) {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
             return Err(unsupported(
                 "input is too short for a JVM class, ZIP, or JMOD",
             ));
         }
-        Err(error) => return Err(error.into()),
+        return Err(error.into());
+    }
+    if &signature == b"\xca\xfe\xba\xbe" && artifact::kind(path)? == ArtifactKind::JavaClass {
+        let mut member = ClassMember {
+            entry_index: None,
+            entry_name: None,
+            binary_id: None,
+            method_count: 0,
+            issue: None,
+        };
+        inspect_class(&mut member, cache, root, binary_id, path)?;
+        return Ok(vec![member]);
+    }
+    #[cfg(not(feature = "archive"))]
+    return Err(unsupported(
+        "expected a JVM class file. JAR/JMOD inputs require the 'archive' feature",
+    ));
+    #[cfg(feature = "archive")]
+    archive_inventory(cache, root, reader, signature)
+}
+
+#[cfg(feature = "archive")]
+fn archive_inventory(
+    cache: &JvmInputCache,
+    root: &Path,
+    reader: std::fs::File,
+    signature: [u8; 4],
+) -> Result<Vec<ClassMember>> {
+    let archive_offset = match &signature {
+        artifact::JMOD_MAGIC => ArchiveOffset::Known(4),
+        b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08" => ArchiveOffset::Detect,
+        _ => {
+            return Err(unsupported(
+                "input is outside JVM class, ZIP, and JMOD formats",
+            ));
+        }
     };
     let mut archive = ZipIterable::try_new(reader, ZipConfig { archive_offset })?
         .enforce_header_consistency(true);
@@ -87,6 +156,23 @@ pub(crate) fn inventory(
         return Err(unsupported(format!(
             "JVM archive exceeds {MAX_ARCHIVE_ENTRIES} directory entries"
         )));
+    }
+    // Only a directory larger than the class limit needs a counting pass.
+    // Reject it before publishing thousands of child snapshots. Other
+    // resources do not consume the class allowance.
+    if archive.len() > MAX_CLASSES {
+        let mut classes = 0usize;
+        for entry in archive.files()? {
+            let entry = entry?;
+            if !entry.is_dir() && entry.name()?.ends_with(".class") {
+                classes += 1;
+                if classes > MAX_CLASSES {
+                    return Err(unsupported(format!(
+                        "JVM archive exceeds {MAX_CLASSES} class members"
+                    )));
+                }
+            }
+        }
     }
     let mut members = Vec::new();
     let mut expanded_bytes = 0;
@@ -130,9 +216,11 @@ pub(crate) fn inventory(
         };
         let size = entry.size();
         if size > MAX_CLASS_BYTES {
-            return Err(unsupported(format!(
+            member.issue = Some(MemberIssue::Unsupported(format!(
                 "JVM archive member {index} exceeds {MAX_CLASS_BYTES} expanded bytes"
             )));
+            members.push(member);
+            continue;
         }
         expanded_bytes += size;
         if expanded_bytes > MAX_EXPANDED_CLASS_BYTES {
@@ -142,18 +230,35 @@ pub(crate) fn inventory(
         }
         match entry.with_reader(entries.reader_mut(), options.clone()) {
             Ok(mut reader) => {
-                let staging = Materialization::new(root)?;
-                let (_, size, digest) =
-                    artifact::persist_stream(&mut reader, staging.directory(), size)
-                        .with_context(|| format!("materializing JVM archive member {index}"))?;
-                let snapshot = store::adopt_materialized(staging, &digest, size)?;
-                inspect_class(
-                    &mut member,
-                    cache,
-                    root,
-                    &snapshot.binary_id,
-                    &snapshot.path,
-                )?;
+                let mut stream = ClassStream {
+                    reader: &mut reader,
+                    remaining: size,
+                    issue: None,
+                };
+                match store::snapshot_zip_stream(root, &mut stream, size) {
+                    Ok(snapshot) => inspect_class(
+                        &mut member,
+                        cache,
+                        root,
+                        &snapshot.binary_id,
+                        &snapshot.path,
+                    )?,
+                    Err(error) => {
+                        if let Some(issue) = stream.issue {
+                            member.issue = Some(issue);
+                        } else {
+                            return Err(error).with_context(|| {
+                                format!("materializing JVM archive member {index}")
+                            });
+                        }
+                    }
+                }
+            }
+            Err(ZipError::InvalidArchive(_)) => {
+                member.issue = Some(MemberIssue::Failed("invalid class ZIP member".into()));
+            }
+            Err(ZipError::Io(error)) if damaged_payload(&error) => {
+                member.issue = Some(MemberIssue::Failed("invalid class ZIP payload".into()));
             }
             Err(
                 error @ (ZipError::UnsupportedArchive(_)
@@ -192,6 +297,7 @@ fn unsupported(message: impl Into<String>) -> anyhow::Error {
     io::Error::new(io::ErrorKind::Unsupported, message.into()).into()
 }
 
+#[cfg(feature = "archive")]
 #[cfg(test)]
 mod tests {
     use std::{
@@ -205,6 +311,40 @@ mod tests {
 
     use super::*;
     use crate::jvm::tests::class_with_method;
+
+    #[test]
+    fn only_decoding_and_size_errors_mark_the_current_class() {
+        for size in [2, 3, 4] {
+            let mut reader = &b"abc"[..];
+            let mut stream = ClassStream {
+                reader: &mut reader,
+                remaining: size,
+                issue: None,
+            };
+            assert_eq!(stream.read(&mut []).unwrap(), 0);
+            let result = stream.read_to_end(&mut Vec::new());
+            assert_eq!(result.is_err(), size != 3);
+            assert_eq!(stream.issue.is_some(), size != 3);
+        }
+
+        struct Denied;
+        impl Read for Denied {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        let mut stream = ClassStream {
+            reader: &mut Denied,
+            remaining: 1,
+            issue: None,
+        };
+        assert_eq!(
+            stream.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(stream.issue.is_none());
+        assert!(!damaged_payload(&io::Error::from_raw_os_error(22)));
+    }
 
     #[test]
     fn inventory_keeps_multi_release_and_duplicate_members() -> Result<()> {

@@ -453,6 +453,7 @@ impl Pass<'_> {
     /// Whether `value` is a constant the text prints as a string.
     fn string(&self, value: ValueId) -> bool {
         matches!(self.value(value).op, Op::Const(_))
+            && self.table.constants.slice_len(value).is_none()
             && self
                 .table
                 .constants

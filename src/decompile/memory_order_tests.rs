@@ -204,7 +204,7 @@ fn assignments(text: &str) -> Vec<String> {
 }
 
 /// The line of `mov [rdi], esi`.
-const STORED: &str = "*(uint32_t*)rdi = rsi;";
+const STORED: &str = "*rdi = rsi;";
 
 /// The text leaves out the store of a saved register, and of an argument
 /// that is read back as itself. Written by an `xchg` they are shown.

@@ -291,6 +291,20 @@ impl Checker<'_> {
     ) -> std::result::Result<Accepted, String> {
         let given = parse_hex(requested.address.trim())?;
         let (address, arm_mode) = match self.isa.arm_mode() {
+            Some(_) if self.image.has_declared_arm32_ranges() => {
+                let address = given & !1;
+                let Some(crate::arm32::ArmLocation::Code(mode)) =
+                    self.image.arm32_location(address)
+                else {
+                    return Err(format!("0x{given:x} is outside declared ARM32 code"));
+                };
+                if given & 1 != 0 && mode != ArmMode::Thumb {
+                    return Err(format!(
+                        "0x{given:x} requests Thumb in a declared ARM range"
+                    ));
+                }
+                (address, Some(mode))
+            }
             // Bit 0 selects Thumb, as in an ARM function symbol.
             Some(_) if given & 1 == 1 => (given & !1, Some(ArmMode::Thumb)),
             Some(_) => (given, Some(ArmMode::Arm)),

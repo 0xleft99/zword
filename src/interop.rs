@@ -13,6 +13,7 @@
 //! Ghidra database is read, nothing read is executed, and zword runs
 //! nothing it writes.
 
+#[cfg(zword_commands)]
 pub mod cli;
 pub mod export;
 pub mod ghidra_xml;
@@ -987,6 +988,80 @@ impl Placement {
             .as_ref()
             .is_none_or(|facts| facts.contains(address))
     }
+}
+
+/// Render a binary's annotations. Returns the reply without the text, and
+/// the text.
+pub fn render(session: &Session<'_>, format: Format, class: &str) -> Result<(Value, String)> {
+    if format.importable() && matches!(format, Format::Idc | Format::GhidraXml) {
+        bail!(
+            "{} is read, not written: export writes idapython, ghidra_script, map, symbols or csv",
+            format.id()
+        );
+    }
+    let set = annotations::load(session.root, session.binary_id)?;
+    let facts = image_facts(session.root, session.binary_id)?;
+    let (facts, layout_note) = match facts {
+        Ok(facts) => (Some(facts), None),
+        Err(message) => (None, Some(message)),
+    };
+    let image_base = facts.as_ref().map_or(0, |facts| facts.base);
+    let header = export::Header {
+        binary_id: session.binary_id,
+        revision: set.revision(),
+        image_base,
+        facts: facts.as_ref(),
+    };
+    let (text, counts) = export::render(&set, format, &header, class);
+    let mut reply = json!({
+        "status": "complete",
+        "binary_id": session.binary_id,
+        "format": format.id(),
+        "revision": set.revision(),
+        "entry_count": set.len(),
+        "image_base": hex(image_base),
+        "written": counts["written"],
+        "not_exported": counts["not_exported"],
+        "not_exported_why": counts["not_exported_why"],
+        "bytes": text.len(),
+    });
+    if format == Format::GhidraScript {
+        reply["java_class"] = json!(class);
+        reply["save_as"] = json!(format!("{class}.java"));
+    }
+    if let Some(note) = layout_note {
+        reply["status"] = json!("partial");
+        reply["partial"] = json!(["no_image_layout"]);
+        reply["message"] = json!(format!(
+            "{note}; the image base is written as 0 and map segments are empty"
+        ));
+    }
+    if set.is_empty() {
+        reply["message"] =
+            json!("The binary has no saved annotations: the file holds a header only.");
+    }
+    set.note_left_out(&mut reply);
+    Ok((reply, text))
+}
+
+/// One page of exported text: at most `max_bytes`, cut at a line end.
+pub fn page(text: &str, offset: usize, max_bytes: usize) -> Result<(&str, Option<usize>)> {
+    if offset > text.len() || !text.is_char_boundary(offset) {
+        bail!(
+            "offset {offset} is not a page start of this export (length {})",
+            text.len()
+        );
+    }
+    let rest = &text[offset..];
+    if rest.len() <= max_bytes {
+        return Ok((rest, None));
+    }
+    let mut end = max_bytes;
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = rest[..end].rfind('\n').map_or(end, |at| at + 1);
+    Ok((&rest[..cut], Some(offset + cut)))
 }
 
 /// Import a file into a binary's annotations. The reply is the tool's.

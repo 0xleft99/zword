@@ -6,12 +6,15 @@ edition = "2024"
 # (ra_ap_* 0.0.360 declare 1.98); checked with `cargo +1.98.1 check --all-targets`.
 rust-version = "1.98"
 default-run = "zword"
-description = "Fast, low-resource reverse engineering engine for agents: CLI and MCP server for inspecting, decompiling and cross-referencing binaries and firmware"
+description = "Rust analysis library, CLI and MCP server for agents inspecting, decompiling and cross-referencing binaries and firmware"
 readme = "README.md"
 keywords = ["reverse-engineering", "decompiler", "disassembler", "mcp", "binary-analysis"]
 categories = ["command-line-utilities", "development-tools", "parser-implementations"]
 license = "Apache-2.0"
 exclude = [
+    # The desktop is an independent application, also when a source checkout
+    # is packaged outside a Git working tree.
+    "gui/**",
     "benchmarks/results/**",
     "benchmarks/headless-concurrency-timings.json",
     "benchmarks/headless-concurrency.duplicates.json",
@@ -20,7 +23,114 @@ exclude = [
     "tests/prototypes/benchmark_imports.tsv",
 ]
 
+[lib]
+name = "zword"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zword"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "zword-bench"
+path = "src/bin/zword-bench.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "zword-capsule"
+path = "src/bin/zword-capsule.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "zword-mcp"
+path = "src/bin/zword-mcp.rs"
+required-features = ["mcp"]
+
+[[bin]]
+name = "zword-protogen"
+path = "src/bin/zword-protogen.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "zword-release"
+path = "src/bin/zword-release.rs"
+required-features = ["cli"]
+
+[[example]]
+name = "wasm_agent"
+required-features = ["wasm"]
+
+[[example]]
+name = "native_agent"
+required-features = ["native"]
+
+[[example]]
+name = "native_behavior"
+required-features = ["native"]
+
+[[example]]
+name = "decode_ne"
+required-features = ["native"]
+
+[[example]]
+name = "ne_relocs"
+required-features = ["native"]
+
+[[example]]
+name = "swift_demangle_survey"
+required-features = ["native"]
+
 [features]
+# Preserve the original checkout's default commands. Library consumers
+# can disable defaults and select individual analyzers or "decompile".
+default = ["cli", "mcp"]
+cli = ["full", "dep:clap"]
+mcp = ["full", "dep:clap", "dep:tokio", "dep:rmcp", "dep:axum"]
+full = [
+    "decompile",
+    "source",
+    "search",
+    "bindiff",
+    "patch",
+    "emulate",
+    "debugger",
+    "dep:aes",
+    "dep:aes-gcm",
+    "dep:ctr",
+    "dep:hkdf",
+    "dep:lzfse_rust",
+    "dep:p256",
+    "dep:quick-xml",
+]
+decompile = ["native", "bytecode"]
+bytecode = ["wasm", "dex", "jar", "cil"]
+native = [
+    "dep:base64",
+    "dep:flate2",
+    "dep:object",
+    "dep:iced-x86",
+    "dep:smallvec",
+    "dep:foldhash",
+    "dep:yaxpeax-arch",
+    "dep:yaxpeax-arm",
+]
+wasm = ["dep:wasmparser", "dep:base64", "dep:flate2"]
+dex = ["dep:smallvec", "dep:base64", "dep:flate2"]
+jvm = ["dep:base64", "dep:flate2"]
+jar = ["jvm", "archive"]
+cil = ["dep:base64", "dep:flate2"]
+archive = ["dep:zip"]
+
+# Independent native analysis extensions. Only source parsing needs the
+# rust-analyzer syntax crates. Patch previews reuse the binary diff engine.
+source = ["native", "dep:ra_ap_parser", "dep:ra_ap_syntax"]
+search = ["native"]
+bindiff = ["native"]
+patch = ["bindiff"]
+emulate = ["native"]
+debugger = ["native", "dep:quick-xml"]
+
 # mimalloc as the global allocator: 10 to 17% less sweep CPU, 24 to 46% more
 # peak RSS (benchmarks/results/speed-batch7). Off by default.
 mimalloc = ["dep:mimalloc"]
@@ -73,52 +183,54 @@ todo = "deny"
 unimplemented = "deny"
 
 [dependencies]
-aes = "0.8"
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+aes = { version = "0.8", optional = true }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"], optional = true }
 anyhow = "1.0"
 # Optional global allocator (feature `mimalloc`); see src/lib.rs and
 # benchmarks/results/speed-batch7. Pinned exactly. `v2` (mimalloc 2.3.2)
 # measured half the peak-RSS increase of the default 3.3.2 at the same CPU.
 mimalloc = { version = "=0.1.52", optional = true, features = ["v2"] }
-axum = "0.8"
-base64 = "0.23"
-clap = { version = "4.5", features = ["derive"] }
-ctr = "0.9"
+axum = { version = "0.8", optional = true }
+base64 = { version = "0.23", optional = true }
+clap = { version = "4.5", features = ["derive"], optional = true }
+ctr = { version = "0.9", optional = true }
 # The zlib-rs backend (zip enables it too): batch containers switch one
 # compressor between levels, which needs `Compress::set_level`.
-flate2 = { version = "1.1", features = ["zlib-rs"] }
+# Keep CPU feature detection, but do not build a second backend for
+# bytecode-only clients. Native object-file readers can select it separately.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"], optional = true }
 # The hasher of maps keyed by what an input shapes, seeded from the
 # standard library's random keys (src/decompile/id_hash.rs).
-foldhash = { version = "0.2", default-features = false }
-hkdf = "0.12"
+foldhash = { version = "0.2", default-features = false, optional = true }
+hkdf = { version = "0.12", optional = true }
 hmac = "0.12"
 # Decoder, the MASM formatter, instruction info, and the encoder with its
 # op-code tables for the patch assembler (src/patch/asm_x86.rs). The block
 # encoder and the gas, intel, nasm and fast formatters are not used.
-iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "op_code_info", "instr_info", "masm"] }
-lzfse_rust = "0.2.1"
-object = "0.41"
-p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "pem", "pkcs8", "std"] }
-quick-xml = "0.41"
-ra_ap_parser = "=0.0.360"
-ra_ap_syntax = "=0.0.360"
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "op_code_info", "instr_info", "masm"], optional = true }
+lzfse_rust = { version = "0.2.1", optional = true }
+object = { version = "0.41", optional = true }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "pem", "pkcs8", "std"], optional = true }
+quick-xml = { version = "0.41", optional = true }
+ra_ap_parser = { version = "=0.0.360", optional = true }
+ra_ap_syntax = { version = "=0.0.360", optional = true }
 # 3.12 made chrono (unmaintained, RUSTSEC-2026-0543) an optional default
 # feature; the defaults are listed here without it.
-rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"], optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 sha2 = "0.10"
 # Inline storage for the short per-instruction lists and byte strings of
 # analysis records (src/analysis/record_fields.rs). Already in the tree
 # through hyper and ra_ap_syntax; `union` keeps a SmallVec as small as a Vec.
-smallvec = { version = "1.16", features = ["serde", "union"] }
+smallvec = { version = "1.16", features = ["serde", "union"], optional = true }
 sha2_fast = { package = "sha2", version = "0.11" }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-wasmparser = { version = "0.263.0", default-features = false, features = ["std", "validate", "features", "simd"] }
-yaxpeax-arch = "0.3"
-yaxpeax-arm = "0.4"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"], optional = true }
+wasmparser = { version = "0.263.0", default-features = false, features = ["std", "validate", "features", "simd"], optional = true }
+yaxpeax-arch = { version = "0.3", optional = true }
+yaxpeax-arm = { version = "0.4", optional = true }
 # `deflate` would also pull the zopfli compressor, which nothing here calls.
-zip = { version = "9.7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.7", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 
 [dev-dependencies]
 # The body trait axum serves, for a test body that is written slowly
@@ -146,3 +258,370 @@ strip = "symbols"
 # profile (one codegen unit, so a count moves only when the work moves;
 # benchmarks/results/speed-batch11-floor). For a profile of the same code
 # generation: CARGO_PROFILE_DIST_DEBUG=line-tables-only CARGO_PROFILE_DIST_STRIP=none.
+
+# Integration targets use Cargo's feature requirements so a lean build
+# never compiles tests for missing analyzers, binaries or server transports.
+# Cargo still discovers new tests, including the feature-neutral rust_library,
+# build_script and source_text suites, without an explicit target here.
+
+[[test]]
+name = "batch_publication"
+required-features = ["native"]
+[[test]]
+name = "discovery_partial_causes"
+required-features = ["native"]
+[[test]]
+name = "kernel_fixture"
+required-features = ["native"]
+[[test]]
+name = "macho_fixups"
+required-features = ["native"]
+[[test]]
+name = "macho_fixups_real"
+required-features = ["native"]
+[[test]]
+name = "native_sweep_recovery"
+required-features = ["native"]
+[[test]]
+name = "native_text_quality"
+required-features = ["native"]
+[[test]]
+name = "objc_builder"
+required-features = ["native"]
+[[test]]
+name = "parser_alloc_limits"
+required-features = ["native"]
+[[test]]
+name = "parser_limits"
+required-features = ["native"]
+[[test]]
+name = "pe32_handler_fixture"
+required-features = ["native"]
+[[test]]
+name = "pe_import_fixture"
+required-features = ["native"]
+[[test]]
+name = "prototypes"
+required-features = ["native"]
+[[test]]
+name = "robustness_sweep"
+required-features = ["native"]
+[[test]]
+name = "sweep_run_to_completion"
+required-features = ["native"]
+[[test]]
+name = "swift_demangle"
+required-features = ["native"]
+[[test]]
+name = "swift_metadata"
+required-features = ["native"]
+
+[[test]]
+name = "aarch64_selected_dispatch"
+required-features = ["full"]
+[[test]]
+name = "apfs_platform"
+required-features = ["full"]
+[[test]]
+name = "code_index"
+required-features = ["full"]
+[[test]]
+name = "discovery_limits"
+required-features = ["full"]
+[[test]]
+name = "discovery_scale"
+required-features = ["full"]
+[[test]]
+name = "discovery_sources"
+required-features = ["full"]
+[[test]]
+name = "function_graphs"
+required-features = ["full"]
+[[test]]
+name = "im4p_secondary"
+required-features = ["full"]
+[[test]]
+name = "kernel_system"
+required-features = ["full"]
+[[test]]
+name = "kernelcache"
+required-features = ["full"]
+[[test]]
+name = "macho_metadata_pages"
+required-features = ["full"]
+[[test]]
+name = "macho_unwind_starts"
+required-features = ["full"]
+[[test]]
+name = "objc_metadata"
+required-features = ["full"]
+[[test]]
+name = "ota_payloads"
+required-features = ["full"]
+[[test]]
+name = "parser_inputs"
+required-features = ["full"]
+[[test]]
+name = "pe_exception_directory_scale"
+required-features = ["full"]
+[[test]]
+name = "rtkit_firmware"
+required-features = ["full"]
+[[test]]
+name = "search"
+required-features = ["search"]
+[[test]]
+name = "sectionless_elf"
+required-features = ["patch"]
+[[test]]
+name = "store_corruption"
+required-features = ["full"]
+
+[[test]]
+name = "apple_bundle"
+required-features = ["cli"]
+[[test]]
+name = "arm32_apcs"
+required-features = ["cli"]
+[[test]]
+name = "arm32_elf_modes"
+required-features = ["cli"]
+[[test]]
+name = "arm32_gcc"
+required-features = ["cli"]
+[[test]]
+name = "arm32_plt"
+required-features = ["cli"]
+[[test]]
+name = "arm32_relocatable"
+required-features = ["cli"]
+[[test]]
+name = "arm32_room"
+required-features = ["cli"]
+[[test]]
+name = "arm32_semantics"
+required-features = ["cli"]
+[[test]]
+name = "arm_float_arguments"
+required-features = ["cli"]
+[[test]]
+name = "bindiff"
+required-features = ["cli"]
+[[test]]
+name = "c_export"
+required-features = ["cli"]
+[[test]]
+name = "classes"
+required-features = ["cli"]
+[[test]]
+name = "cleared_buffer"
+required-features = ["cli"]
+[[test]]
+name = "cli"
+required-features = ["cli"]
+[[test]]
+name = "cli_entry"
+required-features = ["cli"]
+[[test]]
+name = "dropped_returns"
+required-features = ["cli"]
+[[test]]
+name = "dyld_inplace"
+required-features = ["cli"]
+[[test]]
+name = "elf_aarch64_syscalls"
+required-features = ["cli"]
+[[test]]
+name = "elf_exceptions"
+required-features = ["cli"]
+[[test]]
+name = "elf_i386_stack_words"
+required-features = ["cli"]
+[[test]]
+name = "elf_own_exports"
+required-features = ["cli"]
+[[test]]
+name = "elf_plt_aliases"
+required-features = ["cli"]
+[[test]]
+name = "elf_plt_exports"
+required-features = ["cli"]
+[[test]]
+name = "elf_relr"
+required-features = ["cli"]
+[[test]]
+name = "explicit_returns_sweep"
+required-features = ["cli"]
+[[test]]
+name = "fileset_strings"
+required-features = ["cli"]
+[[test]]
+name = "firmware"
+required-features = ["cli"]
+[[test]]
+name = "float_calls"
+required-features = ["cli"]
+[[test]]
+name = "float_results"
+required-features = ["cli"]
+[[test]]
+name = "function_definitions"
+required-features = ["cli"]
+[[test]]
+name = "handed_on"
+required-features = ["cli"]
+[[test]]
+name = "hostile_inputs"
+required-features = ["cli"]
+[[test]]
+name = "i386_entry_registers"
+required-features = ["cli"]
+[[test]]
+name = "i386_pe_classes"
+required-features = ["cli"]
+[[test]]
+name = "i386_pe_handlers"
+required-features = ["cli"]
+[[test]]
+name = "i386_pe_imports"
+required-features = ["cli"]
+[[test]]
+name = "i386_plt"
+required-features = ["cli"]
+[[test]]
+name = "interop_types"
+required-features = ["cli"]
+[[test]]
+name = "later_elf"
+required-features = ["cli"]
+[[test]]
+name = "m68k"
+required-features = ["cli"]
+[[test]]
+name = "native_address_ownership"
+required-features = ["cli"]
+[[test]]
+name = "navigation"
+required-features = ["cli"]
+[[test]]
+name = "no_convention"
+required-features = ["cli"]
+[[test]]
+name = "noreturn_closure"
+required-features = ["cli"]
+[[test]]
+name = "objc_message_sends"
+required-features = ["cli"]
+[[test]]
+name = "object_dwarf"
+required-features = ["cli"]
+[[test]]
+name = "output_trust"
+required-features = ["cli"]
+[[test]]
+name = "own_address"
+required-features = ["cli"]
+[[test]]
+name = "pe_clang_switch"
+required-features = ["cli"]
+[[test]]
+name = "pe_large_imports"
+required-features = ["cli"]
+[[test]]
+name = "region_copy_cycle"
+required-features = ["cli"]
+[[test]]
+name = "relocatable_objects"
+required-features = ["cli"]
+[[test]]
+name = "result_address"
+required-features = ["cli"]
+[[test]]
+name = "result_addresses"
+required-features = ["cli"]
+[[test]]
+name = "result_table"
+required-features = ["cli"]
+[[test]]
+name = "second_half"
+required-features = ["cli"]
+[[test]]
+name = "second_registers"
+required-features = ["cli"]
+[[test]]
+name = "stack_guard"
+required-features = ["cli"]
+[[test]]
+name = "sweep_matches_decompile"
+required-features = ["cli"]
+[[test]]
+name = "typed_imported_interaction"
+required-features = ["cli"]
+[[test]]
+name = "typed_offsets"
+required-features = ["cli"]
+[[test]]
+name = "types"
+required-features = ["cli"]
+[[test]]
+name = "uncertain_parameters"
+required-features = ["cli"]
+[[test]]
+name = "universal_slices"
+required-features = ["cli"]
+[[test]]
+name = "valid_c"
+required-features = ["cli"]
+[[test]]
+name = "vita_module"
+required-features = ["cli"]
+[[test]]
+name = "vita_rules"
+required-features = ["cli"]
+[[test]]
+name = "void_callees"
+required-features = ["cli"]
+[[test]]
+name = "wiiu_rpx"
+required-features = ["cli"]
+[[test]]
+name = "win64_floats"
+required-features = ["cli"]
+[[test]]
+name = "x1_cache_views"
+required-features = ["cli"]
+
+[[test]]
+name = "fuzz_targets"
+required-features = ["mcp"]
+[[test]]
+name = "host_launch"
+required-features = ["mcp"]
+[[test]]
+name = "local_session"
+required-features = ["mcp"]
+[[test]]
+name = "worker_isolation"
+required-features = ["mcp"]
+
+[[test]]
+name = "annotations"
+required-features = ["cli", "mcp"]
+[[test]]
+name = "bench_switches"
+required-features = ["cli", "mcp"]
+[[test]]
+name = "dyld_cache_support"
+required-features = ["cli", "mcp"]
+[[test]]
+name = "gba"
+required-features = ["cli", "mcp"]
+[[test]]
+name = "libsig"
+required-features = ["cli", "mcp"]
+[[test]]
+name = "onecall"
+required-features = ["cli", "mcp"]
+[[test]]
+name = "windows_store_trust"
+required-features = ["cli", "mcp"]

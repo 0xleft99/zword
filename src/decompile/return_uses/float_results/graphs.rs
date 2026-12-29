@@ -959,6 +959,7 @@ fn pointer(value: &Value, before: &[(&InstructionRecord, &InstructionIr)]) -> bo
             ..
         } if matches!(**right, Value::Constant { .. }) => pointer(left, before),
         Value::Read { location } => match &**location {
+            Location::ComputedByte { .. } => false,
             Location::Memory { address, .. } => {
                 address.index.is_none()
                     && address
@@ -993,6 +994,7 @@ fn indexed(root: &str, before: &[(&InstructionRecord, &InstructionIr)]) -> bool 
                 ..
             } => scaled(left, before) || scaled(right, before),
             Value::Read { location } => match &**location {
+                Location::ComputedByte { .. } => false,
                 // A pointer, wherever it was read.
                 Location::Memory { .. } => false,
                 Location::Register { slice } => indexed(&slice.root, before),
@@ -1223,6 +1225,7 @@ fn moved(effect: &Effect) -> Option<(&str, &str)> {
             value: Value::Read { location },
             ..
         } => match &**location {
+            Location::ComputedByte { .. } => None,
             Location::Register { slice: from } => Some((to.root.as_str(), from.root.as_str())),
             Location::Memory { .. } => None,
         },
@@ -1288,6 +1291,7 @@ fn unchanged(value: &Value) -> Option<&str> {
     let zero = |value: &Value| matches!(value, Value::Constant { value: 0, .. });
     match value {
         Value::Read { location } => match &**location {
+            Location::ComputedByte { .. } => None,
             Location::Register { slice } => Some(slice.root.as_str()),
             Location::Memory { .. } => None,
         },
@@ -1470,6 +1474,7 @@ fn read_slice(value: &Value) -> Option<&RegisterSlice> {
     };
     match value {
         Value::Read { location } => match location.as_ref() {
+            Location::ComputedByte { .. } => None,
             Location::Register { slice } => Some(slice),
             Location::Memory { .. } => None,
         },

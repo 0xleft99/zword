@@ -595,6 +595,12 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         IssueKind::ConventionNotKnown => {
             "the calling convention of this code is not known: parameters and a result are not shown"
         }
+        IssueKind::RegisterConventionUnknown => {
+            "the calling convention is unknown. Register inputs and possible results describe observed data flow only"
+        }
+        IssueKind::ConditionalIntegerResult => {
+            "one path computes a result but another leaves rax unchanged; the return value on that path is not known"
+        }
         IssueKind::FloatLeft(register) => float_left_reason(register),
         IssueKind::UsedResultNotProven => {
             "the function reads the value it leaves in the result register itself; whether that is a result is not known"

@@ -47,6 +47,8 @@ pub enum Fence {
     X86Mfence,
     X86Lfence,
     X86Sfence,
+    R5900SyncL,
+    R5900SyncP,
 }
 
 impl Fence {
@@ -56,6 +58,8 @@ impl Fence {
             Self::X86Mfence => "__mfence",
             Self::X86Lfence => "__lfence",
             Self::X86Sfence => "__sfence",
+            Self::R5900SyncL => "__r5900_sync_l",
+            Self::R5900SyncP => "__r5900_sync_p",
         }
     }
 

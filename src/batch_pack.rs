@@ -65,6 +65,7 @@
 //! never visible before its content is durable, and a result batch is
 //! published only after that directory sync returns.
 
+pub(crate) use crate::store::{REPLACE_BUSY_ATTEMPTS, REPLACE_BUSY_PAUSE, replace_busy};
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
@@ -3691,43 +3692,6 @@ fn is_staging_name(name: &str) -> bool {
 /// zero: the clock stepped back after the entry was written (a WSL guest's
 /// clock does, by seconds), so the entry is recent under every bound except
 /// a zero one, which takes everything.
-pub(crate) const REPLACE_BUSY_ATTEMPTS: u32 = 40;
-pub(crate) const REPLACE_BUSY_PAUSE: Duration = Duration::from_millis(25);
-
-/// Replace a published file that another handle may hold for a moment.
-///
-/// On Windows a handle opened without delete sharing (a scanner, an export
-/// verification) refuses a replacing rename with access denied or a sharing
-/// violation. The replace is retried a bounded number of times. A destination
-/// that verifies between attempts was repaired by another writer and is
-/// adopted. A persistent refusal returns the last error unchanged.
-pub(crate) fn replace_busy(
-    mut replace: impl FnMut() -> io::Result<()>,
-    mut intact: impl FnMut() -> bool,
-    attempts: u32,
-    pause: Duration,
-) -> io::Result<()> {
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    let mut tried = 0;
-    loop {
-        match replace() {
-            Err(error)
-                if cfg!(windows)
-                    && tried < attempts
-                    && (error.kind() == ErrorKind::PermissionDenied
-                        || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)) =>
-            {
-                if intact() {
-                    return Ok(());
-                }
-                tried += 1;
-                std::thread::sleep(pause);
-            }
-            result => return result,
-        }
-    }
-}
-
 fn is_stale(metadata: &fs::Metadata, now: SystemTime, older_than: Duration) -> bool {
     metadata
         .modified()

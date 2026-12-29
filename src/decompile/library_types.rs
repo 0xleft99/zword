@@ -65,6 +65,9 @@ use crate::ir::{BinaryOp, CallConvention};
 
 pub mod declared;
 pub mod known;
+mod layouts;
+pub(super) use layouts::FieldUses;
+pub use layouts::{FieldAccess, FieldAccessKind, InferredField, InferredLayout};
 pub mod named_objects;
 pub mod objects;
 mod slots;
@@ -835,6 +838,8 @@ pub struct Typing {
     byte_arithmetic: Vec<(ValueId, usize)>,
     /// The readable-declarations layer's `void` evidence.
     void_exits: VoidExits,
+    /// An exact Swift ABI declaration, kept apart from caller evidence.
+    pub(super) swift_void: Option<Box<super::swift_witness::Void>>,
     /// The named-types layer is on.
     named: bool,
     /// The use-types layer is on (`PassSet::USE_TYPES`).
@@ -1140,12 +1145,15 @@ impl Typing {
         self.struct_pointees = on;
     }
 
-    /// The result the return-types layer dropped, as reply metadata: a
-    /// `void` return whose source is the image's callers, with the call
-    /// sites that ignore it. The typed emitter builds the same value, so a
-    /// reply says the same whether the text or the flat listing was stored.
+    /// A dropped return, with the call sites that ignore the value or the
+    /// exact Swift declaration. Both the typed text and the flat listing
+    /// carry the same evidence.
     pub(crate) fn unread_return(&self) -> Option<TypedName> {
-        self.void_exits.unread.as_ref().map(callers_return)
+        self.void_exits
+            .unread
+            .as_ref()
+            .map(callers_return)
+            .or_else(|| self.swift_void.as_ref().map(|witness| witness.report()))
     }
 
     /// Bit 103. The graph and the two fixed declarations agree on which
@@ -1908,20 +1916,7 @@ impl<'a> Pass<'a> {
             ));
         }
         if call.arity == Source::Prototype {
-            let callee = if let Some(import) = call.import {
-                let transfer = self.function.imports.get(import as usize)?;
-                Callee::Import {
-                    library: &transfer.target.library.text,
-                    name: transfer.target.name.as_ref().map(|name| name.text.as_str()),
-                    ordinal: transfer.target.ordinal,
-                }
-            } else if let Some(slot) = call.slot {
-                Callee::Slot(slot)
-            } else {
-                Callee::Address(call.target?)
-            };
-            let prototype = self.callees.prototype(&callee)?;
-            let row = protos::by_row_id(protos::RowId(prototype.row))?;
+            let row = call.declared_row(self.function, self.callees)?;
             if row.is_unprototyped() || call.args.len() > row.param_count() && !row.is_variadic() {
                 return None;
             }
@@ -3466,6 +3461,7 @@ impl<'a> Pass<'a> {
             readable: None,
             byte_arithmetic: Vec::new(),
             void_exits: self.void_exits(),
+            swift_void: None,
             named: self.named,
             use_types: self.use_types,
             prototyped: Default::default(),
@@ -3524,6 +3520,7 @@ impl<'a> Pass<'a> {
                 .sp
                 .map_or_else(|| "sp".to_owned(), |sp| self.function.var_name(sp)),
             void_exits: self.void_exits(),
+            swift_void: None,
             named: self.named,
             use_types: self.use_types,
             ..Typing::default()
@@ -5130,6 +5127,35 @@ impl Rendered<'_> {
         })
     }
 
+    /// The byte-access rule's own unsigned placeholder. Do not refine
+    /// declarations from imports, entry signatures, symbols or callees.
+    pub(super) fn local_byte_pointer(&self, var: VarId) -> bool {
+        if self.entry_params.contains_key(&var) || self.param_name(var).is_some() {
+            return false;
+        }
+        let Some(group) = self
+            .params
+            .get(&var)
+            .and_then(|&n| self.typing()?.groups.get(n))
+        else {
+            return false;
+        };
+        group.ty.canon == "ptr(u8)"
+            && !group.facts.is_empty()
+            && group
+                .facts
+                .iter()
+                .all(|fact| fact.source == ProtoSource::Use)
+    }
+
+    /// Only a local from the very same byte-access group as this
+    /// parameter may inherit the qualifier. A prototype, cast or another
+    /// group's declaration is never overridden.
+    pub(super) fn byte_cursor_of(&self, reg: VarId, var: VarIx) -> bool {
+        matches!((self.params.get(&reg),self.vars.get(var as usize)),
+            (Some(entry),Some(Some(local))) if entry == local)
+    }
+
     /// The type of the parameter in `var`.
     pub fn param_type(&self, var: VarId) -> Option<&str> {
         match self.params.get(&var) {
@@ -5758,16 +5784,45 @@ pub struct LibraryTypes {
     /// `bool`, and pointers from local accesses or argument flow.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inferred: Vec<TypedName>,
+    /// Additional register evidence for results rendered in revision 3.
+    /// Empty for older records and for ordinary scalar results.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub register_outputs: Vec<RegisterOutput>,
+    /// Revision 3 local structure definitions used by the function.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layouts: Vec<InferredLayout>,
+    /// At least one definition could not be included within the budget.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub layouts_truncated: bool,
+    /// Line ranges whose declarations and local identifiers belong to a
+    /// different routine. See NativeAnnotations for their type information.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routines: Vec<crate::decompile::provenance::RoutineScope>,
     pub counts: TypeCounts,
     /// Propagation rounds run.
     pub rounds: usize,
+}
+
+/// A computed register value observed by a caller. The producer's
+/// width need not be the width used by the caller. A register output
+/// alone establishes neither a C aggregate nor a calling convention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterOutput {
+    /// Architecture register name, such as RDX or XMM0, in lower case.
+    pub register: String,
+    /// Number of bits preserved by the return expression.
+    pub bits: u16,
+    /// Address of a direct call followed by a read, when the index
+    /// identifies a single witness. Aggregate caller evidence omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_after_call: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypedName {
     /// As printed: `v3`, `rcx`, `DriverObject`, `rsp - 0x428`.
     pub name: String,
-    /// `local`, `parameter`, `stack_slot` or `global`.
+    /// Local, parameter, stack slot, global or inferred structure field.
     pub kind: String,
     #[serde(rename = "type")]
     pub ty: String,

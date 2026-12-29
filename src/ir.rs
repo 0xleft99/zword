@@ -13,18 +13,27 @@ use crate::analysis::{
     AnalysisStatus, BoundaryConfidence, FunctionGraph, GoCallEvidence, InstructionRecord,
 };
 use crate::pe_import_calls::PeImportTransfer;
+pub use crate::r5900::accumulator::R5900AccumulatorOp;
+pub use crate::r5900::packed::R5900PackedOp;
 
 #[path = "r5900_ir.rs"]
 pub(crate) mod r5900_ir;
+pub use r5900_ir::vu::R5900VectorOp;
+pub use r5900_ir::vu_math::R5900VuMath;
 
 #[path = "aarch64_intrinsic.rs"]
 pub(crate) mod aarch64_intrinsic;
 #[path = "aarch64_ir.rs"]
 mod aarch64_ir;
+#[path = "aarch64_loop_ir.rs"]
+mod aarch64_loop_ir;
 #[path = "aarch64_system_ir.rs"]
 mod aarch64_system_ir;
 pub use aarch64_intrinsic::{
     Aarch64IntrinsicOp, Aarch64Permute, Aarch64Reduction, Aarch64VectorCompare,
+    Clamp as Aarch64Clamp, IntegerLanes as Aarch64IntegerLanes, LaneOp as Aarch64LaneOp,
+    LaneShift as Aarch64LaneShift, Product as Aarch64Product, SaturatingOp as Aarch64SaturatingOp,
+    WidenOp as Aarch64WidenOp,
 };
 pub(crate) use aarch64_system_ir::TINDEX;
 #[path = "arm32_ir.rs"]
@@ -41,10 +50,18 @@ mod x86_core;
 #[cfg(test)]
 #[path = "x86_eval.rs"]
 mod x86_eval;
+#[path = "x86_float_eval.rs"]
+pub(crate) mod x86_float_eval;
 #[path = "x86_integer_bits.rs"]
 mod x86_integer_bits;
 #[path = "x86_simd.rs"]
 mod x86_simd;
+pub(crate) use x86_simd::implicit::shared as x86_string_read;
+pub use x86_simd::packed::X86PackedOp;
+
+pub(crate) fn x86_broadcast_read(effects: &[Effect]) -> Option<([&Location; 2], &Value)> {
+    x86_simd::avx::broadcast_read(effects)
+}
 #[path = "x86_simd_shuffle.rs"]
 mod x86_simd_shuffle;
 
@@ -133,6 +150,9 @@ pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
 /// transfers and arithmetic (`arm32_float_ir`); semantic row 85. Every
 /// other architecture lifts as under schema 60.
 pub(crate) const ARM32_INDIRECT_IR_SCHEMA_VERSION: u32 = 61;
+/// Additional vector operations and independent carry chains in x86-64 revision 3 documents. The
+/// instruction selector for older semantic profiles is unchanged.
+pub(crate) const X86_PACKED_IR_SCHEMA_VERSION: u32 = 62;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -205,6 +225,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | I386_ABI_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
             | ARM32_INDIRECT_IR_SCHEMA_VERSION
+            | X86_PACKED_IR_SCHEMA_VERSION
     )
 }
 
@@ -805,6 +826,57 @@ pub(crate) fn aarch64_ldg_partial(instruction: &InstructionIr) -> bool {
     word & 0xffe0_0c00 == 0xd960_0000 && *effect == aarch64_ldg_effect(word)
 }
 
+/// Only graphs containing an operation of this revision need a fresh artifact.
+pub(crate) fn graph_has_aarch64_lane_arithmetic(graph: &FunctionGraph) -> bool {
+    crate::aarch64::is_aarch64(&graph.architecture)
+        && crate::decompile::graph_facts::once(
+            graph,
+            crate::decompile::graph_facts::Fact::Aarch64LaneArithmetic,
+            0,
+            || {
+                graph
+                    .blocks
+                    .iter()
+                    .chain(graph.exception_cleanup.iter().flat_map(|part| &part.blocks))
+                    .flat_map(|block| &block.instructions)
+                    .any(|r| {
+                        aarch64_system_word(r).is_some_and(|word| {
+                            aarch64_loop_ir::candidate(word, graph.format == "macho")
+                        })
+                    })
+            },
+        )
+}
+
+/// The new AAPCS64 result rules have no effect on a leaf that uses
+/// integer registers exclusively. Keep its existing literal replay key.
+/// Include calls, SIMD/FP computation and vector loads/stores, even when
+/// the value only occurs in a cleanup path. Unreadable words are ambiguous.
+pub(crate) fn graph_may_have_aarch64_float_return(graph: &FunctionGraph) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::Aarch64FloatReturn,
+        0,
+        || {
+            let blocks = || {
+                graph
+                    .blocks
+                    .iter()
+                    .chain(graph.exception_cleanup.iter().flat_map(|part| &part.blocks))
+            };
+            blocks().any(|block| {
+                block
+                    .instructions
+                    .last()
+                    .is_some_and(|r| r.flow == "return")
+            }) && blocks().flat_map(|block| &block.instructions).any(|r| {
+                matches!(r.flow.as_str(), "call" | "indirect_call")
+                    || aarch64_system_word(r).is_none_or(|word| (word >> 25) & 7 >= 6)
+            })
+        },
+    )
+}
+
 fn aarch64_system_word(record: &InstructionRecord) -> Option<u32> {
     let mut bytes = [0; 4];
     (record.size == 4
@@ -941,9 +1013,11 @@ pub enum LiftStatus {
 /// As a `String` each of those was an allocation of its own; a name is now
 /// one shared, immutable string per thread, and copying a slice counts a
 /// reference instead of copying text. It reads, compares, hashes, prints
-/// and is stored as the `str` it holds.
+/// and is stored as the `str` it holds. A thin handle keeps each slice
+/// at two words and a three-way Location within its 24-byte budget.
+/// The intern table stores the same handle and needs no second string key.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RegisterName(Arc<str>);
+pub struct RegisterName(Arc<String>);
 
 /// Names one thread keeps for sharing. An architecture has a few hundred
 /// registers; a name past the bound is still valid, only not shared.
@@ -972,7 +1046,7 @@ impl std::hash::Hasher for NameHasher {
 }
 
 type SharedNames =
-    std::collections::HashMap<Box<str>, RegisterName, std::hash::BuildHasherDefault<NameHasher>>;
+    std::collections::HashSet<RegisterName, std::hash::BuildHasherDefault<NameHasher>>;
 
 thread_local! {
     static REGISTER_NAMES: std::cell::RefCell<SharedNames> =
@@ -987,9 +1061,9 @@ impl RegisterName {
             if let Some(shared) = names.get(name) {
                 return shared.clone();
             }
-            let made = Self(Arc::from(name));
+            let made = Self(Arc::new(name.to_owned()));
             if names.len() < MAX_SHARED_REGISTER_NAMES {
-                names.insert(name.into(), made.clone());
+                names.insert(made.clone());
             }
             made
         })
@@ -1191,7 +1265,7 @@ pub(crate) fn r5900_gpr_slice(register: u8, bits: u8) -> RegisterSlice {
     }
 }
 
-fn r5900_register_index(root: &str, prefix: &str) -> Option<u8> {
+pub(crate) fn r5900_register_index(root: &str, prefix: &str) -> Option<u8> {
     match *root.strip_prefix(prefix)?.as_bytes() {
         [ones @ b'0'..=b'9'] => Some(ones - b'0'),
         [tens @ b'1'..=b'3', ones @ b'0'..=b'9'] => Some((tens - b'0') * 10 + (ones - b'0')),
@@ -1243,6 +1317,12 @@ pub(crate) const X86_MEMORY_OPERAND: &str = "src";
 
 /// [`register_root_bits`] by the name's set.
 fn named_root_bits(root: &str) -> u8 {
+    if let Some(bits) = r5900_ir::vu::bits(root) {
+        return bits;
+    }
+    if let Some(bits) = crate::retro::lift::bits(root) {
+        return bits;
+    }
     if crate::power_ir::is_bit_root(root)
         || crate::sparc_ir::is_bit_root(root)
         || crate::avr_ir::is_bit_root(root)
@@ -1250,10 +1330,16 @@ fn named_root_bits(root: &str) -> u8 {
     {
         return 1;
     }
-    if crate::avr_ir::is_word_root(root) {
+    if crate::avr_ir::is_word_root(root)
+        || matches!(
+            root,
+            "AX" | "BX" | "CX" | "DX" | "SP" | "BP" | "SI" | "DI" | "DS" | "ES" | "SS" | "CS"
+        )
+    {
         return 16;
     }
     if root.starts_with("xmm")
+        || x86_simd::avx::upper_index(root).is_some()
         || root.starts_with("r5900_r")
         || root == X86_MEMORY_OPERAND
         || aarch64_vector_index(root).is_some()
@@ -1292,6 +1378,12 @@ pub(crate) fn aarch64_vector_index(root: &str) -> Option<u8> {
         [b'v', b'3', ones @ b'0'..=b'1'] => Some(30 + ones - b'0'),
         _ => None,
     }
+}
+
+pub(crate) fn valid_x86_counter(counter: &RegisterSlice) -> bool {
+    counter.low_bit == 0
+        && (counter.root == "rcx" && matches!(counter.bits, 32 | 64)
+            || counter.root == "CX" && counter.bits == 16)
 }
 
 /// The address of a memory operand, held out of line.
@@ -1367,7 +1459,8 @@ impl std::fmt::Debug for EffectiveAddress {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename = "EffectiveAddress")]
 pub struct EffectiveAddressParts {
-    /// Explicit segment override whose base is supplied by the runtime.
+    /// Runtime segment base. In real-mode DOS the uppercase segment name
+    /// identifies the current word register, scaled by 16 before addition.
     pub segment: Option<String>,
     /// When present, wrap the sum of the segment base and the effective
     /// offset to this linear address width.
@@ -1395,6 +1488,12 @@ pub enum Location {
     Memory {
         address: EffectiveAddress,
         bits: u16,
+    },
+    /// One byte at a computed 16- or 32-bit address. The address may
+    /// itself read memory, as in a 6502 zero-page indirect operand.
+    /// Its reads observe the same pre-instruction memory as the data.
+    ComputedByte {
+        address: Box<Value>,
     },
 }
 
@@ -1444,7 +1543,8 @@ pub enum Value {
         right: Box<Value>,
         signed: bool,
     },
-    /// The MIPS-I 32-bit quotient or remainder. The modeled domain excludes
+    /// The MIPS-I 32-bit quotient or remainder. Also used for the
+    /// zero-extended operands of 8051 DIV AB. The modeled domain excludes
     /// a zero divisor and signed division of INT_MIN by -1.
     MipsDivide {
         left: Box<Value>,
@@ -1493,6 +1593,18 @@ pub enum Value {
         right: Box<Value>,
         bits: u16,
         lane_bits: u16,
+    },
+    /// EE MMI integer register operation. Operands follow the printed
+    /// order, with SA last for QFSRV. Only PLZCW produces a 64-bit result.
+    R5900Packed {
+        op: R5900PackedOp,
+        operands: Vec<Value>,
+    },
+    /// A pure VU0 operation. Partial vector updates also read the old
+    /// destination as their last input. VF00 has no inputs.
+    R5900Vector {
+        op: R5900VectorOp,
+        operands: Vec<Value>,
     },
     /// One fixed-width A64 Advanced SIMD AES operation. The operands are
     /// original full V-register slices, read before the destination is written.
@@ -1638,6 +1750,8 @@ pub enum PackedBinaryOp {
     /// Add adjacent pairs modulo their lane width. The reduced left source
     /// supplies the low output half, and the reduced right source the high half.
     AddPairs,
+    /// Two XMM operands, using the lane rule of this operation (schema 62).
+    X86(X86PackedOp),
 }
 
 impl PackedBinaryOp {
@@ -1649,6 +1763,7 @@ impl PackedBinaryOp {
             }
             Self::Add if bits == 32 => lane_bits == 8,
             Self::CompareEqual | Self::AddPairs => vector && lane_bits < bits,
+            Self::X86(op) => op.accepts(bits, lane_bits),
             _ => vector,
         }
     }
@@ -1752,6 +1867,16 @@ pub enum FlagRule {
     /// second operand the shifter shifted. C is set unless the right operand,
     /// the last bit the shifter put out, is 0. V stays.
     Arm32Shifter,
+    /// Unsigned addition with CF as both input and output. All other flags stay.
+    X86Adcx,
+    /// Unsigned addition with OF as both input and output. All other flags stay.
+    X86Adox,
+    /// OR of two PTEST summaries. Bit 0 clear gives ZF, bit 1 clear
+    /// gives CF. PF, AF, SF and OF clear independently of those bits.
+    X86PackedTest,
+    /// The high DWORD of a PCMPISTRI result holds CF, ZF, SF and OF
+    /// at their architectural positions. AF and PF are cleared.
+    X86StringIndex,
 }
 
 impl FlagRule {
@@ -1775,6 +1900,8 @@ impl FlagRule {
                 | Self::X86Decrement
                 | Self::X86Shift
                 | Self::X86AddCarry
+                | Self::X86Adcx
+                | Self::X86Adox
                 | Self::X86SubtractBorrow
                 | Self::X86Rotate
                 | Self::X86StoreAh
@@ -1873,6 +2000,19 @@ pub enum MipsPredicate {
 }
 
 impl MipsPredicate {
+    pub(crate) fn inverse(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Ge => Self::Lt,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ltu => Self::Geu,
+            Self::Geu => Self::Ltu,
+        }
+    }
+
     pub(crate) fn spelling(self) -> &'static str {
         match self {
             Self::Eq => "==",
@@ -1982,6 +2122,10 @@ pub enum CallConvention {
     /// A2-A6 and the stack pointer preserved, D0, D1, A0, A1 and the
     /// condition codes not.
     M68kGcc,
+    /// Decompiler-only assumption for a verified EE JAL/JALR delay
+    /// pair. EABI64 and N32 share these integer lanes. There is no
+    /// assignment for a prototype, stack arguments, floats or aggregates.
+    R5900Scalar,
 }
 
 impl CallConvention {
@@ -2026,6 +2170,7 @@ impl CallConvention {
             Self::MicrosoftX64 => "microsoft_x64",
             Self::Aapcs64 => "aapcs64",
             Self::MipsO32 => "mips_o32",
+            Self::R5900Scalar => "r5900_scalar",
             Self::RiscvLp64 => "riscv_lp64",
             Self::Ppc64ElfV2 => "ppc64_elfv2",
             Self::Ppc64ElfV1 => "ppc64_elfv1",
@@ -2095,6 +2240,16 @@ impl CallConvention {
                 "avr_w12", "avr_w10", "avr_w8",
             ],
             Self::MipsO32 => &["mips_r29", "mips_r4", "mips_r5", "mips_r6", "mips_r7"],
+            Self::R5900Scalar => &[
+                "r5900_r4",
+                "r5900_r5",
+                "r5900_r6",
+                "r5900_r7",
+                "r5900_r8",
+                "r5900_r9",
+                "r5900_r10",
+                "r5900_r11",
+            ],
             Self::RiscvLp64 => &["sp", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"],
             // r12 holds the callee's address at an ELFv2 global entry.
             Self::Ppc64ElfV2 => &[
@@ -2167,6 +2322,9 @@ impl CallConvention {
 
     pub(crate) fn preserves_register(self, root: &str) -> bool {
         match self {
+            // No EE GPR is preserved across all 128 bits. The low
+            // saved halves are merged explicitly by the SSA builder.
+            Self::R5900Scalar => false,
             Self::M68kGcc => matches!(
                 root,
                 "m68k_sp"
@@ -2521,6 +2679,15 @@ pub enum X86FloatOp {
     /// CVTTPS2DQ and CVTTPD2DQ, IR schema 48: as `PackedToSigned`,
     /// truncated toward zero.
     PackedToSignedTruncate,
+    /// Legacy SSE/SSE2 arithmetic on all 128 bits, IR schema 62.
+    PackedAdd,
+    PackedSubtract,
+    PackedMultiply,
+    PackedDivide,
+    PackedMinimum,
+    PackedMaximum,
+    /// Each lane takes its input from the source only.
+    PackedSquareRoot,
 }
 
 impl X86FloatOp {
@@ -2532,8 +2699,28 @@ impl X86FloatOp {
         matches!(self, Self::ToSigned | Self::ToSignedTruncate)
     }
 
-    /// A packed conversion (IR schema 48): it writes all 128 bits of its
-    /// XMM register and does not read the register's earlier value.
+    /// The per-lane operation, where this is packed arithmetic.
+    pub(crate) fn packed_arithmetic(self) -> Option<Self> {
+        Some(match self {
+            Self::PackedAdd => Self::Add,
+            Self::PackedSubtract => Self::Subtract,
+            Self::PackedMultiply => Self::Multiply,
+            Self::PackedDivide => Self::Divide,
+            Self::PackedMinimum => Self::Minimum,
+            Self::PackedMaximum => Self::Maximum,
+            Self::PackedSquareRoot => Self::SquareRoot,
+            _ => return None,
+        })
+    }
+
+    /// The old XMM either supplies an operand or keeps the upper lanes.
+    pub(crate) fn reads_xmm(self) -> bool {
+        !self.to_integer()
+            && (!self.is_packed()
+                || (self.packed_arithmetic().is_some() && self != Self::PackedSquareRoot))
+    }
+
+    /// Full-width XMM write (packed conversion or packed arithmetic).
     pub(crate) fn is_packed(self) -> bool {
         matches!(
             self,
@@ -2542,7 +2729,7 @@ impl X86FloatOp {
                 | Self::PackedNarrow
                 | Self::PackedToSigned
                 | Self::PackedToSignedTruncate
-        )
+        ) || self.packed_arithmetic().is_some()
     }
 
     /// Whether a packed conversion converts from or to doubleword
@@ -2564,6 +2751,7 @@ impl X86FloatOp {
             Self::PackedFromSigned => Some(if bits == 64 { 64 } else { 128 }),
             Self::PackedWiden => Some(64),
             Self::PackedNarrow | Self::PackedToSigned | Self::PackedToSignedTruncate => Some(128),
+            op if op.packed_arithmetic().is_some() => Some(128),
             _ => Some(bits),
         }
     }
@@ -2574,6 +2762,29 @@ impl X86FloatOp {
 pub enum X86Flag {
     Carry,
     Direction,
+}
+
+/// Source segment used with SI by the real-mode string instructions.
+/// DI always addresses ES. There is no protected-mode selector here.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X86WordSegment {
+    #[default]
+    Ds,
+    Cs,
+    Es,
+    Ss,
+}
+
+impl X86WordSegment {
+    pub(crate) const fn root(self) -> &'static str {
+        match self {
+            Self::Ds => "DS",
+            Self::Cs => "CS",
+            Self::Es => "ES",
+            Self::Ss => "SS",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2658,6 +2869,11 @@ impl X86Repeat {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum X86SystemOp {
+    /// A real-mode software interrupt, never a host service. The ordinary
+    /// DOS convention supplies the service number in AH at INT 21h.
+    DosInterrupt(crate::dos::Interrupt),
+    /// A symbolic real-mode FLAGS or port operation, without any host I/O.
+    DosMachine(crate::dos::MachineOp),
     /// SYSCALL. The processor loads RCX with the next instruction address
     /// and R11 with RFLAGS and enters the operating system. The state at
     /// the continuation is defined by the operating system, so a bounded
@@ -2764,6 +2980,13 @@ impl Aarch64FloatFixedOp {
 #[serde(rename_all = "snake_case")]
 pub enum Aarch64FloatOp {
     Add,
+    /// FADDP (scalar). One two-lane operand, FPSR accumulation as for
+    /// FADD, no FPCR.NEP merge, and zero above the result lane.
+    PairAdd,
+    NegatedMultiply,
+    MultiplyElement,
+    FusedMultiplyAddElement,
+    FusedMultiplySubtractElement,
     Subtract,
     Multiply,
     Divide,
@@ -2811,6 +3034,11 @@ impl Aarch64FloatOp {
     pub(crate) fn mnemonic(self) -> &'static str {
         match self {
             Self::Add => "fadd",
+            Self::PairAdd => "faddp",
+            Self::NegatedMultiply => "fnmul",
+            Self::MultiplyElement => "fmul_element",
+            Self::FusedMultiplyAddElement => "fmla_element",
+            Self::FusedMultiplySubtractElement => "fmls_element",
             Self::Subtract => "fsub",
             Self::Multiply => "fmul",
             Self::Divide => "fdiv",
@@ -2850,16 +3078,28 @@ impl Aarch64FloatOp {
     pub(crate) fn operand_count(self) -> usize {
         match self {
             Self::Abs
+            | Self::PairAdd
             | Self::Negate
             | Self::SquareRoot
             | Self::Convert
             | Self::RoundToIntegral { .. } => 1,
-            Self::FusedMultiplyAdd
+            Self::FusedMultiplyAddElement
+            | Self::FusedMultiplySubtractElement
+            | Self::FusedMultiplyAdd
             | Self::FusedMultiplySubtract
             | Self::NegatedFusedMultiplyAdd
             | Self::NegatedFusedMultiplySubtract => 3,
             _ => 2,
         }
+    }
+
+    pub(crate) fn indexed(self) -> bool {
+        matches!(
+            self,
+            Self::MultiplyElement
+                | Self::FusedMultiplyAddElement
+                | Self::FusedMultiplySubtractElement
+        )
     }
 
     /// Whether the operation writes NZCV and no register.
@@ -2891,12 +3131,55 @@ impl Aarch64FloatOp {
 #[serde(rename_all = "snake_case")]
 pub enum Aarch64VectorFloatOp {
     Add,
+    /// FADDP. Adjacent pairs of the first source, then the second.
+    PairAdd,
+    Subtract,
+    Divide,
+    Maximum,
+    Minimum,
+    MaximumNumber,
+    MinimumNumber,
+    PairMaximum,
+    PairMinimum,
+    PairMaximumNumber,
+    PairMinimumNumber,
+    Equal,
+    Greater,
+    GreaterEqual,
+    AbsoluteGreater,
+    AbsoluteGreaterEqual,
+    FusedMultiplySubtract,
+    EqualZero,
+    GreaterZero,
+    GreaterEqualZero,
+    LessZero,
+    LessEqualZero,
+    Abs,
+    SquareRoot,
+    MultiplyElement,
+    FusedMultiplyAddElement,
+    FusedMultiplySubtractElement,
     Multiply,
     FusedMultiplyAdd,
     Negate,
     NarrowConvert {
         upper: bool,
     },
+    /// FCVTL/FCVTL2 widen the low or high half from H to S or S to D.
+    WidenConvert {
+        upper: bool,
+    },
+    RoundToIntegral {
+        round: Aarch64RoundingMode,
+        exact: bool,
+    },
+    ConvertToSignedNearestAway,
+    ConvertToUnsignedNearestAway,
+    ConvertToUnsignedNearestEven,
+    ConvertToSignedCeiling,
+    ConvertToUnsignedCeiling,
+    ConvertToSignedFloor,
+    ConvertToUnsignedFloor,
     ConvertToSignedNearestEven,
     /// SCVTF (vector, integer), from semantic profile bit 74: each lane's
     /// signed integer converted by Arm's FixedToFP with no fraction bits,
@@ -2923,11 +3206,50 @@ impl Aarch64VectorFloatOp {
     pub(crate) fn mnemonic(self) -> &'static str {
         match self {
             Self::Add => "fadd",
+            Self::PairAdd => "faddp",
+            Self::Subtract => "fsub",
+            Self::Divide => "fdiv",
+            Self::Maximum => "fmax",
+            Self::Minimum => "fmin",
+            Self::MaximumNumber => "fmaxnm",
+            Self::MinimumNumber => "fminnm",
+            Self::PairMaximum => "fmaxp",
+            Self::PairMinimum => "fminp",
+            Self::PairMaximumNumber => "fmaxnmp",
+            Self::PairMinimumNumber => "fminnmp",
+            Self::Equal => "fcmeq",
+            Self::Greater => "fcmgt",
+            Self::GreaterEqual => "fcmge",
+            Self::AbsoluteGreater => "facgt",
+            Self::AbsoluteGreaterEqual => "facge",
+            Self::FusedMultiplySubtract => "fmls",
+            Self::EqualZero => "fcmeq_zero",
+            Self::GreaterZero => "fcmgt_zero",
+            Self::GreaterEqualZero => "fcmge_zero",
+            Self::LessZero => "fcmlt_zero",
+            Self::LessEqualZero => "fcmle_zero",
+            Self::Abs => "fabs",
+            Self::SquareRoot => "fsqrt",
+            Self::MultiplyElement => "fmul_element",
+            Self::FusedMultiplyAddElement => "fmla_element",
+            Self::FusedMultiplySubtractElement => "fmls_element",
             Self::Multiply => "fmul",
             Self::FusedMultiplyAdd => "fmla",
             Self::Negate => "fneg",
             Self::NarrowConvert { upper: false } => "fcvtn",
             Self::NarrowConvert { upper: true } => "fcvtn2",
+            Self::WidenConvert { upper: false } => "fcvtl",
+            Self::WidenConvert { upper: true } => "fcvtl2",
+            Self::RoundToIntegral { round, exact } => {
+                Aarch64FloatOp::RoundToIntegral { round, exact }.mnemonic()
+            }
+            Self::ConvertToSignedNearestAway => "fcvtas",
+            Self::ConvertToUnsignedNearestAway => "fcvtau",
+            Self::ConvertToUnsignedNearestEven => "fcvtnu",
+            Self::ConvertToSignedCeiling => "fcvtps",
+            Self::ConvertToUnsignedCeiling => "fcvtpu",
+            Self::ConvertToSignedFloor => "fcvtms",
+            Self::ConvertToUnsignedFloor => "fcvtmu",
             Self::ConvertToSignedNearestEven => "fcvtns",
             Self::ConvertFromSigned => "scvtf",
             Self::ConvertFromUnsigned => "ucvtf",
@@ -2939,15 +3261,147 @@ impl Aarch64VectorFloatOp {
 
     pub(crate) fn operand_count(self) -> usize {
         match self {
-            Self::Add | Self::Multiply | Self::AbsoluteDifference => 2,
-            Self::FusedMultiplyAdd => 3,
+            Self::Subtract
+            | Self::Divide
+            | Self::Maximum
+            | Self::Minimum
+            | Self::MaximumNumber
+            | Self::MinimumNumber
+            | Self::PairMaximum
+            | Self::PairMinimum
+            | Self::PairMaximumNumber
+            | Self::PairMinimumNumber
+            | Self::Equal
+            | Self::Greater
+            | Self::GreaterEqual
+            | Self::AbsoluteGreater
+            | Self::AbsoluteGreaterEqual
+            | Self::MultiplyElement
+            | Self::Add
+            | Self::PairAdd
+            | Self::Multiply
+            | Self::AbsoluteDifference => 2,
+            Self::FusedMultiplySubtract
+            | Self::FusedMultiplyAddElement
+            | Self::FusedMultiplySubtractElement
+            | Self::FusedMultiplyAdd => 3,
             _ => 1,
         }
     }
 
     pub(crate) fn updates_fpsr(self) -> bool {
-        self != Self::Negate
+        !matches!(self, Self::Negate | Self::Abs)
     }
+
+    pub(crate) fn indexed(self) -> bool {
+        matches!(
+            self,
+            Self::MultiplyElement
+                | Self::FusedMultiplyAddElement
+                | Self::FusedMultiplySubtractElement
+        )
+    }
+
+    pub(crate) fn first_operand_bits(self, bits: u16) -> u16 {
+        match self {
+            Self::WidenConvert { upper: false } => 64,
+            Self::NarrowConvert { .. } => 128,
+            _ => bits,
+        }
+    }
+
+    // The full-register input to a narrowing operation, the old destination
+    // of a fused operation and the selected source element are part of its IR.
+    // Both SSA consumers and concrete execution use the same checks.
+    pub(crate) fn valid_operands(
+        self,
+        bits: u16,
+        lane: u16,
+        operands: &[RegisterSlice],
+        dest: &RegisterSlice,
+    ) -> bool {
+        let valid_width = match self {
+            Self::NarrowConvert { upper } => {
+                matches!(lane, 16 | 32) && bits == if upper { 128 } else { 64 }
+            }
+            Self::WidenConvert { .. } => bits == 128 && matches!(lane, 32 | 64),
+            Self::RoundToIntegral { round, exact: true } if round != Aarch64RoundingMode::Fpcr => {
+                false
+            }
+            Self::Add
+            | Self::Subtract
+            | Self::Multiply
+            | Self::Divide
+            | Self::PairAdd
+            | Self::FusedMultiplyAdd
+            | Self::FusedMultiplySubtract
+            | Self::Maximum
+            | Self::Minimum
+            | Self::MaximumNumber
+            | Self::MinimumNumber
+            | Self::PairMaximum
+            | Self::PairMinimum
+            | Self::PairMaximumNumber
+            | Self::PairMinimumNumber
+            | Self::Equal
+            | Self::Greater
+            | Self::GreaterEqual
+            | Self::AbsoluteGreater
+            | Self::AbsoluteGreaterEqual
+            | Self::Abs
+            | Self::Negate
+            | Self::SquareRoot
+            | Self::AbsoluteDifference
+            | Self::EqualZero
+            | Self::GreaterZero
+            | Self::GreaterEqualZero
+            | Self::LessZero
+            | Self::LessEqualZero
+            | Self::MultiplyElement
+            | Self::FusedMultiplyAddElement
+            | Self::FusedMultiplySubtractElement
+                if lane == 16 =>
+            {
+                matches!(bits, 64 | 128)
+            }
+            _ => matches!((bits, lane), (64, 32) | (128, 32 | 64)),
+        };
+        valid_width
+            && dest.low_bit == 0
+            && dest.bits == 128
+            && aarch64_vector_index(&dest.root).is_some()
+            && operands.len() == self.operand_count()
+            && (operands.len() != 3 || operands[0].root == dest.root)
+            && operands.iter().enumerate().all(|(i, r)| {
+                if self.indexed() && i + 1 == operands.len() {
+                    if lane == 16 {
+                        r.bits == 16
+                            && r.low_bit.is_multiple_of(16)
+                            && r.low_bit <= 112
+                            && aarch64_vector_index(&r.root).is_some_and(|reg| reg < 16)
+                    } else {
+                        valid_aarch64_element(r, lane)
+                    }
+                } else {
+                    r.low_bit == 0
+                        && u16::from(r.bits)
+                            == if i == 0 {
+                                self.first_operand_bits(bits)
+                            } else {
+                                bits
+                            }
+                        && aarch64_vector_index(&r.root).is_some()
+                }
+            })
+    }
+}
+
+pub(crate) fn valid_aarch64_element(r: &RegisterSlice, width: u16) -> bool {
+    matches!(width, 32 | 64)
+        && u16::from(r.bits) == width
+        && u16::from(r.low_bit).is_multiple_of(width)
+        && u16::from(r.low_bit) + width <= 128
+        && aarch64_vector_index(&r.root).is_some()
 }
 
 /// A VFP scalar floating-point operation ([`Effect::Arm32Float`]), as the
@@ -3178,6 +3632,50 @@ pub enum Aarch64BtiTarget {
     CallOrJump,
 }
 
+/// Left and right byte merges in little-endian R5900 memory.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum R5900MergeOp {
+    Lwl,
+    Lwr,
+    Ldl,
+    Ldr,
+    Swl,
+    Swr,
+    Sdl,
+    Sdr,
+}
+
+/// EE COP1 arithmetic. The EE's floating-point format and exceptional
+/// results differ from IEEE 754. Each operation also carries FCR31.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum R5900FloatOp {
+    AddS,
+    SubS,
+    MulS,
+    DivS,
+    SqrtS,
+    AbsS,
+    NegS,
+    RsqrtS,
+    AddaS,
+    SubaS,
+    MulaS,
+    MaddS,
+    MsubS,
+    MaddaS,
+    MsubaS,
+    CvtWS,
+    CvtSW,
+    MaxS,
+    MinS,
+    CFS,
+    CEqS,
+    CLtS,
+    CLeS,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Effect {
@@ -3224,6 +3722,14 @@ pub enum Effect {
         register: u8,
         store: bool,
     },
+    /// Touch exactly the selected byte range, without a fictitious read
+    /// of the other bytes of the aligned word. Operands are GPR numbers.
+    R5900Merge {
+        op: R5900MergeOp,
+        base: u8,
+        offset: i16,
+        register: u8,
+    },
     /// Store consecutive little-endian 32-bit words from pre-instruction
     /// values, adding four to the 32-bit address after each word. Models a
     /// successful store sequence without implying inter-thread atomicity.
@@ -3235,6 +3741,59 @@ pub enum Effect {
     DiscardLoad {
         address: EffectiveAddress,
         bits: u16,
+    },
+    /// Parallel integer paths sharing the scalar LO, HI, LO1 and HI1
+    /// halves. A destination of zero discards only the GPR result.
+    R5900Accumulator {
+        op: R5900AccumulatorOp,
+        operands: Vec<Value>,
+        destination: Option<u8>,
+    },
+    /// Ordered inputs, with ACC first for multiply-accumulate. A
+    /// comparison writes FCR31 alone. The symbolic accumulator holds
+    /// internal state, including overflow information.
+    R5900Float {
+        op: R5900FloatOp,
+        operands: Vec<RegisterSlice>,
+        destination: Option<RegisterSlice>,
+    },
+    /// A VU0 macro calculation including selected channels, old operands,
+    /// and any accumulator, MAC flag and sticky status dependencies.
+    R5900VuMath {
+        math: Box<R5900VuMath>,
+    },
+    /// EE synchronization. SYNC.L orders memory accesses. SYNC.P waits
+    /// for the pipeline with the exceptions specified by the EE core.
+    R5900Sync {
+        pipeline: bool,
+    },
+    /// A 6502 ADC or SBC when CLD is not proven. Reads A, C, D and
+    /// one byte. Returns A and C, N, Z, V on the documented domain.
+    /// The decimal flags differ on NMOS and WDC parts.
+    MosArithmetic {
+        operand: Value,
+        subtract: bool,
+        cmos: bool,
+    },
+    /// DOS word roots have no hidden high 16/48 bits. Multiply AL or
+    /// AX by the operand, or divide AX or DX:AX by the operand. A byte
+    /// result occupies AX, with the two bytes AL (low product or
+    /// quotient) and AH (high product or remainder). A word result
+    /// occupies DX:AX. Divide faults precede both writes.
+    X86WordArithmetic {
+        op: crate::dos::Arithmetic,
+        operand: Value,
+        bits: u16,
+    },
+    /// String operations on source_segment:SI and/or ES:DI in DOS.
+    /// Word indexes and CX wrap within their segment. Zero iterations
+    /// leave all state unchanged. As with X86String, successful path only.
+    X86WordString {
+        op: X86StringOp,
+        element_bits: u16,
+        repeat: X86Repeat,
+        #[serde(default)]
+        source_segment: X86WordSegment,
     },
     /// Divide AX (8-bit divisor) or DX:AX, EDX:EAX, or RDX:RAX by the
     /// pre-instruction divisor. Write quotient to AL and remainder to AH
@@ -3304,6 +3863,10 @@ pub enum Effect {
     /// for a conversion from or to doublewords, and `source` is the 64 or
     /// 128 bits [`X86FloatOp::source_bits`] gives.
     ///
+    /// Packed arithmetic (schema 62) operates independently on four f32
+    /// or two f64 lanes, preserving neither half of the destination.
+    /// The old register supplies the left operand except for square root.
+    ///
     /// Every form reads the MXCSR control fields (rounding, DAZ, FTZ,
     /// masks), the pseudo-register `mxcsr`, and adds the exceptions it
     /// raises to the MXCSR flags, the pseudo-register `mxcsr_status`. A
@@ -3334,8 +3897,10 @@ pub enum Effect {
         merge_from: Option<RegisterSlice>,
     },
     /// Apply a floating-point operation to each lane. FMLA operands are
-    /// the incoming destination, Rn, and Rm. Narrowing reads two f64 lanes
-    /// and writes f32 lanes. The upper form preserves the prior low 64 bits.
+    /// the incoming destination, Rn, and Rm. By-element forms read
+    /// one aligned lane of Rm, which can lie above bit 63 even for a 64-bit
+    /// result. Conversion lane_bits names the output width. Narrowing converts
+    /// D to S or S to H. The upper form preserves the prior low 64 bits.
     /// Other 64-bit results clear the upper half. FNEG only reads FPCR.
     /// All other forms also read and accumulate exceptions in FPSR.
     Aarch64VectorFloat {
@@ -4486,6 +5051,27 @@ pub(crate) fn mips_divide_partial(instruction: &InstructionIr) -> bool {
     quotient == remainder
 }
 
+/// The quotient and remainder primitive takes a pair of direct words,
+/// or the two zero-extended byte registers used by 8051 DIV AB. The
+/// stored SSA reader and the native lowerer must accept identical shapes.
+pub(crate) fn division_words(left: &Value, right: &Value) -> bool {
+    let word = |v: &Value| match v {
+        Value::Constant { bits: 32, .. } => true,
+        Value::Read { location } => {
+            matches!(location.as_ref(),Location::Register{slice} if slice.bits==32)
+                || matches!(location.as_ref(), Location::Memory { bits: 32, .. })
+        }
+        _ => false,
+    };
+    let byte = |v: &Value, name: &str| {
+        matches!(v,Value::Extend{bits:32,signed:false,value}
+        if matches!(value.as_ref(),Value::Read{location}
+            if matches!(location.as_ref(),Location::Register{slice}
+                if slice.bits==8 && slice.low_bit==0 && slice.root==name)))
+    };
+    word(left) && word(right) || byte(left, crate::retro::lift::M51_A) && byte(right, "m51_b")
+}
+
 fn mips_divide_destination(effect: &Effect, high: bool) -> Option<(&Value, &Value, bool)> {
     match effect {
         Effect::Write {
@@ -4659,7 +5245,7 @@ pub(crate) fn arm32_instruction(
 }
 
 pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u32) -> FunctionIr {
-    lift_function_with_leavew(graph, schema_version, false)
+    lift_function_with_plain_layers(graph, schema_version, 0)
 }
 
 /// [`lift_function_for_schema`], with the arm64e.x1 words of profile bit 63
@@ -4682,6 +5268,7 @@ pub(crate) fn lift_function_for_schema_x1(
         false,
         false,
         false,
+        0,
         None,
     )
 }
@@ -4705,6 +5292,7 @@ pub(crate) fn lift_function_with_apcs_frames(
         true,
         false,
         false,
+        0,
         None,
     )
 }
@@ -4729,6 +5317,7 @@ pub(crate) fn lift_function_for_schema_thumb_coprocessors(
         false,
         false,
         false,
+        0,
         None,
     )
 }
@@ -4870,6 +5459,8 @@ pub(crate) fn lift_function_for_profile(
     } else {
         profile
     };
+    let x86_packed =
+        profile.has_revision_3() && profile.document_ir_schema() == X86_PACKED_IR_SCHEMA_VERSION;
     let mut ir = lift_function_with_layers(
         graph,
         profile.ir_schema,
@@ -4882,8 +5473,16 @@ pub(crate) fn lift_function_for_profile(
         profile.has_arm32_apcs_frames(),
         profile.has_arm32_predicated_effects(),
         profile.has_outputs_025_later(),
+        if x86_packed {
+            3
+        } else {
+            profile.output_revision().min(2)
+        },
         tag_schema,
     );
+    if x86_packed && graph.architecture == "x86_64" {
+        ir.schema_version = X86_PACKED_IR_SCHEMA_VERSION;
+    }
     if profile.has_darwin_exit() {
         mark_darwin_exits(graph, &mut ir);
     }
@@ -5063,15 +5662,28 @@ fn mark_darwin_exits(graph: &FunctionGraph, ir: &mut FunctionIr) {
     }
 }
 
-fn lift_function_with_leavew(
+#[cfg(feature = "emulate")]
+/// The emulator never replays persisted IR. Give live A64 fragments the
+/// arithmetic layer without enabling unrelated profile-dependent rewrites.
+pub(crate) fn lift_for_execution(graph: &FunctionGraph, schema_version: u32) -> FunctionIr {
+    let revision = if crate::aarch64::is_aarch64(&graph.architecture)
+        && schema_version == AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+    {
+        2
+    } else {
+        0
+    };
+    lift_function_with_plain_layers(graph, schema_version, revision)
+}
+
+fn lift_function_with_plain_layers(
     graph: &FunctionGraph,
     schema_version: u32,
-    leavew: bool,
+    revision: u8,
 ) -> FunctionIr {
     lift_function_with_layers(
         graph,
         schema_version,
-        leavew,
         false,
         false,
         false,
@@ -5080,6 +5692,8 @@ fn lift_function_with_leavew(
         false,
         false,
         false,
+        false,
+        revision,
         None,
     )
 }
@@ -5096,6 +5710,7 @@ fn lift_function_with_layers(
     apcs_frames: bool,
     predicated_effects: bool,
     outputs_025: bool,
+    revision: u8,
     ldg_schema: Option<u32>,
 ) -> FunctionIr {
     // Profile bit 97: the calls the graph names profiling calls.
@@ -5152,6 +5767,9 @@ fn lift_function_with_layers(
                     | crate::sparc::SPARC32_ARCHITECTURE
                     | crate::sparc::SPARC64_ARCHITECTURE
                     | crate::avr::ARCHITECTURE
+                    | "6502"
+                    | "65c02"
+                    | "8051"
                     | crate::xtensa::WINDOWED_ARCHITECTURE
                     | crate::xtensa::CALL0_ARCHITECTURE
                     | crate::m68k::M68000_ARCHITECTURE
@@ -5181,6 +5799,9 @@ fn lift_function_with_layers(
         && graph.architecture == "mipsel"
         && matches!(graph.format.as_str(), "elf" | "ps-x-exe"))
     .then(|| mips_delay::decoded_graph(graph));
+    let retro_cpu =
+        crate::retro::Cpu::parse(&graph.architecture).filter(|_| graph.format == "raw_firmware");
+    let retro_inputs = retro_cpu.map(|cpu| crate::retro::Known::incoming(graph, cpu));
     let mut blocks: Vec<IrBlock> = graph
         .blocks
         .iter()
@@ -5189,8 +5810,9 @@ fn lift_function_with_layers(
             let mut mips = mips_image
                 .as_ref()
                 .map(|image| mips_delay::lift_block(image, block, schema_version).into_iter());
-            let mut r5900 = (graph.architecture == crate::mips::R5900_ARCHITECTURE)
-                .then(|| r5900_ir::lift_block(block, schema_version).into_iter());
+            let mut r5900 = (graph.architecture == crate::mips::R5900_ARCHITECTURE).then(|| {
+                r5900_ir::lift_block_for_profile(block, schema_version, revision >= 1).into_iter()
+            });
             let mut riscv = crate::riscv::Xlen::for_architecture(&graph.architecture)
                 .filter(|_| graph.format == "elf")
                 .map(|xlen| crate::riscv_ir::lift_block(block, xlen).into_iter());
@@ -5204,6 +5826,14 @@ fn lift_function_with_layers(
                 .map(|variant| crate::sparc_ir::lift_block(block, variant).into_iter());
             let mut avr = (graph.architecture == crate::avr::ARCHITECTURE && graph.format == "elf")
                 .then(|| crate::avr_ir::lift_block(block).into_iter());
+            let mut retro = retro_cpu.map(|cpu| {
+                let known = retro_inputs
+                    .as_ref()
+                    .and_then(|map| map.get(&block.start))
+                    .copied()
+                    .unwrap_or_default();
+                crate::retro::lift::lift_from(block, cpu, known).into_iter()
+            });
             let mut xtensa = (crate::xtensa::is_xtensa(&graph.architecture)
                 && graph.format == "elf")
                 .then(|| {
@@ -5219,9 +5849,16 @@ fn lift_function_with_layers(
             let mut mips64 = crate::mips64::Variant::for_architecture(&graph.architecture)
                 .filter(|_| graph.format == "elf")
                 .map(|variant| {
-                    crate::mips64_ir::lift_block(block, variant, mips64_entry).into_iter()
+                    crate::mips64_ir::lift_block_for_profile(
+                        block,
+                        variant,
+                        mips64_entry,
+                        revision >= 1,
+                    )
+                    .into_iter()
                 });
             let mut lr_pushed = false;
+            let mut dos_services = crate::dos::Services::default();
             let instructions = block
                 .instructions
                 .iter()
@@ -5248,6 +5885,10 @@ fn lift_function_with_layers(
                         instructions
                             .next()
                             .expect("one lift per SPARC graph instruction")
+                    } else if let Some(instructions) = &mut retro {
+                        instructions
+                            .next()
+                            .expect("one lift per 8-bit graph instruction")
                     } else if let Some(instructions) = &mut avr {
                         instructions
                             .next()
@@ -5284,6 +5925,14 @@ fn lift_function_with_layers(
                             conditional_compares,
                             simd_conversions,
                         );
+                        if revision >= 2
+                            && arm.status == LiftStatus::Opaque
+                            && let Some(effects) =
+                                aarch64_system_word(record).and_then(aarch64_loop_ir::lift)
+                        {
+                            arm.effects = effects;
+                            arm.status = LiftStatus::Exact;
+                        }
                         if let Some(tag_schema) = ldg_schema
                             && graph.format == "macho"
                             && graph.architecture == "aarch64"
@@ -5297,8 +5946,12 @@ fn lift_function_with_layers(
                         }
                         arm
                     } else if graph.architecture == "x86_64" {
-                        let (mut lifted, mnemonic) =
-                            lift_record_with_mnemonic(record, schema_version, leavew);
+                        let (mut lifted, mnemonic) = lift_record_with_mnemonic(
+                            record,
+                            schema_version,
+                            leavew,
+                            revision >= 3 || schema_version >= X86_PACKED_IR_SCHEMA_VERSION,
+                        );
                         decoded_mnemonic = Some(mnemonic);
                         if outputs_025 && lifted.status == LiftStatus::Opaque {
                             name_zero_count(mnemonic, &mut lifted.effects);
@@ -5329,12 +5982,13 @@ fn lift_function_with_layers(
                         }
                         lifted
                     } else if graph.architecture == crate::ne::ARCHITECTURE
-                        && graph.format == crate::ne::FORMAT
+                        && crate::dos::segmented(&graph.format)
                     {
-                        // A 16-bit NE module: the real-addressed 16-bit
-                        // decoder over the segment-linearized address
-                        // space.
-                        x86_16_ir::lift_record(record, schema_version)
+                        if crate::dos::is_real_mode(&graph.format) {
+                            x86_16_ir::lift_dos(record, Some(&mut dos_services))
+                        } else {
+                            x86_16_ir::lift_record(record, schema_version)
+                        }
                     } else if graph.architecture == "i386"
                         && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
                         && schema_version >= I386_IR_SCHEMA_VERSION
@@ -5463,7 +6117,7 @@ fn lift_function_with_layers(
                     }
                     // An NE relocation to a place inside the module is lifted
                     // as a direct transfer; it is no import.
-                    if graph.format == crate::ne::FORMAT
+                    if crate::dos::segmented(&graph.format)
                         && lifted
                             .pe_import
                             .as_ref()
@@ -5479,6 +6133,9 @@ fn lift_function_with_layers(
                     if track_coverage {
                         let mnemonic = match decoded_mnemonic {
                             Some(mnemonic) => mnemonic.map_or(UNDECODED_MNEMONIC, mnemonic_name),
+                            None if retro_cpu.is_some() => retro_cpu
+                                .and_then(|cpu| crate::retro::lift::instruction(cpu, record))
+                                .map_or(UNDECODED_MNEMONIC, |insn| insn.name),
                             None => record_mnemonic(record),
                         };
                         let counts = coverage.entry(mnemonic).or_default();
@@ -5834,6 +6491,63 @@ fn packed_convert_candidate(record: &InstructionRecord) -> bool {
         && record.flow == "next"
 }
 
+/// A new vector or ADX operation must be present in a complete instruction.
+/// Merely finding the bytes of an opcode inside an immediate cannot change
+/// the selected document schema.
+pub(crate) fn graph_has_x86_packed_lanes(graph: &FunctionGraph) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::X86PackedLanes,
+        0,
+        || {
+            graph.architecture == "x86_64"
+                && graph
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .any(|record| {
+                        if record.flow != "next" || !(3..=15).contains(&record.size) {
+                            return false;
+                        }
+                        let bytes = record.bytes.as_slice();
+                        let vector_prefix = bytes
+                            .iter()
+                            .copied()
+                            .find(|b| !matches!(b, 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 | 0x67))
+                            .is_some_and(|b| matches!(b, 0xc4 | 0xc5 | 0x62));
+                        if bytes.len() != record.size as usize
+                            || !vector_prefix
+                                && (!bytes.contains(&0x0f)
+                                    || !(bytes.iter().any(|b| matches!(*b, 0x66 | 0xf2))
+                                        || (bytes.contains(&0xf3)
+                                            && bytes.windows(2).any(|w| w == [0x0f, 0xc2]))
+                                        || bytes.windows(3).any(|w| w == [0x0f, 0x38, 0xf6])
+                                        || bytes.windows(2).any(|w| {
+                                            matches!(
+                                                w,
+                                                [0x0f, 0x50 | 0x51 | 0x58 | 0x59 | 0x5c..=0x5f]
+                                            )
+                                        })))
+                        {
+                            return false;
+                        }
+                        let insn = crate::analysis::decode_x86(64, bytes, record.address);
+                        !insn.is_invalid()
+                            && insn.len() == bytes.len()
+                            && if x86_simd::implicit::lift(&insn).is_some() {
+                                true
+                            } else if vector_prefix {
+                                x86_simd::avx::lift(&insn).is_some()
+                            } else {
+                                x86_simd::packed::lift(&insn).is_some()
+                                    || x86_simd::avx::sign_mask(&insn).is_some()
+                                    || x86_core::lift_adx(&insn).is_some()
+                            }
+                    })
+        },
+    )
+}
+
 /// Whether IR schema 48 lifts a packed conversion of this graph that the
 /// earlier x86-64 schemas leave opaque. As for the VEX extraction of schema
 /// 46, only PE32+ x86-64 graphs select the schema.
@@ -5947,7 +6661,13 @@ fn lift_record_with_leavew(
     schema_version: u32,
     leavew: bool,
 ) -> InstructionIr {
-    lift_record_with_mnemonic(record, schema_version, leavew).0
+    lift_record_with_mnemonic(
+        record,
+        schema_version,
+        leavew,
+        schema_version >= X86_PACKED_IR_SCHEMA_VERSION,
+    )
+    .0
 }
 
 /// [`lift_record_with_leavew`], and the mnemonic [`record_mnemonic`] finds
@@ -5956,6 +6676,7 @@ fn lift_record_with_mnemonic(
     record: &InstructionRecord,
     schema_version: u32,
     leavew: bool,
+    packed: bool,
 ) -> (InstructionIr, Option<Mnemonic>) {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
@@ -6006,8 +6727,26 @@ fn lift_record_with_mnemonic(
         && let Some(effect) = x86_simd::lift_vex_extract(&instruction)
     {
         (LiftStatus::Exact, vec![effect])
+    } else if packed && let Some(effect) = x86_simd::avx::sign_mask(&instruction) {
+        (LiftStatus::Exact, vec![effect])
     } else {
-        lift_decoded(&instruction, schema_version)
+        let mut original = lift_decoded(&instruction, schema_version);
+        if packed && original.0 == LiftStatus::Opaque {
+            if let Some(effects) = x86_simd::implicit::lift(&instruction) {
+                (LiftStatus::Exact, effects)
+            } else if let Some(effect) = x86_simd::packed::lift(&instruction) {
+                (LiftStatus::Exact, vec![effect])
+            } else if let Some(effects) = x86_core::lift_adx(&instruction) {
+                (LiftStatus::Exact, effects)
+            } else if let Some(effects) = x86_simd::avx::lift(&instruction) {
+                (LiftStatus::Exact, effects)
+            } else {
+                x86_simd::avx::invalidate_upper(&instruction, &mut original.1);
+                original
+            }
+        } else {
+            original
+        }
     };
     (
         InstructionIr {
@@ -6355,6 +7094,7 @@ fn lift_pop(instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
     }
     let mut effects = Vec::with_capacity(2);
     match &mut destination {
+        Location::ComputedByte { .. } => return unsupported("computed x86 stack destination"),
         Location::Register { slice } if slice.root == "rsp" => {
             if slice.bits != 64 {
                 return unsupported("partial stack pointer pop is not modeled");
@@ -6968,6 +7708,7 @@ fn register_slice(register: Register) -> Option<RegisterSlice> {
 
 fn location_bits(location: &Location) -> u16 {
     match location {
+        Location::ComputedByte { .. } => 8,
         Location::Register { slice } => u16::from(slice.bits),
         Location::Memory { bits, .. } => *bits,
     }

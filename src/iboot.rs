@@ -391,6 +391,7 @@ pub(crate) mod tests {
             guess_arch_with_basis(&image),
             Some((RawArch::Aarch64, "reset_sequence"))
         );
+        #[cfg(feature = "full")]
         assert_eq!(crate::raw_firmware::payload_kind(&image), "iboot_family");
         let report = inspect(&image, None, None);
         assert_eq!(report.architecture, Some(RawArch::Aarch64));

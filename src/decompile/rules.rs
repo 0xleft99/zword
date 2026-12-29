@@ -149,9 +149,11 @@ pub const BIT_TEST_UPDATE: RuleId = 101;
 pub const COND_AARCH64_SIGNED_ADD: RuleId = 102;
 pub const MBA_ADD: RuleId = 103;
 pub const MBA_CARRY_ADD: RuleId = 104;
+pub const COND_X64_BOUNDARY: RuleId = 105;
+pub const FLAG_X64_OVERFLOW: RuleId = 106;
 
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 105;
+pub const RULE_ID_LIMIT: usize = 107;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -253,6 +255,8 @@ pub static RULES: &[Rule] = &[
         cond_aarch64_signed_add,
         condition
     ),
+    rule!(COND_X64_BOUNDARY, Cond, cond_x64_boundary, condition),
+    rule!(FLAG_X64_OVERFLOW, FlagBit, flag_x64_overflow, condition),
     rule!(COND_SHIFT_RECIPE, Cond, cond_shift_recipe, condition),
     rule!(COND_OVER_SELECT, Cond, cond_over_select, condition),
     rule!(COND_FLOAT_COMPARE, Cond, cond_float_compare, condition),
@@ -1763,6 +1767,111 @@ fn cond_aarch64_signed_add(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     }
 }
 
+/// Signed comparisons of a sum with zero use SF xor OF, not the sign
+/// of the wrapped machine result. Likewise, an overflow test with one
+/// known operand reduces to a single boundary in the signed domain.
+/// Do the threshold arithmetic one width wider, including -MIN.
+fn x64_boundary(cx: &mut Cx<'_>, def: FlagsDef, cc: X86Cc) -> Option<Action> {
+    use X86Cc::{G, Ge, L, Le, No, O};
+    let add = match (def.rule, def.op) {
+        (FlagRule::X86Add | FlagRule::X86Increment, BinaryOp::Add) => true,
+        (FlagRule::X86Subtract | FlagRule::X86Decrement, BinaryOp::Subtract) => false,
+        // ADC and SBB also read CF. A carry-in changes the boundary.
+        _ => return None,
+    };
+    if !matches!(def.bits, 8 | 16 | 32 | 64)
+        || cx.class(def.a) != Class::Int
+        || cx.class(def.b) != Class::Int
+        || cx.bits(def.a) != def.bits
+        || cx.bits(def.b) != def.bits
+    {
+        return None;
+    }
+    let (x, k, left) = if let Some(c) = cx.constant(def.b) {
+        (def.a, c, false)
+    } else {
+        (def.b, cx.constant(def.a)?, true)
+    };
+    let k = sign_extend(k, def.bits) as i128;
+    let min = -(1i128 << (def.bits - 1));
+    let max = -min - 1;
+    let (pred, bound) = match cc {
+        O | No => {
+            let (pred, bound) = if !add && left {
+                // k - x. For k >= 0 the only possible overflow is high.
+                if k >= 0 {
+                    (Pred::Slt, k - max)
+                } else {
+                    (Pred::Sgt, k - min)
+                }
+            } else {
+                let delta = if add { k } else { -k };
+                if delta >= 0 {
+                    (Pred::Sgt, max - delta)
+                } else {
+                    (Pred::Slt, min - delta)
+                }
+            };
+            if pred == Pred::Slt && bound == min || pred == Pred::Sgt && bound == max {
+                cx.consume(def.id);
+                return Some(Action::Rewrite(Op::constant(u128::from(cc == No))));
+            }
+            let (pred, bound) = match (pred, bound) {
+                (Pred::Slt, t) if t == min + 1 => (Pred::Eq, min),
+                (Pred::Sgt, t) if t == max - 1 => (Pred::Eq, max),
+                _ => (pred, bound),
+            };
+            (if cc == O { pred } else { negate(pred) }, bound)
+        }
+        L | Le | Ge | G if add => {
+            if k == min {
+                cx.consume(def.id);
+                return Some(Action::Rewrite(Op::constant(u128::from(matches!(
+                    cc,
+                    L | Le
+                )))));
+            }
+            match cc {
+                L => (Pred::Slt, -k),
+                Ge => (Pred::Sge, -k),
+                Le if k == 1 => (Pred::Slt, 0),
+                G if k == 1 => (Pred::Sge, 0),
+                Le => (Pred::Sle, -k),
+                G => (Pred::Sgt, -k),
+                _ => unreachable!(),
+            }
+        }
+        _ => return None,
+    };
+    cx.consume(def.id);
+    let b = cx.make_const((bound as u128) & low_mask(def.bits), def.bits)?;
+    Some(Action::Rewrite(Op::Cmp { pred, a: x, b }))
+}
+
+fn cond_x64_boundary(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Cond {
+        cc: CondCode::X86(cc),
+        flags,
+    } = cx.op(v)
+    else {
+        return None;
+    };
+    let def = flags_def(cx, flags)?;
+    x64_boundary(cx, def, cc)
+}
+
+fn flag_x64_overflow(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::FlagBit {
+        which: super::hir::Flag::Overflow,
+        flags,
+    } = cx.op(v)
+    else {
+        return None;
+    };
+    let def = flags_def(cx, flags)?;
+    x64_boundary(cx, def, X86Cc::O)
+}
+
 /// A condition on the flags of a shift by a constant count.
 fn cond_shift_recipe(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let Op::Cond {
@@ -2063,6 +2172,7 @@ fn cond_x86_bit_test(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let offset = match &position {
         IrValue::Constant { value, .. } => cx.make_const(u128::from(*value), bits)?,
         IrValue::Read { location } => match location.as_ref() {
+            Location::ComputedByte { .. } => return None,
             Location::Register { slice: index } => {
                 let width = u16::from(index.bits);
                 let read = register_slice(cx, &reads, &args, &index.root, index.low_bit, width)?;

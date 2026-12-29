@@ -31,10 +31,13 @@ pub(crate) enum Profile {
     V3,
     V4,
     V5,
+    V6,
+    V7,
 }
 
 impl Profile {
-    pub(crate) const CURRENT: Self = Self::V5;
+    pub(crate) const CURRENT: Self = Self::V7;
+    const HISTORY: [Self; 6] = [Self::V6, Self::V5, Self::V4, Self::V3, Self::V2, Self::V1];
 
     pub(crate) const fn name(self) -> &'static str {
         match self {
@@ -43,12 +46,14 @@ impl Profile {
             Self::V3 => "cil_pseudocode-v3",
             Self::V4 => "cil_pseudocode-v4",
             Self::V5 => "cil_pseudocode-v5",
+            Self::V6 => "cil_pseudocode-v6",
+            Self::V7 => "cil_pseudocode-v7",
         }
     }
 
     pub(crate) fn from_name(name: &str) -> Result<Self> {
-        [Self::V1, Self::V2, Self::V3, Self::V4, Self::V5]
-            .into_iter()
+        std::iter::once(Self::CURRENT)
+            .chain(Self::HISTORY)
             .find(|profile| profile.name() == name)
             .context("unsupported CIL sweep profile")
     }
@@ -60,6 +65,8 @@ impl Profile {
             Self::V3 => 3,
             Self::V4 => 4,
             Self::V5 => 5,
+            Self::V6 => 6,
+            Self::V7 => 7,
         }
     }
 
@@ -70,6 +77,12 @@ impl Profile {
             Self::V3 => "inferred instruction-level CIL pseudocode v3 with bounded stack analysis",
             Self::V4 => {
                 "inferred instruction-level CIL pseudocode v4 with bounded stack analysis and metadata symbol names"
+            }
+            Self::V7 => {
+                "inferred instruction-level CIL pseudocode v7 with checked exception transfers, memory prefixes and symbolic constrained dispatch"
+            }
+            Self::V6 => {
+                "inferred instruction-level CIL pseudocode v6 with checked exception transfers, stack depths and metadata operands"
             }
             Self::V5 => {
                 "inferred instruction-level CIL pseudocode v5 with bounded stack analysis and checked metadata operands"
@@ -231,6 +244,7 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
     tokens: &[u32],
     path: &Path,
     profile: Profile,
+    cache: &crate::sweep_results::SharedInput<VerifiedSnapshot>,
 ) -> Result<Vec<Isolated<Result<CilPseudocodeArtifact>>>> {
     ensure!(
         tokens.len() <= MAX_BATCH_METHODS,
@@ -269,7 +283,7 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
                     let mut input = None;
                     shared(&mut || {
                         input = Some(snapshot.get_or_init(|| {
-                            VerifiedSnapshot::read(&directory, binary_id, path, false)
+                            cache.get(|| VerifiedSnapshot::read(&directory, binary_id, path, false))
                         }));
                     })?;
                     let input = input
@@ -281,7 +295,7 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
                     if let Some(bytes) = input.bytes.as_deref() {
                         shared(&mut || {
                             parsed.get_or_init(|| {
-                                PseudocodeInput::parse(bytes, profile == Profile::V5)
+                                PseudocodeInput::parse(bytes, profile.schema_version() >= 5)
                             });
                         })?;
                     }
@@ -364,7 +378,7 @@ fn build_method(
     publish(root, directory, &lookup, metadata, lines, profile)
 }
 
-struct VerifiedSnapshot {
+pub(crate) struct VerifiedSnapshot {
     input_size: u64,
     bytes: Option<Vec<u8>>,
 }
@@ -435,7 +449,7 @@ impl VerifiedSnapshot {
                 .push("CIL input exceeds the 64 MiB pseudocode budget".into());
             return Vec::new();
         };
-        match parsed.get_or_init(|| PseudocodeInput::parse(bytes, profile == Profile::V5)) {
+        match parsed.get_or_init(|| PseudocodeInput::parse(bytes, profile.schema_version() >= 5)) {
             Ok(input) => match input.method(metadata.token) {
                 Ok((method, signature)) => {
                     let context = (profile != Profile::V1).then_some(input);
@@ -497,13 +511,17 @@ fn render(
             .push("CIL code interval lies outside the snapshot".into());
         return Vec::new();
     };
-    let analysis = cil_pseudocode::render(
+    let analysis = cil_pseudocode::render_with_options(
         code,
         &body,
         signature,
         context,
-        matches!(profile, Profile::V3 | Profile::V4 | Profile::V5),
-        matches!(profile, Profile::V4 | Profile::V5),
+        cil_pseudocode::RenderOptions {
+            object_semantics: profile.schema_version() >= 3,
+            resolve_names: profile.schema_version() >= 4,
+            check_regions: profile.schema_version() >= 6,
+            extended_prefixes: profile.schema_version() >= 7,
+        },
     );
     metadata.status = analysis.status.to_string();
     if method.body_status == "partial" && metadata.status == "complete" {
@@ -664,7 +682,7 @@ pub fn page(
         artifact_id,
         Profile::CURRENT,
     );
-    for profile in [Profile::V4, Profile::V3, Profile::V2, Profile::V1] {
+    for profile in Profile::HISTORY {
         if !opened.as_ref().is_err_and(|error| {
             error
                 .downcast_ref::<io::Error>()
@@ -858,6 +876,7 @@ mod tests {
             &[second, first],
             &snapshot.path,
             Profile::CURRENT,
+            &Default::default(),
         )?
         .into_iter()
         .map(|member| match member {
@@ -876,6 +895,7 @@ mod tests {
             &[first, second],
             &snapshot.path,
             Profile::CURRENT,
+            &Default::default(),
         )?
         .into_iter()
         .map(|member| match member {
@@ -892,6 +912,7 @@ mod tests {
                 &[first, second + 1],
                 &snapshot.path,
                 Profile::CURRENT,
+                &Default::default(),
             )
             .is_err()
         );

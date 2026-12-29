@@ -1035,6 +1035,52 @@ fn then_a_call(between: &[u8]) -> Vec<u8> {
 const READS_XMM0: &[u8] = &[0xf2, 0x0f, 0x2c, 0xc0, 0xc3];
 
 #[test]
+fn a_later_read_counts_only_if_the_intervening_function_can_preserve_xmm0() {
+    // #174. call half; call inc; mov esi,eax; mov eax,1; call use; xor eax,eax; ret.
+    let inc: &[u8] = &[0x8d, 0x47, 1, 0xc3];
+    let overwrites: &[u8] = &[0x0f, 0x57, 0xc0, 0x8d, 0x47, 1, 0xc3];
+    let sometimes: &[u8] = &[0x85, 0xff, 0x74, 3, 0x0f, 0x57, 0xc0, 0x8d, 0x47, 1, 0xc3];
+    for (helper, reads) in [(inc, true), (overwrites, false), (sometimes, true)] {
+        let mut after = call(0x1005, 0x1180).to_vec();
+        after.extend([0x89, 0xc6, 0xb8, 1, 0, 0, 0]);
+        after.extend(call(0x1005 + after.len() as u64, 0x11c0));
+        after.extend([0x31, 0xc0, 0xc3]);
+        let bytes = code(0x1000, &after, &[(0x180, helper), (0x1c0, READS_XMM0)]);
+        let index = CallerIndex::scan(bytes, &[], None, 0);
+        let entry = 0x1000 + CALLEE;
+        let mut result = index.unread_result(entry).unwrap();
+        assert!(!result.reached_calls.float_read);
+        index.account_for_preserved_floats(&mut result);
+        assert_eq!(result.reached_calls.float_read, reads, "{helper:x?}");
+        assert!(!index.unread_result(entry).unwrap().reached_calls.float_read);
+    }
+}
+
+#[test]
+fn a_float_saved_across_two_calls_can_be_read_or_sent_to_a_variadic_import() {
+    let mut after = call(0x1005, 0x1180).to_vec();
+    after.extend(call(0x100a, 0x1180));
+    let check = |tail: &[u8]| {
+        let bytes = code(
+            0x1000,
+            &[&after[..], tail].concat(),
+            &[(0x180, &[0x8d, 0x47, 1, 0xc3])],
+        );
+        let index = CallerIndex::scan(bytes, &[], None, 0);
+        let mut result = index.unread_result(0x1000 + CALLEE).unwrap();
+        index.account_for_preserved_floats(&mut result);
+        result.reached_calls
+    };
+    assert!(check(READS_XMM0).float_read);
+    // mov eax,1; call [rip + 0]; xor eax,eax; ret
+    let import = check(&[0xb8, 1, 0, 0, 0, 0xff, 0x15, 0, 0, 0, 0, 0x31, 0xc0, 0xc3]);
+    assert_eq!(import.float_callees.len(), 1);
+    assert!(import.float_callees[0].slot && !import.float_callees[0].al_zero);
+    // A new write in the caller kills the carried value as well.
+    assert!(!check(&[PXOR_XMM0, READS_XMM0].concat()).float_read);
+}
+
+#[test]
 fn a_float_register_that_reaches_a_call_is_recorded() {
     let h: &[(u64, &[u8])] = &[(0x180, READS_XMM0)];
     // call f; call h; xor eax, eax; ret: XMM0 is as f left it when h, which
@@ -1135,6 +1181,7 @@ fn a_float_register_that_reaches_a_call_is_recorded() {
     assert!(!new.reached_calls.second);
     let both = UnreadView {
         float_calls: true,
+        preserved_floats: false,
         second_calls: true,
         entries: false,
         body: false,
@@ -1221,7 +1268,11 @@ impl CalleeSource for Scanned {
     }
 
     fn unread_result_viewed(&self, address: u64, view: UnreadView) -> Option<Arc<UnreadResult>> {
-        visible_unread_result(self.0.unread_result(address).map(Arc::new), view)
+        let mut answer = self.0.unread_result(address)?;
+        if view.preserved_floats {
+            self.0.account_for_preserved_floats(&mut answer);
+        }
+        visible_unread_result(Some(Arc::new(answer)), view)
     }
 }
 
@@ -1295,6 +1346,31 @@ fn decompile_units_importing(
 
 /// `double f(double x) { return x * x; }`: mulsd xmm0, xmm0; ret.
 const SQUARE: &[&[u8]] = &[&[0xf2, 0x0f, 0x59, 0xc0], &[0xc3]];
+
+#[test]
+fn an_integer_call_before_printf_does_not_make_the_float_result_void() {
+    // call square; call inc; mov esi,eax; mov eax,1; call printf@plt
+    let mut caller = call(0x1005, 0x11c0).to_vec();
+    caller.extend([0x89, 0xc6, 0xb8, 1, 0, 0, 0]);
+    caller.extend(call(0x1005 + caller.len() as u64, 0x1180));
+    caller.extend([0x31, 0xc0, 0xc3]);
+    let inc: &[u8] = &[0x8d, 0x47, 1, 0xc3];
+    let plt: &[u8] = &[0xff, 0x25, 0, 0, 0, 0];
+    let after = decompile_callee_importing(
+        "elf",
+        SQUARE,
+        &caller,
+        &[(0x180, plt), (0x1c0, inc)],
+        Some("printf"),
+        profile::current(),
+    );
+    let text = after.decompilation.text();
+    assert!(
+        text.contains("double sub_1100(double xmm0)") && text.contains("zw_mulsd("),
+        "{text}"
+    );
+    assert!(!text.contains("overwrites the result registers"), "{text}");
+}
 
 #[test]
 fn a_float_result_passed_straight_into_a_call_is_kept() {
@@ -1585,7 +1661,11 @@ fn registers_cleared_before_a_return_are_no_float_result() {
         assert!(old.contains("void sub_1100("), "{old}");
         assert!(old.contains("overwrites the result registers"), "{old}");
         let after = decompile_callee("elf", &body, &caller, stub, profile::current());
-        assert_eq!(after.decompilation.text(), old);
+        assert_eq!(
+            after.decompilation.text(),
+            old.replace("uint64_t rdi", "uint32_t *rdi")
+                .replace("*(uint32_t*)rdi", "*rdi")
+        );
         assert_eq!(after.decompilation.status, before.decompilation.status);
     }
     // test edi, edi; jz +5; jmp close; then the run and ret: a function
@@ -1779,7 +1859,11 @@ fn a_float_made_before_a_clearing_run_does_not_reach_the_return() {
     assert!(old.contains("void sub_1100("), "{old}");
     assert!(old.contains("overwrites the result registers"), "{old}");
     let after = decompile_callee("elf", body, &caller, stub, profile::current());
-    assert_eq!(after.decompilation.text(), old);
+    assert_eq!(
+        after.decompilation.text(),
+        old.replace("uint64_t rdi", "uint64_t *rdi")
+            .replace("*(uint64_t*)rdi", "*rdi")
+    );
     assert_eq!(after.decompilation.status, before.decompilation.status);
     // test edi, edi; jz +7; mulsd xmm0, xmm0; xor eax, eax; ret; then the
     // run and a second ret: the first return leaves the product in XMM0.
@@ -2082,6 +2166,7 @@ fn the_answer_without_float_calls_is_the_rest_of_the_answer() {
             let entry = 0x1000 + CALLEE;
             let view = UnreadView {
                 float_calls: false,
+                preserved_floats: false,
                 second_calls: true,
                 entries: true,
                 body: true,
@@ -2399,5 +2484,60 @@ fn a_result_every_caller_drops_is_shown_where_the_body_makes_it() {
     let text = after.decompilation.text();
     assert!(text.contains("void sub_1100("), "{text}");
     assert!(text.contains("overwrites the result registers"), "{text}");
-    assert_eq!(text, before.decompilation.text());
+    assert_eq!(
+        before.decompilation.text(),
+        decompile_callee("elf", copy, &dropped, &[], profile::revision_2())
+            .decompilation
+            .text()
+    );
+    assert_eq!(
+        text,
+        before
+            .decompilation
+            .text()
+            .replace(
+                "uint64_t rdi, uint64_t rsi",
+                "const uint32_t *rdi, uint32_t *rsi"
+            )
+            .replace("*(uint32_t*)rsi = *(uint32_t*)rdi", "*rsi = *rdi")
+    );
+}
+
+#[test]
+fn pe_extra_register_read_proves_only_the_positive_case_with_many_callers() {
+    let target = 0xf00;
+    for (use_at, body, expected) in [
+        (3, &[0x89, 0xd0, 0xc3][..], true),   // mov eax,edx
+        (5, &[0x48, 0x85, 0xd2, 0xc3], true), // test rdx,rdx
+        (MAX_CALL_SITES, &[0x89, 0xd0, 0xc3], false),
+        (2, &[0x31, 0xd2, 0x89, 0xd0, 0xc3], false),
+        (2, &[0x30, 0xd2, 0x84, 0xd2, 0xc3], false), // DL overwritten
+        (3, &[0x52, 0x89, 0xd0, 0xc3], false),       // possible alignment push
+        (4, &[0x74, 2, 0x89, 0xd0, 0xc3], false),
+    ] {
+        let mut bytes = vec![0xcc; 0x1000];
+        bytes[target as usize] = 0xc3;
+        for n in 0..=MAX_CALL_SITES {
+            let a = 0x10 + n * 16;
+            bytes[a..a + 5].copy_from_slice(&call(a as u64, target));
+            let tail = if n == use_at {
+                body
+            } else {
+                &[0x31, 0xd2, 0xc3]
+            };
+            bytes[a + 5..a + 5 + tail.len()].copy_from_slice(tail);
+        }
+        let index = CallerIndex::scan(vec![(0, bytes)], &[], None, 0);
+        assert!(!matches!(
+            index.second_result_with_calls(target),
+            Some(SecondResult::Read { .. })
+        ));
+        let observed = index.pe_second_result(target);
+        assert_eq!(
+            matches!(observed,Some(SecondResult::Read{call}) if call==0x10+use_at as u64*16),
+            expected,
+            "{body:x?} {observed:?}"
+        );
+        assert!(!matches!(observed, Some(SecondResult::Unread { .. })));
+    }
 }

@@ -2644,7 +2644,7 @@ pub mod windows_profile {
 
         #[test]
         fn linked_config_requires_user_ownership_even_with_a_private_acl() -> Result<()> {
-            let root = crate::strings::fixtures::Scratch::new("linked-config");
+            let root = crate::test_fixtures::Scratch::new("linked-config");
             let path = root.0.join("saved.json");
             drop(create_private_generated_file(&path)?);
             let file = OpenOptions::new()

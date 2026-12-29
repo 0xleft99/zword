@@ -146,6 +146,7 @@ fn check(code: &[u8], source: &Plt, expect: bool) {
         new.profile.id ^ status.profile.id,
         (1 << 60)
             | (1 << 89)
+            | profile::OUTPUT_REVISION_3
             | (1 << 93)
             | (1 << 94)
             | (1 << 96)

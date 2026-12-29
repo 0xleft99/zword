@@ -127,7 +127,7 @@ fn raise_towards(
 }
 
 /// Start `command`. The process gets the soft limit on open file descriptors
-/// this one started with, also where [`raise_open_file_limit`] raised it.
+/// this one started with, also where `raise_open_file_limit` raised it.
 pub fn spawn(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
     // Held until the process has started, so that no other thread raises the
     // limit in between.

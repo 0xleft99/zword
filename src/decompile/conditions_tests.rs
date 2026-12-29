@@ -757,3 +757,74 @@ fn float_recipes_match_the_nzcv_a_compare_produces() {
     assert_eq!(float_recipe(11), Some(FloatPred::Ult));
     assert_eq!(float_recipe(4), Some(FloatPred::Olt));
 }
+
+#[test]
+fn adx_changes_only_one_flag_and_uses_unsigned_carry_even_for_adox() {
+    use FlagRule::{X86Adcx, X86Adox};
+    for rule in [X86Adcx, X86Adox] {
+        let updated = if rule == X86Adcx {
+            Flag::Carry
+        } else {
+            Flag::Overflow
+        };
+        for which in FLAGS {
+            let expected = if which == updated || which == Flag::Negative {
+                None
+            } else {
+                Some(Form::Previous)
+            };
+            assert_eq!(flag_recipe(rule, which), expected, "{rule:?} {which:?}");
+        }
+        for cc in X86_CODES {
+            use X86Cc::*;
+            let affected = if rule == X86Adcx {
+                matches!(cc, B | Ae | Be | A)
+            } else {
+                matches!(cc, O | No | L | Ge | Le | G)
+            };
+            assert_eq!(x86_recipe(rule, cc), (!affected).then_some(Form::Previous));
+        }
+        for bits in [32, 64] {
+            let limit = 1u128 << bits;
+            let edges = [0, 1, limit / 2 - 1, limit / 2, limit - 2, limit - 1];
+            for cf in [None, Some(false), Some(true)] {
+                for of in [None, Some(false), Some(true)] {
+                    let old = FlagsValue {
+                        cf,
+                        of,
+                        af: Some(true),
+                        pf: Some(false),
+                        zf: Some(true),
+                        sf: Some(false),
+                        ..Default::default()
+                    };
+                    let input = if rule == X86Adcx { cf } else { of };
+                    for l in edges.into_iter().map(Some).chain([None]) {
+                        for r in edges.into_iter().map(Some).chain([None]) {
+                            let expected = l
+                                .zip(r)
+                                .zip(input)
+                                .map(|((l, r), bit)| l + r + u128::from(bit) >= limit);
+                            let new = if rule == X86Adcx {
+                                FlagsValue {
+                                    cf: expected,
+                                    ..old
+                                }
+                            } else {
+                                FlagsValue {
+                                    of: expected,
+                                    ..old
+                                }
+                            };
+                            let flags =
+                                eval::flags(rule, BinaryOp::Add, l, r, bits, Some(&old)).unwrap();
+                            assert_eq!(flags, new, "{rule:?} at {bits} left {l:?} right {r:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(eval::flags(rule, BinaryOp::Add, Some(0), Some(0), 16, None).is_err());
+        assert!(eval::flags(rule, BinaryOp::Subtract, Some(0), Some(0), 64, None).is_err());
+    }
+}

@@ -209,8 +209,16 @@ fn detached_pe_x64_plans_keep_leaf_pins_without_the_call_layer() -> Result<()> {
     let after = read(&fresh)?;
     fixture.assert_only_the_analyzer_differs(entry, &before.0, &after.0)?;
     assert_ne!(after.1, before.1);
-    // Bits 60 and 89 stand over the status bit.
-    assert_eq!(after.2, before.2 | STATUS | (1 << 60) | (1 << 89));
+    // The selected revision includes call sites (bit 12), bits 60 and 89.
+    assert_eq!(
+        after.2,
+        before.2
+            | STATUS
+            | (1 << 60)
+            | semantic_profiles::OUTPUT_REVISION_7
+            | (1 << 89)
+            | (1 << 12)
+    );
     assert_eq!(read(&old)?, before);
     Ok(())
 }
@@ -269,6 +277,8 @@ fn detached_thumb_plans_resume_with_their_own_rendering() -> Result<()> {
     assert_eq!(marked, returns_thumb_calls_key());
     // And the 0.2.5 outputs of bit 60 over those.
     let marked = with_outputs_025(marked);
+    assert_eq!(marked, outputs_025_thumb_calls_key());
+    let marked = with_revision_1(marked);
     assert_eq!(marked, thumb_calls_key());
     let fresh = fixture.prepare();
     assert_eq!(fresh.candidate_count, 3);
@@ -343,6 +353,7 @@ fn mixed_sweep_pins_replay_their_original_ssa_in_both_cache_orders() -> Result<(
         assert_eq!(
             stored(&status.1)? ^ stored(&after.1)?,
             (1 << 60)
+                | semantic_profiles::OUTPUT_REVISION_3
                 | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)

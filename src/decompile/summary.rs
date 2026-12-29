@@ -401,6 +401,21 @@ pub(super) fn real_uses(
     calls: &CallTable,
     call_boundaries: bool,
 ) -> Vec<bool> {
+    uses_with_target(function, calls, call_boundaries, true)
+}
+
+/// The return address used to resume the caller is not an input to the
+/// printed computation. Explicit uses of RA or SP elsewhere still count.
+pub(super) fn printed_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
+    uses_with_target(function, calls, true, false)
+}
+
+fn uses_with_target(
+    function: &Function,
+    calls: &CallTable,
+    call_boundaries: bool,
+    include_target: bool,
+) -> Vec<bool> {
     let mut used = vec![false; function.values.len()];
     let mut work: Vec<ValueId> = Vec::new();
     let mark = |id: ValueId, used: &mut Vec<bool>, work: &mut Vec<ValueId>| {
@@ -454,10 +469,11 @@ pub(super) fn real_uses(
         for &operand in &operands {
             mark(operand, &mut used, &mut work);
         }
-        if let Terminator::Return {
-            target: Some(target),
-            ..
-        } = &block.term
+        if include_target
+            && let Terminator::Return {
+                target: Some(target),
+                ..
+            } = &block.term
         {
             mark(*target, &mut used, &mut work);
         }
@@ -1155,6 +1171,14 @@ pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
         }
         seen.push(id);
         match &function.value(id).op {
+            // A bare clobber of RAX gives no return evidence. Moving an
+            // unknown from a different register into RAX does.
+            Op::Unknown { var: source, .. }
+                if function.copied_unknown_returns
+                    && function.var_is(var, "rax")
+                    && super::pe_calls::VOLATILE
+                        .iter()
+                        .any(|r| function.var_is(*source, r)) => {}
             // An explicit DIT read after a clobber still produces a return
             // value. Its operand is unknown rather than an untouched result
             // register, so the printer keeps it visible.

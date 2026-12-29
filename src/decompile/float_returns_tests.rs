@@ -667,3 +667,59 @@ fn a_value_a_path_may_return_keeps_the_report() {
     let [_, (text, partial)] = clears_a_buffer(0x2000, &[MULTIPLY], &[]);
     assert!(partial, "{text}");
 }
+
+#[test]
+fn packed_xmm0_returns_require_a_complete_value_and_a_reader() {
+    use crate::analysis::test_x64_graph;
+    use crate::decompile::{
+        calls::CalleeSource,
+        pipeline::{self, Context},
+        profile,
+        return_uses::float_results::{FloatResult, Shown},
+        structure_check::{self, TextCheck},
+    };
+    struct Reader;
+    impl CalleeSource for Reader {
+        fn float_result(&self, entry: u64, shown: Shown) -> Option<FloatResult> {
+            (entry == 0x1000 && shown == Shown::Integer).then_some(FloatResult::One)
+        }
+    }
+    for (code, visible) in [
+        (&[0x66, 0x0f, 0xfe, 0xc1, 0xc3][..], true), // paddd
+        (&[0x66, 0x0f, 0xef, 0xc1, 0xc3], true),     // pxor two independent sources
+        (&[0x66, 0x0f, 0xef, 0xc0, 0xc3], false),    // zeroing idiom
+        (&[0x0f, 0x10, 0x01, 0x0f, 0x11, 0x02, 0xc3], false), // load for a store
+        (&[0x85, 0xc9, 0x74, 4, 0x66, 0x0f, 0xfe, 0xc1, 0xc3], false), // one unchanged path
+    ] {
+        let mut g = test_x64_graph(code, 0x1000, 0x1000);
+        g.format = "pe".into();
+        let p = pipeline::run_with(&g, &Context::current(), &Reader);
+        let t = p.decompilation.text();
+        assert_eq!(
+            p.ssa.hir().unwrap().packed_xmm0_return,
+            visible,
+            "{code:x?} {t}"
+        );
+        let outputs = p
+            .decompilation
+            .library_types
+            .as_ref()
+            .map_or(&[][..], |r| r.register_outputs.as_slice());
+        assert_eq!(outputs.len(), usize::from(visible), "{t}");
+        if visible {
+            assert_eq!(outputs[0].register, "xmm0");
+            assert_eq!(outputs[0].bits, 128);
+            assert_eq!(outputs[0].read_after_call, None);
+            assert!(t.contains("uint128_t sub_") && t.contains("return "), "{t}");
+            assert_eq!(
+                structure_check::check(&p.ir, &p, 0..64),
+                TextCheck::Passed { compared: 64 },
+                "{t}"
+            );
+        }
+        let p = pipeline::run(&g, &Context::current());
+        assert!(!p.ssa.hir().unwrap().packed_xmm0_return);
+        let p = pipeline::run_with(&g, &Context::for_profile(profile::revision_2()), &Reader);
+        assert!(!p.ssa.hir().unwrap().packed_xmm0_return);
+    }
+}

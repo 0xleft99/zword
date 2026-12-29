@@ -19,6 +19,7 @@ use super::{
 
 #[path = "aarch64_fp_ir.rs"]
 mod aarch64_fp_ir;
+pub(super) use aarch64_fp_ir::expand_immediate;
 #[path = "aarch64_vector.rs"]
 mod aarch64_vector;
 #[path = "aarch64_vector_fp.rs"]
@@ -209,6 +210,16 @@ pub(super) fn is_conditional_compare(word: u32) -> bool {
 /// lift_conversions`).
 pub(super) fn lift_simd_conversion(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
     aarch64_fp_ir::lift_simd_scalar(word).or_else(|| aarch64_vector_fp::lift_conversions(word))
+}
+
+/// A vector result that used to be dropped by the scalar return printer.
+/// Old lifts are unchanged, only affected output keys advance.
+pub(super) fn writes_packed_v0(word: u32) -> bool {
+    word & 0x9f00_001f == 0x0e00_0000
+        && (aarch64_vector_fp::lift(word).is_some()
+            || aarch64_vector_fp::lift_conversions(word).is_some()
+            || aarch64_vector::lift_integer_arithmetic(word).is_some()
+            || aarch64_vector::lift_integer_compare_add(word).is_some())
 }
 
 pub(super) fn lift_pe_gaps(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {

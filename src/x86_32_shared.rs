@@ -225,6 +225,7 @@ impl Translation<'_> {
 
     fn location(&self, location: Location) -> Option<Location> {
         match location {
+            Location::ComputedByte { .. } => None,
             Location::Register { slice: register } => Some(Location::Register {
                 slice: slice(register)?,
             }),

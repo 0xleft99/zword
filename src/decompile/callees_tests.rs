@@ -1713,3 +1713,170 @@ fn a_function_that_calls_free_last_leaves_nothing_on_each_cpu() {
         assert_eq!(left("stores_own"), Some(NoResult::Kept), "{file}");
     }
 }
+
+/// A compiler can leave a scratch value in EAX after a mutating witness.
+/// A C spelling that looks like the printed Swift name provides no ABI.
+#[test]
+fn intel_swift_mutating_witness_uses_the_abi_only_for_one_observed_definition() {
+    use crate::decompile::pipeline::{self, Context};
+    use crate::decompile::{callee_reads, profile};
+
+    const ENTRY: u64 = 0x1000;
+    const SET: &str = "_$s4Maze4TileOwst";
+    const GET: &str = "_$s4Maze4TileOwet";
+    let mut image = Image::open_snapshot_bytes(
+        Path::new("rows.elf"),
+        crate::strings::fixtures::elf64_code(&[0xc3]).into(),
+    )
+    .unwrap();
+    image.info.format = "macho".into();
+    let symbol = |name: &str| (ENTRY, NameSource::LocalSymbol, name.to_owned(), None);
+    let rows = |raw: &str| Builder {
+        format: "macho".to_owned(),
+        candidates: vec![symbol(raw)],
+        ..Default::default()
+    };
+    // mov eax,esi; add eax,1; mov [rdi],al; ret
+    let code = [0x89, 0xf0, 0x83, 0xc0, 1, 0x88, 0x07, 0xc3];
+    let run = |builder: Builder| {
+        let mut graph = crate::analysis::test_x64_graph(&code, ENTRY, ENTRY);
+        graph.format.clone_from(&builder.format);
+        let names = builder.finish(&image);
+        let output =
+            pipeline::run_owned_with(graph, &Context::for_profile(profile::current()), &names);
+        let body = output.decompilation;
+        let text = body
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let evidence = body.library_types.and_then(|types| types.returns);
+        (text, evidence)
+    };
+    for raw in [
+        SET,
+        "_$s4Maze4TileOwxx",
+        "_$s4Maze4TileOwup",
+        "_$s4Maze4TileOwui",
+    ] {
+        let (text, evidence) = run(rows(raw));
+        assert!(
+            text.contains("void ") && !text.contains("return rsi"),
+            "{text}"
+        );
+        assert!(text.contains("Swift ABI") && text.contains("rdi"), "{text}");
+        let evidence = evidence.unwrap();
+        assert_eq!(evidence.ty, "void");
+        assert_eq!(evidence.source, "symbol");
+        assert_eq!(evidence.via, [raw]);
+        assert!(evidence.role.contains("Swift ABI"));
+    }
+    let mut duplicate = rows(SET);
+    duplicate.candidates.push(symbol(SET));
+    assert!(run(duplicate).0.contains("Swift ABI"));
+    let mut alias = rows(SET);
+    alias.candidates.push(symbol(GET));
+    let mut elsewhere = rows(SET);
+    elsewhere
+        .candidates
+        .push((ENTRY + 32, NameSource::Symbol, SET.into(), None));
+    let mut data = rows(SET);
+    data.data.push((ENTRY + 32, SET.into()));
+    let mut inferred = rows(SET);
+    inferred.candidates[0].1 = NameSource::Identified;
+    let mut import = rows(SET);
+    import.candidates[0].1 = NameSource::ImportStub;
+    let mut partial = rows(SET);
+    partial.partial = true;
+    let mut elf = rows(SET);
+    elf.format = "elf".to_owned();
+    let mut previous = vec![alias, elsewhere, data, inferred, import, partial, elf];
+    previous.extend(
+        [
+            GET,
+            "_$s4Maze4TileOwug",
+            "_$s4Maze4TileOwcp",
+            "_$s4Maze4TileOwstx",
+            "_$s4Maze4TileOw",
+            "_$s!wst",
+            "_storeEnumTagSinglePayload_value_witness_for_Maze_Tile",
+        ]
+        .map(rows),
+    );
+    let check = |builder| {
+        let (text, evidence) = run(builder);
+        assert!(
+            !text.contains("Swift ABI") && text.contains("return "),
+            "{text}"
+        );
+        assert!(!evidence.is_some_and(|row| row.role.contains("Swift ABI")));
+    };
+    for builder in previous {
+        check(builder);
+    }
+    let _old = callee_reads::plan_analysis(crate::analysis::AnalysisProfile::PreSelectedX64);
+    check(rows(SET));
+}
+
+/// The emitter turns an indirect jump into a switch after the ABI reader.
+/// An unresolved branch must not qualify on the strength of a name alone.
+#[test]
+fn intel_swift_witness_checks_resolved_indirect_edges_before_forming_a_switch() -> anyhow::Result<()>
+{
+    use crate::analysis::{AnalysisStatus, Limits, analyze_function};
+    use crate::decompile::pipeline::{self, Context};
+    const ENTRY: u64 = 0x40_1000;
+    const SET: &str = "_$s4Maze4TileOwst";
+    for known in [false, true] {
+        let bytes = crate::jump_table::choice_stores_fixture(known);
+        let mut image = Image::open_snapshot_bytes(Path::new("choice.elf"), bytes.into())?;
+        let mut graph = analyze_function(
+            &image,
+            ENTRY,
+            Limits {
+                max_instructions: 256,
+                max_blocks: 64,
+            },
+        )?;
+        assert_eq!(graph.status == AnalysisStatus::Complete, known);
+        // Supply the Darwin symbol table to the same System V code.
+        graph.format = "macho".into();
+        image.info.format.clone_from(&graph.format);
+        let names = Builder {
+            format: graph.format.clone(),
+            candidates: vec![(ENTRY, NameSource::Symbol, SET.to_owned(), None)],
+            ..Default::default()
+        }
+        .finish(&image);
+        let context = Context::current();
+        let without_symbol = pipeline::run(&graph, &context);
+        let with_symbol = pipeline::run_owned_with(graph, &context, &names);
+        let text = |output: &pipeline::Output| {
+            output
+                .decompilation
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let body = text(&with_symbol);
+        assert_eq!(body.contains("Swift ABI"), known, "{body}");
+        assert_eq!(body.contains("switch ("), known, "{body}");
+        if known {
+            assert_eq!(body.matches("case ").count(), 4, "{body}");
+            assert!(body.contains("void ") && body.contains("rsi"), "{body}");
+            assert!(
+                !body.contains("return ") && !body.contains("0x402000"),
+                "{body}"
+            );
+            assert!(
+                text(&without_symbol).contains("return "),
+                "{}",
+                text(&without_symbol)
+            );
+        }
+    }
+    Ok(())
+}

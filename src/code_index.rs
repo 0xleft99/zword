@@ -64,6 +64,14 @@ const XBE_CODE_INDEX_DISCOVERY_VERSION: u32 = 3;
 /// which a call that only reads its own address starts no function either
 /// (`analysis::only_reads_own_address`, 6).
 const X86_64_CODE_INDEX_DISCOVERY_VERSION: u32 = 6;
+/// Only PE x64 follows validated jump-table successors during discovery.
+fn x86_64_discovery_version(format: &str) -> u32 {
+    if format == "pe" {
+        8
+    } else {
+        X86_64_CODE_INDEX_DISCOVERY_VERSION
+    }
+}
 /// i386 and RISC-V ELF indexes in which a call that only reads its own address
 /// starts no function (`analysis::only_reads_own_address`).
 const LATER_ELF_CODE_INDEX_DISCOVERY_VERSION: u32 = 5;
@@ -73,7 +81,8 @@ const FRAME_STARTS_CODE_INDEX_DISCOVERY_VERSION: u32 = 5;
 /// PE i386 indexes made with hot-patchable functions that start at their
 /// `mov edi, edi` (`DiscoveryPolicy::pe_i386_hotpatch_starts`). (5 names the
 /// discovery of other images.)
-const PE_I386_CODE_INDEX_DISCOVERY_VERSION: u32 = 6;
+/// Version 7 adds MSVC virtual dispatch and SafeSEH entries.
+const PE_I386_CODE_INDEX_DISCOVERY_VERSION: u32 = 7;
 
 /// Whether discovery seeds import stubs from PLT sections (ELF) or refuses
 /// padding starts (PE) for an image of this format and architecture.
@@ -318,6 +327,11 @@ struct Manifest {
     /// without it is rebuilt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pe_i386_discovery_version: Option<u32>,
+    /// ARM32 discovery also read interworking pointers in APS2/RELR.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    arm32_packed_pointers: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    itanium_vtable_starts: bool,
     /// Set for the ELF images whose packed relocation tables `elf_relr`
     /// reads. An index without it, or of another version, is used only for
     /// an image whose stored input shows that it has no such table.
@@ -329,6 +343,9 @@ struct Manifest {
     /// rebuilt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     large_pe_imports: bool,
+    /// The loader ignored protected Mach-O fixups and bounded runtime records.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    macho_runtime: bool,
     /// Set for an ELF image whose file header releases up to 0.2.4 took for
     /// a function (`discovery::elf_header`). An index of such an image
     /// without it can hold references decoded from the header, and is
@@ -1103,13 +1120,19 @@ fn open_pointed(root: &Path, directory: &Path, binary_id: &str) -> Result<Option
     )
     .ok()
     .filter(|(_, manifest)| {
-        (manifest.metadata.format != crate::xbe::FORMAT
-            || manifest.xbe_discovery_version == Some(XBE_CODE_INDEX_DISCOVERY_VERSION))
+        (!crate::go_pclntab::has_legacy_extent_warning(&manifest.metadata.coverage.warnings)
+            || open_snapshot(root, binary_id).is_err())
+            && (manifest.metadata.format != crate::xbe::FORMAT
+                || manifest.xbe_discovery_version == Some(XBE_CODE_INDEX_DISCOVERY_VERSION))
+            && (manifest.metadata.format != "macho"
+                || manifest.macho_runtime
+                || crate::store::known_macho_runtime(root, binary_id) != Some(true))
             && (manifest.large_pe_imports
                 || manifest.metadata.format != "pe"
                 || !crate::store::large_pe_imports(root, binary_id))
             && (!x86_64_stub_discovery(&manifest.metadata.format, &manifest.metadata.architecture)
-                || manifest.x86_64_discovery_version == Some(X86_64_CODE_INDEX_DISCOVERY_VERSION))
+                || manifest.x86_64_discovery_version
+                    == Some(x86_64_discovery_version(&manifest.metadata.format)))
             && (!later_elf_discovery(&manifest.metadata.format, &manifest.metadata.architecture)
                 || manifest.later_elf_discovery_version
                     == Some(LATER_ELF_CODE_INDEX_DISCOVERY_VERSION))
@@ -1121,6 +1144,15 @@ fn open_pointed(root: &Path, directory: &Path, binary_id: &str) -> Result<Option
                 || !started_at_elf_header(directory))
             && (!is_pe_i386(&manifest.metadata.format, &manifest.metadata.architecture)
                 || manifest.pe_i386_discovery_version == Some(PE_I386_CODE_INDEX_DISCOVERY_VERSION))
+            && (manifest.metadata.format != "elf"
+                || manifest.metadata.architecture != "arm"
+                || manifest.arm32_packed_pointers
+                || crate::elf_relr::stored_arm32_packing(directory) == Some(false))
+            && (manifest.itanium_vtable_starts
+                || !crate::classes::discovery::reads(
+                    &manifest.metadata.format,
+                    &manifest.metadata.architecture,
+                ))
             && !(manifest.metadata.format == "elf"
                 && manifest.metadata.architecture == "mips"
                 && crate::mips::is_r5900_file(&directory.join("input.bin")))
@@ -1308,7 +1340,7 @@ fn build(root: &Path, directory: &Path, binary_id: &str, image: &Image) -> Resul
             &image.info.format,
             &image.info.architecture,
         )
-        .then_some(X86_64_CODE_INDEX_DISCOVERY_VERSION),
+        .then_some(x86_64_discovery_version(&image.info.format)),
         later_elf_discovery_version: later_elf_discovery(
             &image.info.format,
             &image.info.architecture,
@@ -1321,8 +1353,15 @@ fn build(root: &Path, directory: &Path, binary_id: &str, image: &Image) -> Resul
         .then_some(FRAME_STARTS_CODE_INDEX_DISCOVERY_VERSION),
         pe_i386_discovery_version: is_pe_i386(&image.info.format, &image.info.architecture)
             .then_some(PE_I386_CODE_INDEX_DISCOVERY_VERSION),
+        arm32_packed_pointers: image.info.format == "elf" && image.info.architecture == "arm",
+        itanium_vtable_starts: crate::classes::discovery::reads(
+            &image.info.format,
+            &image.info.architecture,
+        ),
         elf_relr_version: crate::elf_relr::reads(&image.info.format, &image.info.architecture)
             .then_some(crate::elf_relr::VERSION),
+        macho_runtime: image.info.format == "macho"
+            && crate::store::known_macho_runtime(root, binary_id) == Some(true),
         large_pe_imports: image.info.format == "pe"
             && crate::store::large_pe_imports(root, binary_id),
         elf_header_left_out: image.info.format == "elf" && started_at_elf_header(directory),
@@ -1934,6 +1973,27 @@ fn store_older(
     Ok((id, String::from_utf8(encoded)?))
 }
 
+#[test]
+fn legacy_go_extent_warning_refreshes_the_code_index_pointer() -> Result<()> {
+    let scratch = crate::strings::fixtures::Scratch::new("go-extent-code-index");
+    let root = &scratch.0;
+    let id = crate::native_view::publish(root, &crate::strings::fixtures::elf64())?.binary_id;
+    let first = build_or_open(root, &id)?;
+    let (old, _) = store_older(root, &first, |manifest| {
+        manifest
+            .metadata
+            .coverage
+            .warnings
+            .push(crate::go_pclntab::LEGACY_EXTENT_WARNING.to_owned());
+    })?;
+    let again = build_or_open(root, &id)?;
+    assert!(again.built);
+    assert_eq!(again.index_id, first.index_id);
+    assert!(!build_or_open(root, &id)?.built);
+    assert_eq!(describe(root, &id, &old)?.index_id, old);
+    Ok(())
+}
+
 /// An index that took the file header of a library for code is built again;
 /// one of an image whose header no code maps keeps its ID.
 #[test]
@@ -2166,6 +2226,27 @@ fn an_index_from_before_the_packed_relocations_is_rebuilt_only_with_them() -> Re
             reopened.index_id,
             if has_table { first.index_id } else { old }
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn macho_runtime_code_index_keeps_pinned_history() -> Result<()> {
+    let scratch = crate::strings::fixtures::Scratch::new("macho-runtime-code-index");
+    let root = &scratch.0;
+    for (runtime, protected) in [(true, false), (false, true), (false, false)] {
+        let bytes = crate::store::runtime_fixture(42, runtime, protected);
+        let binary_id = crate::native_view::publish(root, &bytes)?.binary_id;
+        let first = build_or_open(root, &binary_id)?;
+        assert!(first.built);
+        let (old, text) = store_older(root, &first, |m| m.macho_runtime = false)?;
+        assert!(!text.contains("macho_runtime"));
+        assert_eq!(old != first.index_id, runtime || protected);
+        let fresh = build_or_open(root, &binary_id)?;
+        assert_eq!(fresh.built, runtime || protected);
+        assert_eq!(fresh.index_id, first.index_id);
+        assert!(!build_or_open(root, &binary_id)?.built);
+        assert_eq!(describe(root, &binary_id, &old)?.index_id, old);
     }
     Ok(())
 }

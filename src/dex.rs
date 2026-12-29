@@ -2,19 +2,27 @@
 //! Format: https://source.android.com/docs/core/runtime/dex-format
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::Range, sync::Arc};
+
+mod input;
+pub(crate) use input::FORMAT_LIMIT;
+pub use input::{DexBytes, DexFile, FORMAT_BYTES};
 
 #[path = "dalvik.rs"]
 mod dalvik;
 pub(crate) use dalvik::{
     ArrayWidthCheck, COVERAGE as INSTRUCTION_COVERAGE, visit_located_method, visit_method,
 };
+pub(crate) use dalvik::{Code, open_method};
 pub use dalvik::{
     DexIndexKind, DexInstruction, DexInstructionPage, DexInstructionRows, DexOperandIndex,
     DexPayload, DexTarget, DexTargetKind, method_instructions,
 };
 
 const HEADER_SIZE: usize = 0x70;
+const CONTAINER_HEADER_SIZE: usize = 0x78;
+pub(crate) const COMPACT_HEADER_SIZE: usize = 0x88;
+const MAX_LOGICAL_FILES: usize = 1024;
 pub const MAX_ROWS: usize = 64;
 pub const MAX_CODE_UNITS: usize = 2048;
 const MAX_NAME_UNITS: usize = 256;
@@ -60,8 +68,34 @@ impl DexTable {
     }
 }
 
+/// Logical DEX 041 tables use local ID spaces. Class selectors and the
+/// inspection cursor are ordinals across the physical file in header order.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct DexContainerPosition {
+    pub container_size: usize,
+    pub header_offset: usize,
+    pub first_class_index: usize,
+    pub first_method_ordinal: usize,
+}
+
+/// ART Compact DEX 001 extension. These fields retain the encoded values.
+/// Item offsets returned by the reader always refer to the physical snapshot.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct CompactDexHeader {
+    pub feature_flags: u32,
+    pub debug_info_offsets_pos: usize,
+    pub debug_info_offsets_table_offset: usize,
+    pub debug_info_base: u32,
+    pub owned_data_begin: usize,
+    pub owned_data_end: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DexHeader {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact: Option<CompactDexHeader>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<DexContainerPosition>,
     pub version: String,
     pub file_size: usize,
     pub header_size: usize,
@@ -82,6 +116,19 @@ pub struct DexHeader {
     pub data_size: usize,
 }
 
+impl DexHeader {
+    fn tables(&self) -> [DexTable; 6] {
+        [
+            self.string_ids,
+            self.type_ids,
+            self.proto_ids,
+            self.field_ids,
+            self.method_ids,
+            self.class_defs,
+        ]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DexName {
     pub string_index: u32,
@@ -96,6 +143,9 @@ pub struct DexName {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DexClass {
+    /// Physical header of the local type, method and string pools in DEX 041.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dex_header_offset: Option<usize>,
     pub index: usize,
     pub class_def_offset: usize,
     pub class_type_index: u32,
@@ -111,6 +161,12 @@ pub struct DexClass {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DexMethodId {
+    /// Data base of a Compact DEX definition, including its compact code header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_data_offset: Option<usize>,
+    /// When present, this physical offset qualifies the local encoded ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dex_header_offset: Option<usize>,
     pub index: u32,
     pub method_id_offset: usize,
     pub class_type_index: u32,
@@ -147,6 +203,9 @@ pub struct DexInspection {
     pub issue: Option<DexIssue>,
     pub coverage: &'static str,
     pub header: Option<DexHeader>,
+    /// DEX 041 only. Paged with the same start and limit as the class page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logical_headers: Option<DexPage<DexHeader>>,
     pub classes: Option<DexPage<DexClass>>,
     pub methods: Option<DexPage<DexMethodId>>,
 }
@@ -217,7 +276,7 @@ pub struct DexCodePage {
     pub units: Option<DexPage<u16>>,
 }
 
-type ReadResult<T> = Result<T, (DexStatus, DexIssue)>;
+pub(crate) type ReadResult<T> = Result<T, (DexStatus, DexIssue)>;
 
 fn failure(offset: usize, message: &'static str) -> (DexStatus, DexIssue) {
     (
@@ -243,37 +302,53 @@ pub fn recognizes(bytes: &[u8]) -> bool {
     bytes.starts_with(b"dex\n") || bytes.starts_with(b"cdex")
 }
 
-pub fn inspect(
-    bytes: &[u8],
+pub fn inspect<'a>(
+    bytes: impl Into<DexBytes<'a>>,
     class_start: usize,
     class_count: usize,
     method_start: usize,
     method_count: usize,
 ) -> DexInspection {
+    let bytes = bytes.into();
     let mut result = DexInspection {
         status: DexStatus::Partial,
         issue: None,
         coverage: INSPECTION_LIMIT,
         header: None,
+        logical_headers: None,
         classes: None,
         methods: None,
     };
     let parsed = (|| {
-        let dex = Dex::parse(bytes)?;
-        result.header = Some(dex.header.clone());
+        let files = Dex::files(bytes)?;
+        let first = &files[0].header;
+        result.header = Some(first.clone());
+        if first.container.is_some() {
+            result.logical_headers = Some(page(
+                class_start,
+                class_count,
+                files.len(),
+                MAX_ROWS,
+                |ordinal| Ok(files[ordinal].header.clone()),
+            )?);
+        }
+        let last = &files[files.len() - 1];
         result.classes = Some(page(
             class_start,
             class_count,
-            dex.header.class_defs.count,
+            last.classes().end,
             MAX_ROWS,
-            |index| dex.class(index),
+            |index| class_owner(&files, index)?.class(index),
         )?);
         result.methods = Some(page(
             method_start,
             method_count,
-            dex.header.method_ids.count,
+            last.methods().end,
             MAX_ROWS,
-            |index| dex.method(index as u32),
+            |ordinal| {
+                let dex = &files[files.partition_point(|file| file.methods().end <= ordinal)];
+                dex.method((ordinal - dex.methods().start) as u32)
+            },
         )?);
         Ok(())
     })();
@@ -284,12 +359,13 @@ pub fn inspect(
     result
 }
 
-pub fn class_methods(
-    bytes: &[u8],
+pub fn class_methods<'a>(
+    bytes: impl Into<DexBytes<'a>>,
     class_index: usize,
     start: usize,
     count: usize,
 ) -> DexClassMethods {
+    let bytes = bytes.into();
     let mut result = DexClassMethods {
         status: DexStatus::Partial,
         issue: None,
@@ -298,7 +374,8 @@ pub fn class_methods(
         methods: None,
     };
     let parsed = (|| {
-        let dex = Dex::parse(bytes)?;
+        let files = Dex::files(bytes)?;
+        let dex = class_owner(&files, class_index)?;
         let class = dex.class(class_index)?;
         result.class = Some(class.clone());
         let mut members = dex.members(&class)?;
@@ -324,13 +401,14 @@ pub fn class_methods(
     result
 }
 
-pub fn find_defined_methods(
-    bytes: &[u8],
+pub fn find_defined_methods<'a>(
+    bytes: impl Into<DexBytes<'a>>,
     name: &str,
     class_descriptor: Option<&str>,
     start: usize,
     count: usize,
 ) -> DexDefinedMethodMatches {
+    let bytes = bytes.into();
     let mut result = DexDefinedMethodMatches {
         status: DexStatus::Partial,
         issue: None,
@@ -355,55 +433,57 @@ pub fn find_defined_methods(
                 },
             ));
         }
-        let dex = Dex::parse(bytes)?;
-        if dex.header.class_defs.count > MAX_INVENTORIED_METHODS {
+        let files = Dex::files(bytes)?;
+        if files.last().unwrap().classes().end > MAX_INVENTORIED_METHODS {
             return Err(unsupported(
                 96,
                 "DEX class inventory exceeds the scan limit",
             ));
         }
-        let mut class_types = HashSet::new();
         let mut matched_ids = HashSet::new();
         let mut scanned = 0;
         let mut items = Vec::new();
         let page_end = start.saturating_add(count.min(MAX_ROWS));
-        for class_index in 0..dex.header.class_defs.count {
-            let class = dex.class(class_index)?;
-            if !class_types.insert(class.class_type_index) {
-                return Err(failure(
-                    class.class_def_offset,
-                    "duplicate DEX class definition",
-                ));
-            }
-            if let Some(descriptor) = class_descriptor
-                && (class.descriptor.truncated
-                    || class.descriptor.lossy
-                    || class.descriptor.value != descriptor)
-            {
-                continue;
-            }
-            let mut members = dex.members(&class)?;
-            if members.total() > MAX_INVENTORIED_METHODS - scanned {
-                return Err(unsupported(
-                    class.class_data_offset,
-                    "DEX method inventory exceeds the scan limit",
-                ));
-            }
-            scanned += members.total();
-            while let Some(method) = members.next()? {
-                if !dex.method_name_matches(method.method_index, &name_units)? {
+        for dex in &files {
+            let mut class_types = HashSet::new();
+            for class_index in dex.classes() {
+                let class = dex.class(class_index)?;
+                if !class_types.insert(class.class_type_index) {
+                    return Err(failure(
+                        class.class_def_offset,
+                        "duplicate DEX class definition",
+                    ));
+                }
+                if let Some(descriptor) = class_descriptor
+                    && (class.descriptor.truncated
+                        || class.descriptor.lossy
+                        || class.descriptor.value != descriptor)
+                {
                     continue;
                 }
-                let ordinal = matched_ids.len();
-                if !matched_ids.insert(method.method_index) {
-                    return Err(failure(method.offset, "duplicate encoded DEX method ID"));
+                let mut members = dex.members(&class)?;
+                if members.total() > MAX_INVENTORIED_METHODS - scanned {
+                    return Err(unsupported(
+                        class.class_data_offset,
+                        "DEX method inventory exceeds the scan limit",
+                    ));
                 }
-                if (start..page_end).contains(&ordinal) {
-                    items.push(DexDefinedMethodMatch {
-                        class_index,
-                        method_index: method.method_index,
-                        definition: dex.defined_method(method)?,
-                    });
+                scanned += members.total();
+                while let Some(method) = members.next()? {
+                    if !dex.method_name_matches(method.method_index, &name_units)? {
+                        continue;
+                    }
+                    let ordinal = matched_ids.len();
+                    if !matched_ids.insert((dex.header_offset(), method.method_index)) {
+                        return Err(failure(method.offset, "duplicate encoded DEX method ID"));
+                    }
+                    if (start..page_end).contains(&ordinal) {
+                        items.push(DexDefinedMethodMatch {
+                            class_index,
+                            method_index: method.method_index,
+                            definition: dex.defined_method(method)?,
+                        });
+                    }
                 }
             }
         }
@@ -418,7 +498,9 @@ pub fn find_defined_methods(
     result
 }
 
+#[cfg(any(test, feature = "full"))]
 pub(crate) struct JniClassMethods {
+    #[cfg(feature = "full")]
     pub class_def_offset: usize,
     pub declaration: Option<DexDefinedMethod>,
     pub initializer: Option<DexDefinedMethod>,
@@ -426,42 +508,49 @@ pub(crate) struct JniClassMethods {
     pub multiple_initializers: bool,
 }
 
+#[cfg(any(test, feature = "full"))]
 /// Disambiguate a JNI method and its class initializer without allocating
 /// prototypes for every method of the declaring class.
-pub(crate) fn jni_class_methods(
-    bytes: &[u8],
+pub(crate) fn jni_class_methods<'a>(
+    bytes: impl Into<DexBytes<'a>>,
     class_index: usize,
     method_index: u32,
 ) -> ReadResult<JniClassMethods> {
+    let bytes = bytes.into();
     const MAX_CLASSES: usize = 16_384;
     const MAX_METHODS: usize = 4096;
-    let dex = Dex::parse(bytes)?;
+    let files = Dex::files(bytes)?;
+    let dex = class_owner(&files, class_index)?;
     let class = dex.class(class_index)?;
-    if dex.header.class_defs.count > MAX_CLASSES {
+    if files.last().unwrap().classes().end > MAX_CLASSES {
         return Err(unsupported(
             class.class_def_offset,
             "DEX class inventory exceeds the JNI proof limit",
         ));
     }
-    let allows_spaces = dex.header.version == "040";
-    for index in 0..dex.header.class_defs.count {
-        let at = dex
-            .header
-            .class_defs
-            .entry(index)
-            .ok_or_else(|| failure(96, "DEX class table limits disagree"))?;
-        let other = dex.descriptor(read_u32(bytes, at), at)?;
-        if other.truncated {
-            return Err(unsupported(
-                at,
-                "DEX class descriptor exceeds the JNI proof limit",
-            ));
-        }
-        if !other.value.starts_with('L') || descriptor_shorty(&other, allows_spaces).is_err() {
-            return Err(failure(at, "invalid DEX class descriptor for JNI proof"));
-        }
-        if index != class_index && other.value == class.descriptor.value {
-            return Err(unsupported(at, "duplicate DEX declaring class"));
+    for file in &files {
+        let allows_spaces = matches!(file.header.version.as_str(), "040" | "041");
+        for index in file.classes() {
+            let at = file
+                .header
+                .class_defs
+                .entry(index - file.classes().start)
+                .ok_or_else(|| {
+                    failure(file.header_offset() + 96, "DEX class table limits disagree")
+                })?;
+            let other = file.descriptor(bytes.u32(at)?, at)?;
+            if other.truncated {
+                return Err(unsupported(
+                    at,
+                    "DEX class descriptor exceeds the JNI proof limit",
+                ));
+            }
+            if !other.value.starts_with('L') || descriptor_shorty(&other, allows_spaces).is_err() {
+                return Err(failure(at, "invalid DEX class descriptor for JNI proof"));
+            }
+            if index != class_index && other.value == class.descriptor.value {
+                return Err(unsupported(at, "duplicate DEX declaring class"));
+            }
         }
     }
     let mut members = dex.members(&class)?;
@@ -474,13 +563,14 @@ pub(crate) fn jni_class_methods(
     let method_name = |index| dex.method_name(index);
     let selected_name = method_name(method_index)?;
     let mut selected = JniClassMethods {
+        #[cfg(feature = "full")]
         class_def_offset: class.class_def_offset,
         declaration: None,
         initializer: None,
         overloaded: false,
         multiple_initializers: false,
     };
-    let mut same_name = 0;
+    let mut signatures = HashSet::new();
     let mut seen = HashSet::new();
     while let Some(encoded) = members.next()? {
         if !seen.insert(encoded.method_index) {
@@ -493,11 +583,34 @@ pub(crate) fn jni_class_methods(
                 "incomplete DEX name in selected JNI class",
             ));
         }
-        same_name += usize::from(name.value == selected_name.value);
-        if encoded.method_index != method_index && name.value != "<clinit>" {
+        let native_overload =
+            encoded.access_flags & 0x100 != 0 && name.value == selected_name.value;
+        if !native_overload && encoded.method_index != method_index && name.value != "<clinit>" {
             continue;
         }
         let method = dex.defined_method(encoded)?;
+        if native_overload {
+            // JNI long names include the parameter descriptors, never the
+            // return type. Equal argument lists cannot select a unique target.
+            let params = &method.method.parameter_types;
+            if params.len() != method.method.parameter_count
+                || params
+                    .iter()
+                    .any(|p| p.descriptor.lossy || p.descriptor.truncated)
+            {
+                return Err(unsupported(
+                    encoded.offset,
+                    "incomplete JNI parameter descriptors",
+                ));
+            }
+            let signature: Vec<_> = params.iter().map(|p| p.descriptor.value.clone()).collect();
+            if !signatures.insert(signature) {
+                return Err(unsupported(
+                    encoded.offset,
+                    "ambiguous JNI parameter descriptors",
+                ));
+            }
+        }
         if method.method.class_type_index != class.class_type_index
             || method.method.class_descriptor != class.descriptor
         {
@@ -508,33 +621,42 @@ pub(crate) fn jni_class_methods(
         }
         if encoded.method_index == method_index {
             selected.declaration = Some(method);
-        } else if selected.initializer.replace(method).is_some() {
+        } else if name.value == "<clinit>" && selected.initializer.replace(method).is_some() {
             selected.multiple_initializers = true;
         }
     }
-    selected.overloaded = same_name > 1;
+    selected.overloaded = signatures.len() > 1;
     Ok(selected)
 }
 
-pub fn method_code(
-    bytes: &[u8],
+pub fn method_code<'a>(
+    bytes: impl Into<DexBytes<'a>>,
     class_index: usize,
     method_index: u32,
     unit_start: usize,
     unit_count: usize,
 ) -> DexCodePage {
-    read_method_code(bytes, class_index, unit_start, unit_count, |dex| {
+    let bytes = bytes.into();
+    read_method_code(bytes, class_index, unit_start, unit_count, None, |dex| {
         let class = dex.class(class_index)?;
         let mut members = dex.members(&class)?;
+        // Both the direct and virtual lists restart their delta at zero.
+        // A second definition would make this selector ambiguous.
+        let mut found = None;
         while let Some(encoded) = members.next()? {
-            if encoded.method_index == method_index {
-                return Ok(encoded);
+            if encoded.method_index == method_index && found.replace(encoded).is_some() {
+                return Err(failure(
+                    encoded.offset,
+                    "duplicate DEX encoded method in class definition",
+                ));
             }
         }
-        Err(failure(
-            class.class_def_offset,
-            "method ID is not defined in this class",
-        ))
+        found.ok_or_else(|| {
+            failure(
+                class.class_def_offset,
+                "method ID is not defined in this class",
+            )
+        })
     })
 }
 
@@ -543,66 +665,134 @@ pub fn method_code(
 #[derive(Debug)]
 pub(crate) struct DexMethodLocator {
     class_index: u32,
+    // Validated once during inventory. A sweep never rescans preceding headers.
+    header_offset: u32,
+    fixed: Option<Arc<ContainerSections>>,
     encoded: EncodedMethod,
 }
 
 impl DexMethodLocator {
+    fn open<'a>(&self, bytes: DexBytes<'a>) -> ReadResult<Dex<'a>> {
+        let mut dex = Dex::parse_at(bytes, self.header_offset as usize)?;
+        dex.fixed = self.fixed.clone();
+        Ok(dex)
+    }
+
     pub(crate) fn selector(&self) -> (u32, u32) {
         (self.class_index, self.encoded.method_index)
     }
+
+    #[cfg(feature = "full")]
+    pub(crate) fn is_native(&self) -> bool {
+        self.encoded.access_flags & 0x100 != 0
+    }
+
+    #[cfg(feature = "full")]
+    pub(crate) fn has_code(&self) -> bool {
+        self.encoded.code_item_offset.is_some()
+    }
+
+    #[cfg(feature = "full")]
+    pub(crate) fn is_abstract(&self) -> bool {
+        self.encoded.access_flags & 0x400 != 0
+    }
 }
 
-pub(crate) fn method_inventory(bytes: &[u8]) -> ReadResult<Vec<DexMethodLocator>> {
-    let dex = Dex::parse(bytes)?;
+#[cfg(feature = "full")]
+type ClassVisitor<'a> = &'a mut dyn FnMut(Option<&str>);
+
+#[cfg(feature = "full")]
+pub(crate) fn file_headers(
+    bytes: DexBytes<'_>,
+    visit_class: Option<ClassVisitor<'_>>,
+) -> ReadResult<Vec<DexHeader>> {
+    let files = Dex::files(bytes)?;
+    if let Some(visit) = visit_class {
+        // Visit definitions, including classes with no methods. Type IDs
+        // alone would count references to external classes as definitions.
+        for file in &files {
+            let allows_spaces = matches!(file.header.version.as_str(), "040" | "041");
+            for index in file.classes() {
+                let name = file.class(index)?.descriptor;
+                let valid =
+                    name.value.starts_with('L') && descriptor_shorty(&name, allows_spaces).is_ok();
+                visit(valid.then_some(name.value.as_str()));
+            }
+        }
+    }
+    Ok(files.into_iter().map(|file| file.header).collect())
+}
+
+pub(crate) fn method_inventory<'a>(
+    bytes: impl Into<DexBytes<'a>>,
+) -> ReadResult<Vec<DexMethodLocator>> {
+    let bytes = bytes.into();
+    let files = Dex::files(bytes)?;
+    if files.last().unwrap().classes().end > MAX_INVENTORIED_METHODS {
+        return Err(unsupported(
+            96,
+            "DEX class inventory exceeds the scan limit",
+        ));
+    }
     let mut inventory = Vec::new();
-    let mut class_types = HashSet::new();
-    for class_index in 0..dex.header.class_defs.count {
-        let class = dex.class(class_index)?;
-        if !class_types.insert(class.class_type_index) {
-            return Err(failure(
-                class.class_def_offset,
-                "duplicate DEX class definition",
-            ));
-        }
-        let mut members = dex.members(&class)?;
-        if members.total() > MAX_INVENTORIED_METHODS - inventory.len() {
-            return Err(unsupported(
-                class.class_data_offset,
-                "DEX method inventory exceeds the scan limit",
-            ));
-        }
-        let start = inventory.len();
-        while let Some(encoded) = members.next()? {
-            inventory.push(DexMethodLocator {
-                class_index: class_index as u32,
-                encoded,
-            });
-        }
-        let class_methods = &mut inventory[start..];
-        class_methods.sort_unstable_by_key(|locator| locator.encoded.method_index);
-        for pair in class_methods.windows(2) {
-            if pair[0].selector() == pair[1].selector() {
+    for dex in &files {
+        let mut class_types = HashSet::new();
+        for class_index in dex.classes() {
+            let class = dex.class(class_index)?;
+            if !class_types.insert(class.class_type_index) {
                 return Err(failure(
-                    pair[0].encoded.offset.max(pair[1].encoded.offset),
-                    "duplicate DEX encoded method in class definition",
+                    class.class_def_offset,
+                    "duplicate DEX class definition",
                 ));
+            }
+            let mut members = dex.members(&class)?;
+            if members.total() > MAX_INVENTORIED_METHODS - inventory.len() {
+                return Err(unsupported(
+                    class.class_data_offset,
+                    "DEX method inventory exceeds the scan limit",
+                ));
+            }
+            let start = inventory.len();
+            while let Some(encoded) = members.next()? {
+                inventory.push(DexMethodLocator {
+                    class_index: class_index as u32,
+                    header_offset: dex.header_offset() as u32,
+                    fixed: dex.fixed.clone(),
+                    encoded,
+                });
+            }
+            let class_methods = &mut inventory[start..];
+            class_methods.sort_unstable_by_key(|locator| locator.encoded.method_index);
+            for pair in class_methods.windows(2) {
+                if pair[0].selector() == pair[1].selector() {
+                    return Err(failure(
+                        pair[0].encoded.offset.max(pair[1].encoded.offset),
+                        "duplicate DEX encoded method in class definition",
+                    ));
+                }
             }
         }
     }
     Ok(inventory)
 }
 
-fn located_method_code(bytes: &[u8], locator: &DexMethodLocator) -> DexCodePage {
-    read_method_code(bytes, locator.class_index as usize, 0, 0, |_| {
-        Ok(locator.encoded)
-    })
+pub(crate) fn located_method_code(bytes: DexBytes<'_>, locator: &DexMethodLocator) -> DexCodePage {
+    read_method_code(
+        bytes,
+        locator.class_index as usize,
+        0,
+        0,
+        Some(locator),
+        |_| Ok(locator.encoded),
+    )
 }
 
 fn read_method_code(
-    bytes: &[u8],
+    bytes: DexBytes<'_>,
     class_index: usize,
     unit_start: usize,
     unit_count: usize,
+    locator: Option<&DexMethodLocator>,
     locate: impl FnOnce(&Dex<'_>) -> ReadResult<EncodedMethod>,
 ) -> DexCodePage {
     let mut result = DexCodePage {
@@ -615,18 +805,26 @@ fn read_method_code(
         units: None,
     };
     let parsed = (|| {
-        let dex = Dex::parse(bytes)?;
-        let encoded = locate(&dex)?;
+        let files;
+        let located;
+        let dex = if let Some(locator) = locator {
+            located = locator.open(bytes)?;
+            &located
+        } else {
+            files = Dex::files(bytes)?;
+            class_owner(&files, class_index)?
+        };
+        let encoded = locate(dex)?;
         result.method = Some(dex.defined_method(encoded)?);
         if let Some(offset) = encoded.code_item_offset {
-            let item = dex.code_item(offset)?;
+            let item = dex.code_item(offset, encoded.method_index)?;
             let units_start = item.instruction_bytes_offset;
             result.units = Some(page(
                 unit_start,
                 unit_count,
                 item.instruction_code_units,
                 MAX_CODE_UNITS,
-                |index| Ok(read_u16(dex.bytes, units_start + index * 2)),
+                |index| dex.bytes.u16(units_start + index * 2),
             )?);
             result.code_item = Some(item);
         }
@@ -665,9 +863,68 @@ fn page<T>(
 }
 
 struct Dex<'a> {
-    bytes: &'a [u8],
+    bytes: DexBytes<'a>,
     header: DexHeader,
+    data_start: usize,
     data_end: usize,
+    fixed: Option<Arc<ContainerSections>>,
+}
+
+/// Fixed sections in a physical 041 snapshot. Every header can point
+/// forward, so local bounds alone cannot protect the next file's tables.
+/// Built once per inventory and reused by each worker in a sweep.
+#[derive(Debug)]
+struct ContainerSections(Vec<Range<usize>>);
+
+impl ContainerSections {
+    fn collect(files: &[Dex<'_>]) -> ReadResult<Arc<Self>> {
+        let mut ranges = Vec::with_capacity(files.len() * 8);
+        for dex in files {
+            let header = &dex.header;
+            let start = dex.header_offset();
+            ranges.push((start, start + header.header_size, 0, 1));
+            for (kind, table) in header.tables().into_iter().enumerate() {
+                if table.count > 0 {
+                    ranges.push((table.offset, table.end(), kind + 1, table.record_size));
+                }
+            }
+            let map = header.map_offset;
+            let count = dex.bytes.u32(map)? as usize;
+            if count > (dex.data_end - map - 4) / 12 {
+                return Err(failure(map, "DEX map list exceeds the container"));
+            }
+            ranges.push((map, map + 4 + count * 12, 7, 1));
+        }
+        ranges.sort_unstable();
+        let mut fixed: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+        let mut previous = 0;
+        for (start, end, kind, width) in ranges {
+            if let Some(last) = fixed.last_mut()
+                && start < last.end
+            {
+                // Two ID pools may share all or part of the same records.
+                // A map can only be shared from its actual length field.
+                if previous != kind
+                    || kind == 0
+                    || (start - last.start) % width != 0
+                    || (kind == 7 && start != last.start)
+                {
+                    return Err(failure(start, "DEX container fixed sections overlap"));
+                }
+                last.end = last.end.max(end);
+            } else {
+                fixed.push(start..end);
+                previous = kind;
+            }
+        }
+        Ok(Arc::new(Self(fixed)))
+    }
+}
+
+fn class_owner<'s, 'a>(files: &'s [Dex<'a>], index: usize) -> ReadResult<&'s Dex<'a>> {
+    files
+        .get(files.partition_point(|file| file.classes().end <= index))
+        .ok_or_else(|| failure(96, "DEX class index out of range"))
 }
 
 pub(crate) struct DalvikReferences<'a>(Dex<'a>);
@@ -681,6 +938,14 @@ pub(crate) struct DalvikFieldRef {
 pub(crate) struct DalvikMethodRef {
     pub class_descriptor: DexName,
     pub name: DexName,
+    pub prototype: DalvikPrototype,
+}
+
+pub(crate) struct DalvikPrototype {
+    pub index: u16,
+    // Omit the display string if it would be ambiguous or too large.
+    // Slot validation still uses the whole prototype.
+    pub descriptor: Option<String>,
     pub parameter_kinds: Vec<DalvikValueKind>,
     pub return_kind: DalvikValueKind,
 }
@@ -694,13 +959,41 @@ pub(crate) enum DalvikValueKind {
 }
 
 impl<'a> DalvikReferences<'a> {
-    pub(crate) fn data_bounds(&self) -> std::ops::Range<usize> {
-        let header = &self.0.header;
-        header.data_offset..header.data_offset + header.data_size
+    pub(crate) fn data_bounds(&self, offset: usize) -> Range<usize> {
+        self.0.data_start..self.0.item_end(offset)
     }
 
+    #[cfg(test)]
     pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, &'static str> {
-        Dex::parse(bytes)
+        Self::at_header(bytes, None)
+    }
+
+    pub(crate) fn at_header(
+        bytes: impl Into<DexBytes<'a>>,
+        offset: Option<usize>,
+    ) -> Result<Self, &'static str> {
+        let bytes = bytes.into();
+        if bytes.len() >= 8
+            && bytes.array::<8>(0).map_err(|(_, issue)| issue.message)? == *b"dex\n041\0"
+        {
+            return Dex::files(bytes)
+                .map_err(|(_, issue)| issue.message)?
+                .into_iter()
+                .find(|file| file.header_offset() == offset.unwrap_or(0))
+                .map(Self)
+                .ok_or("unknown DEX logical header offset");
+        }
+        Dex::parse_at(bytes, offset.unwrap_or(0))
+            .map(Self)
+            .map_err(|(_, issue)| issue.message)
+    }
+
+    pub(crate) fn at_locator(
+        bytes: impl Into<DexBytes<'a>>,
+        locator: &DexMethodLocator,
+    ) -> Result<Self, &'static str> {
+        locator
+            .open(bytes.into())
             .map(Self)
             .map_err(|(_, issue)| issue.message)
     }
@@ -733,8 +1026,17 @@ impl<'a> DalvikReferences<'a> {
             .0
             .descriptor(index, operand_offset)
             .map_err(|(_, issue)| issue.message)?;
-        let allows_spaces = self.0.header.version == "040";
-        let shorty = if descriptor.truncated {
+        let shorty = self.checked_shorty(&descriptor, operand_offset)?;
+        Ok((descriptor, shorty))
+    }
+
+    fn checked_shorty(
+        &self,
+        descriptor: &DexName,
+        operand_offset: usize,
+    ) -> Result<u8, &'static str> {
+        let allows_spaces = matches!(self.0.header.version.as_str(), "040" | "041");
+        if descriptor.truncated {
             if descriptor.utf16_size as usize > MAX_REFERENCE_DESCRIPTOR_UNITS {
                 return Err(REFERENCE_BUDGET);
             }
@@ -746,11 +1048,57 @@ impl<'a> DalvikReferences<'a> {
                     MAX_REFERENCE_DESCRIPTOR_UNITS,
                 )
                 .map_err(|(_, issue)| issue.message)?;
-            descriptor_shorty(&full, allows_spaces)?
+            descriptor_shorty(&full, allows_spaces)
         } else {
-            descriptor_shorty(&descriptor, allows_spaces)?
-        };
-        Ok((descriptor, shorty))
+            descriptor_shorty(descriptor, allows_spaces)
+        }
+    }
+
+    /// Check the selected definition using the already decoded previews. For
+    /// arguments beyond the preview, resolve the actual type IDs in the list.
+    pub(crate) fn check_definition(&self, method: &DexMethodId) -> Result<(), &'static str> {
+        let at = method.method_id_offset;
+        if !method.class_descriptor.value.starts_with('L') {
+            return Err("DEX class definition has a non-class descriptor");
+        }
+        self.checked_shorty(&method.class_descriptor, at)?;
+        let result =
+            self.checked_shorty(&method.return_descriptor, method.prototype_id_offset + 4)?;
+        let shorty = &method.shorty;
+        if shorty.utf16_size as usize != method.parameter_count + 1
+            || shorty.lossy
+            || shorty.value.as_bytes().first() != Some(&result)
+        {
+            return Err("DEX prototype shorty does not match the descriptors");
+        }
+        if shorty.truncated {
+            return Err(REFERENCE_BUDGET);
+        }
+        if shorty.value.len() != method.parameter_count + 1 {
+            return Err("DEX prototype shorty does not match the descriptors");
+        }
+        for (ordinal, &kind) in shorty.value.as_bytes()[1..].iter().enumerate() {
+            let entry = method.parameters_offset + 4 + ordinal * 2;
+            let expected = match method.parameter_types.get(ordinal) {
+                Some(parameter) => self.checked_shorty(&parameter.descriptor, entry)?,
+                None => {
+                    self.checked_descriptor(
+                        u32::from(
+                            self.0
+                                .bytes
+                                .u16(entry)
+                                .map_err(|(_, issue)| issue.message)?,
+                        ),
+                        entry,
+                    )?
+                    .1
+                }
+            };
+            if kind == b'V' || kind != expected {
+                return Err("DEX prototype shorty does not match the parameter descriptors");
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn field(
@@ -765,19 +1113,32 @@ impl<'a> DalvikReferences<'a> {
             .entry(index as usize)
             .ok_or_else(|| failure(operand_offset, "DEX field index out of range"))
             .map_err(|(_, issue)| issue.message)?;
-        let class_descriptor =
-            self.type_descriptor(u32::from(read_u16(dex.bytes, offset)), offset)?;
+        let class_descriptor = self.type_descriptor(
+            u32::from(dex.bytes.u16(offset).map_err(|(_, issue)| issue.message)?),
+            offset,
+        )?;
         if !class_descriptor.value.starts_with('L') {
             return Err("DEX field definer is not a class descriptor");
         }
-        let descriptor =
-            self.type_descriptor(u32::from(read_u16(dex.bytes, offset + 2)), offset + 2)?;
+        let descriptor = self.type_descriptor(
+            u32::from(
+                dex.bytes
+                    .u16(offset + 2)
+                    .map_err(|(_, issue)| issue.message)?,
+            ),
+            offset + 2,
+        )?;
         if descriptor.value == "V" {
             return Err("DEX field descriptor is void");
         }
         Ok(DalvikFieldRef {
             class_descriptor,
-            name: self.string(read_u32(dex.bytes, offset + 4), offset + 4)?,
+            name: self.string(
+                dex.bytes
+                    .u32(offset + 4)
+                    .map_err(|(_, issue)| issue.message)?,
+                offset + 4,
+            )?,
             descriptor,
         })
     }
@@ -794,21 +1155,52 @@ impl<'a> DalvikReferences<'a> {
             .entry(index as usize)
             .ok_or_else(|| failure(operand_offset, "DEX method index out of range"))
             .map_err(|(_, issue)| issue.message)?;
-        let class_descriptor =
-            self.type_descriptor(u32::from(read_u16(dex.bytes, offset)), offset)?;
+        let class_descriptor = self.type_descriptor(
+            u32::from(dex.bytes.u16(offset).map_err(|(_, issue)| issue.message)?),
+            offset,
+        )?;
         if !class_descriptor.value.starts_with(['L', '[']) {
             return Err("DEX method definer is not a reference descriptor");
         }
-        let proto_index = usize::from(read_u16(dex.bytes, offset + 2));
+        let proto_index = dex
+            .bytes
+            .u16(offset + 2)
+            .map_err(|(_, issue)| issue.message)?;
+        Ok(DalvikMethodRef {
+            class_descriptor,
+            prototype: self.prototype(proto_index)?,
+            name: self.string(
+                dex.bytes
+                    .u32(offset + 4)
+                    .map_err(|(_, issue)| issue.message)?,
+                offset + 4,
+            )?,
+        })
+    }
+
+    pub(crate) fn prototype(&self, index: u16) -> Result<DalvikPrototype, &'static str> {
+        // Leave room for JSON quoting, two escaped names and up to 255
+        // argument slots in a single persisted instruction row.
+        const DISPLAY_BYTES: usize = 512;
+        let dex = &self.0;
         let proto = dex
             .header
             .proto_ids
-            .entry(proto_index)
+            .entry(usize::from(index))
             .ok_or("DEX prototype index out of range")?;
-        let shorty = self.string(read_u32(dex.bytes, proto), proto)?;
-        let (_, return_shorty) =
-            self.checked_descriptor(read_u32(dex.bytes, proto + 4), proto + 4)?;
-        let list = read_u32(dex.bytes, proto + 8) as usize;
+        let shorty = self.string(
+            dex.bytes.u32(proto).map_err(|(_, issue)| issue.message)?,
+            proto,
+        )?;
+        let (result, return_shorty) = self.checked_descriptor(
+            dex.bytes
+                .u32(proto + 4)
+                .map_err(|(_, issue)| issue.message)?,
+            proto + 4,
+        )?;
+        let list = dex
+            .data_pointer(proto + 8)
+            .map_err(|(_, issue)| issue.message)?;
         let count = dex
             .type_list_count(list)
             .map_err(|(_, issue)| issue.message)?;
@@ -823,24 +1215,44 @@ impl<'a> DalvikReferences<'a> {
         {
             return Err("DEX prototype shorty does not match the descriptors");
         }
+        let mut descriptor =
+            (!result.truncated && !result.lossy && result.value.len() + 2 <= DISPLAY_BYTES)
+                .then(|| String::from("("));
         let mut parameter_kinds = Vec::with_capacity(count);
         for (ordinal, &shorty_byte) in shorty_bytes[1..].iter().enumerate() {
             let entry = list + 4 + ordinal * 2;
-            let (_, parameter_shorty) =
-                self.checked_descriptor(u32::from(read_u16(dex.bytes, entry)), entry)?;
+            let (parameter, parameter_shorty) = self.checked_descriptor(
+                u32::from(dex.bytes.u16(entry).map_err(|(_, issue)| issue.message)?),
+                entry,
+            )?;
             if parameter_shorty == b'V' || parameter_shorty != shorty_byte {
                 return Err("DEX prototype shorty does not match the parameter descriptors");
             }
+            if let Some(text) = &mut descriptor {
+                if parameter.truncated
+                    || parameter.lossy
+                    || text.len() + parameter.value.len() + 1 + result.value.len() > DISPLAY_BYTES
+                {
+                    descriptor = None;
+                } else {
+                    text.push_str(&parameter.value);
+                }
+            }
             parameter_kinds.push(dalvik_value_kind(parameter_shorty));
         }
-        Ok(DalvikMethodRef {
-            class_descriptor,
-            name: self.string(read_u32(dex.bytes, offset + 4), offset + 4)?,
+        if let Some(text) = &mut descriptor {
+            text.push(')');
+            text.push_str(&result.value);
+        }
+        Ok(DalvikPrototype {
+            index,
+            descriptor,
             parameter_kinds,
             return_kind: dalvik_value_kind(return_shorty),
         })
     }
 
+    #[cfg(any(test, feature = "full"))]
     pub(crate) fn method_id(&self, index: u32) -> Result<DexMethodId, &'static str> {
         self.0.method(index).map_err(|(_, issue)| issue.message)
     }
@@ -894,65 +1306,167 @@ fn dalvik_value_kind(shorty: u8) -> DalvikValueKind {
 }
 
 impl<'a> Dex<'a> {
-    fn parse(bytes: &'a [u8]) -> ReadResult<Self> {
-        if bytes.starts_with(b"cdex") {
-            return Err(unsupported(0, "Android Compact DEX is unsupported"));
+    fn header_offset(&self) -> usize {
+        self.header.container.map_or(0, |c| c.header_offset)
+    }
+
+    fn classes(&self) -> std::ops::Range<usize> {
+        let start = self.header.container.map_or(0, |c| c.first_class_index);
+        start..start + self.header.class_defs.count
+    }
+
+    fn methods(&self) -> std::ops::Range<usize> {
+        let start = self.header.container.map_or(0, |c| c.first_method_ordinal);
+        start..start + self.header.method_ids.count
+    }
+
+    /// Keep physical offsets intact when logical files share later data.
+    fn files(bytes: impl Into<DexBytes<'a>>) -> ReadResult<smallvec::SmallVec<[Self; 1]>> {
+        let bytes = bytes.into();
+        let mut files = smallvec::SmallVec::<[Self; 1]>::new();
+        let (mut offset, mut classes, mut methods) = (0, 0usize, 0usize);
+        loop {
+            if files.len() >= MAX_LOGICAL_FILES {
+                return Err(unsupported(
+                    offset,
+                    "DEX logical file count exceeds the scan limit",
+                ));
+            }
+            let mut dex = Self::parse_at(bytes, offset)?;
+            if let Some(position) = &mut dex.header.container {
+                position.first_class_index = classes;
+                position.first_method_ordinal = methods;
+            }
+            classes = classes
+                .checked_add(dex.header.class_defs.count)
+                .ok_or_else(|| unsupported(offset + 96, "DEX class ordinal overflow"))?;
+            methods = methods
+                .checked_add(dex.header.method_ids.count)
+                .ok_or_else(|| unsupported(offset + 88, "DEX method ordinal overflow"))?;
+            // parse_at checked that this advances within the snapshot.
+            offset += dex.header.file_size;
+            let single = dex.header.container.is_none();
+            files.push(dex);
+            if single || offset == bytes.len() {
+                if !single {
+                    let fixed = ContainerSections::collect(&files)?;
+                    for file in &mut files {
+                        file.fixed = Some(Arc::clone(&fixed));
+                    }
+                }
+                return Ok(files);
+            }
         }
-        let Some(magic) = bytes.get(..8) else {
-            return Err(failure(0, "truncated DEX magic"));
+    }
+
+    fn parse_at(bytes: DexBytes<'a>, base: usize) -> ReadResult<Self> {
+        let remaining = bytes
+            .len()
+            .checked_sub(base)
+            .ok_or_else(|| failure(base, "missing DEX header"))?;
+        let header = bytes.window(base..base + remaining.min(COMPACT_HEADER_SIZE))?;
+        let raw = &*header;
+        if base != 0 && !raw.starts_with(b"dex\n041\0") {
+            return Err(failure(base, "expected a DEX 041 continuation header"));
+        }
+        let Some(magic) = raw.get(..8) else {
+            return Err(failure(base, "truncated DEX magic"));
         };
-        if !magic.starts_with(b"dex\n")
+        let compact = magic.starts_with(b"cdex");
+        if !(compact || magic.starts_with(b"dex\n"))
             || magic[7] != 0
             || !magic[4..7].iter().all(u8::is_ascii_digit)
         {
-            return Err(failure(0, "invalid DEX magic"));
+            return Err(failure(base, "invalid DEX magic"));
         }
         let version = match &magic[4..7] {
+            b"001" if compact => "001",
+            _ if compact => return Err(unsupported(base + 4, "unsupported Compact DEX version")),
             b"035" => "035",
             b"037" => "037",
             b"038" => "038",
             b"039" => "039",
             b"040" => "040",
-            b"041" => {
-                return Err(unsupported(
-                    4,
-                    "DEX 041 shared-data containers are unsupported",
-                ));
-            }
-            _ => return Err(unsupported(4, "DEX version is unsupported")),
+            b"041" => "041",
+            _ => return Err(unsupported(base + 4, "DEX version is unsupported")),
         };
-        if bytes.len() < HEADER_SIZE {
-            return Err(failure(0, "truncated DEX header"));
+        let shared = version == "041";
+        let expected_size = if compact {
+            COMPACT_HEADER_SIZE
+        } else if shared {
+            CONTAINER_HEADER_SIZE
+        } else {
+            HEADER_SIZE
+        };
+        if raw.len() < expected_size {
+            return Err(failure(base, "truncated DEX header"));
         }
-        let endian_tag = read_u32(bytes, 40);
+        let endian_tag = read_u32(raw, 40);
         match endian_tag {
             0x1234_5678 => {}
-            0x7856_3412 => return Err(unsupported(40, "reverse-endian DEX is unsupported")),
-            _ => return Err(failure(40, "invalid DEX endian tag")),
+            0x7856_3412 => return Err(unsupported(base + 40, "reverse-endian DEX is unsupported")),
+            _ => return Err(failure(base + 40, "invalid DEX endian tag")),
         }
-        let file_size = read_u32(bytes, 32) as usize;
-        if file_size != bytes.len() {
+        let file_size = read_u32(raw, 32) as usize;
+        if file_size < expected_size
+            || file_size > remaining
+            || (!shared && !compact && file_size != remaining)
+            || (shared && file_size < remaining && !file_size.is_multiple_of(4))
+        {
             return Err(failure(
-                32,
+                base + 32,
                 "DEX file size does not match the supplied bytes",
             ));
         }
-        let header_size = read_u32(bytes, 36) as usize;
-        if header_size != HEADER_SIZE {
-            return Err(failure(36, "invalid DEX header size"));
+        let header_size = read_u32(raw, 36) as usize;
+        if header_size != expected_size {
+            return Err(failure(base + 36, "invalid DEX header size"));
         }
+        let container = if shared {
+            let container_size = read_u32(raw, 112) as usize;
+            if container_size != bytes.len() {
+                return Err(failure(
+                    base + 112,
+                    "DEX container size does not match the supplied bytes",
+                ));
+            }
+            if read_u32(raw, 116) as usize != base {
+                return Err(failure(
+                    base + 116,
+                    "DEX header offset does not match its position",
+                ));
+            }
+            Some(DexContainerPosition {
+                container_size,
+                header_offset: base,
+                first_class_index: 0,
+                first_method_ordinal: 0,
+            })
+        } else {
+            None
+        };
+        let header_end = base + header_size;
+        let table_limit = if compact { file_size } else { bytes.len() };
         let table = |at, record_size| -> ReadResult<DexTable> {
-            let count = read_u32(bytes, at) as usize;
-            let offset = read_u32(bytes, at + 4) as usize;
+            let count = read_u32(raw, at) as usize;
+            let offset = read_u32(raw, at + 4) as usize;
             match count {
                 0 if offset == 0 => {}
-                0 => return Err(failure(at + 4, "empty DEX table has a nonzero offset")),
-                _ if offset < HEADER_SIZE
+                0 => {
+                    return Err(failure(
+                        base + at + 4,
+                        "empty DEX table has a nonzero offset",
+                    ));
+                }
+                _ if offset < header_end
                     || offset % 4 != 0
-                    || offset > file_size
-                    || count > (file_size - offset) / record_size =>
+                    || offset > table_limit
+                    || count > (table_limit - offset) / record_size =>
                 {
-                    return Err(failure(at + 4, "DEX table alignment or range is invalid"));
+                    return Err(failure(
+                        base + at + 4,
+                        "DEX table alignment or range is invalid",
+                    ));
                 }
                 _ => {}
             }
@@ -962,41 +1476,91 @@ impl<'a> Dex<'a> {
                 record_size,
             })
         };
-        let data_size = read_u32(bytes, 104) as usize;
-        let data_offset = read_u32(bytes, 108) as usize;
-        if data_offset < HEADER_SIZE
-            || data_offset % 4 != 0
-            || data_size % 4 != 0
-            || data_offset > file_size
-            || data_size > file_size - data_offset
-        {
-            return Err(failure(108, "invalid DEX data section range"));
-        }
-        let data_end = data_offset + data_size;
-        let map_offset = read_u32(bytes, 52) as usize;
-        if map_offset < data_offset
+        let data_size = read_u32(raw, 104) as usize;
+        let data_offset = read_u32(raw, 108) as usize;
+        // Preserve the raw fields in the report. Version 041 retires both.
+        let (data_start, data_end) = if shared {
+            (header_end, bytes.len())
+        } else if compact {
+            // ART stores identifier tables in the main section. A VDEX may
+            // supply the shared data separately, outside the current snapshot.
+            if data_offset < file_size || data_offset % 4 != 0 || data_size % 4 != 0 {
+                return Err(failure(108, "invalid Compact DEX data layout"));
+            }
+            if bytes.len() == file_size && data_size != 0 {
+                return Err(unsupported(
+                    108,
+                    "Compact DEX requires its external data section",
+                ));
+            }
+            let end = data_offset
+                .checked_add(data_size)
+                .filter(|&end| end <= bytes.len())
+                .ok_or_else(|| failure(108, "truncated Compact DEX data section"))?;
+            (data_offset, end)
+        } else {
+            if data_offset < header_end
+                || data_offset % 4 != 0
+                || data_size % 4 != 0
+                || data_offset > file_size
+                || data_size > file_size - data_offset
+            {
+                return Err(failure(base + 108, "invalid DEX data section range"));
+            }
+            (data_offset, data_offset + data_size)
+        };
+        let compact = if compact {
+            let extension = CompactDexHeader {
+                feature_flags: read_u32(raw, 112),
+                debug_info_offsets_pos: read_u32(raw, 116) as usize,
+                debug_info_offsets_table_offset: read_u32(raw, 120) as usize,
+                debug_info_base: read_u32(raw, 124),
+                owned_data_begin: read_u32(raw, 128) as usize,
+                owned_data_end: read_u32(raw, 132) as usize,
+            };
+            if extension.feature_flags & !1 != 0 {
+                return Err(unsupported(112, "unknown Compact DEX feature flags"));
+            }
+            if extension.owned_data_begin > extension.owned_data_end
+                || extension.owned_data_end > data_size
+            {
+                return Err(failure(128, "invalid Compact DEX owned data range"));
+            }
+            Some(extension)
+        } else {
+            None
+        };
+        let data_base = if compact.is_some() { data_start } else { 0 };
+        let map_offset = data_pointer(data_base, read_u32(raw, 52), base + 52)?;
+        if map_offset < data_start
             || map_offset % 4 != 0
             || map_offset.checked_add(4).is_none_or(|end| end > data_end)
         {
-            return Err(failure(52, "invalid DEX map offset"));
+            return Err(failure(base + 52, "invalid DEX map offset"));
         }
-        let link_size = read_u32(bytes, 44) as usize;
-        let link_offset = read_u32(bytes, 48) as usize;
+        let link_size = read_u32(raw, 44) as usize;
+        let link_offset = data_pointer(data_base, read_u32(raw, 48), base + 48)?;
         if (link_size == 0 && link_offset != 0)
             || (link_size != 0
-                && (link_offset < HEADER_SIZE
-                    || link_offset
-                        .checked_add(link_size)
-                        .is_none_or(|end| end > file_size)))
+                && (link_offset < header_end
+                    || link_offset.checked_add(link_size).is_none_or(|end| {
+                        end > if compact.is_some() {
+                            data_end
+                        } else {
+                            bytes.len()
+                        }
+                    })))
         {
-            return Err(failure(48, "invalid DEX link section range"));
+            return Err(failure(base + 48, "invalid DEX link section range"));
         }
         let header = DexHeader {
+            compact,
+            container,
             version: version.into(),
             file_size,
             header_size,
-            checksum: read_u32(bytes, 8),
-            signature: bytes[12..32].try_into().unwrap(),
+            checksum: read_u32(raw, 8),
+            signature: raw[12..32].try_into().unwrap(),
             endian_tag,
             link_size,
             link_offset,
@@ -1010,17 +1574,18 @@ impl<'a> Dex<'a> {
             data_offset,
             data_size,
         };
-        let mut table_end = HEADER_SIZE;
-        for table in [
-            header.string_ids,
-            header.type_ids,
-            header.proto_ids,
-            header.field_ids,
-            header.method_ids,
-            header.class_defs,
-        ] {
+        let mut tables = header.tables();
+        if shared {
+            // A shared pool may follow a later header's local tables.
+            tables.sort_unstable_by_key(|table| table.offset);
+        }
+        let mut table_end = header_end;
+        for table in tables {
             if table.count != 0 {
-                if table.offset < table_end || table.end() > data_offset {
+                if table.offset < table_end
+                    || (!shared && table.end() > data_start)
+                    || (shared && (table.offset..table.end()).contains(&map_offset))
+                {
                     return Err(failure(
                         table.offset,
                         "DEX identifier and class tables overlap or are out of order",
@@ -1032,22 +1597,49 @@ impl<'a> Dex<'a> {
         Ok(Self {
             bytes,
             header,
+            data_start,
             data_end,
+            fixed: None,
         })
     }
 
-    fn data(&self, offset: usize, bytes: usize, alignment: usize) -> ReadResult<&'a [u8]> {
-        if offset < self.header.data_offset
+    // A variable-length cursor is bounded by the next section, including
+    // a later logical header or an identifier pool shared by several files.
+    fn item_end(&self, offset: usize) -> usize {
+        if let Some(fixed) = &self.fixed {
+            let index = fixed.0.partition_point(|range| range.end <= offset);
+            if let Some(next) = fixed.0.get(index) {
+                return next.start;
+            }
+        }
+        self.data_end
+    }
+
+    fn data_base(&self) -> usize {
+        if self.header.compact.is_some() {
+            self.data_start
+        } else {
+            0
+        }
+    }
+
+    fn data_pointer(&self, at: usize) -> ReadResult<usize> {
+        data_pointer(self.data_base(), self.bytes.u32(at)?, at)
+    }
+
+    fn data(&self, offset: usize, bytes: usize, alignment: usize) -> ReadResult<()> {
+        let end = self.item_end(offset);
+        if offset < self.data_start
             || offset % alignment != 0
-            || offset > self.data_end
-            || bytes > self.data_end - offset
+            || offset > end
+            || bytes > end - offset
         {
             return Err(failure(
                 offset,
                 "DEX data item alignment or range is invalid",
             ));
         }
-        Ok(&self.bytes[offset..offset + bytes])
+        Ok(())
     }
 
     fn string(&self, index: u32, source: usize) -> ReadResult<DexName> {
@@ -1107,12 +1699,15 @@ impl<'a> Dex<'a> {
             .string_ids
             .entry(index as usize)
             .ok_or_else(|| failure(source, "DEX string index out of range"))?;
-        let offset = read_u32(self.bytes, id) as usize;
+        let offset = self.data_pointer(id)?;
         self.data(offset, 1, 1)?;
         Ok((
             id,
             Cursor {
-                bytes: &self.bytes[..self.data_end],
+                bytes: self
+                    .bytes
+                    .sub(0..self.item_end(offset))
+                    .ok_or_else(|| failure(offset, "invalid DEX item end"))?,
                 at: offset,
             },
         ))
@@ -1124,24 +1719,28 @@ impl<'a> Dex<'a> {
             .type_ids
             .entry(index as usize)
             .ok_or_else(|| failure(source, "DEX type index out of range"))?;
-        self.string(read_u32(self.bytes, id), id)
+        self.string(self.bytes.u32(id)?, id)
     }
 
     fn class(&self, index: usize) -> ReadResult<DexClass> {
         let offset = self
             .header
             .class_defs
-            .entry(index)
-            .ok_or_else(|| failure(96, "DEX class index out of range"))?;
-        let class_type_index = read_u32(self.bytes, offset);
-        let superclass_type_index = optional_index(read_u32(self.bytes, offset + 8));
+            .entry(
+                index
+                    .checked_sub(self.classes().start)
+                    .unwrap_or(usize::MAX),
+            )
+            .ok_or_else(|| failure(self.header_offset() + 96, "DEX class index out of range"))?;
+        let class_type_index = self.bytes.u32(offset)?;
+        let superclass_type_index = optional_index(self.bytes.u32(offset + 8)?);
         if superclass_type_index.is_some_and(|index| index as usize >= self.header.type_ids.count) {
             return Err(failure(
                 offset + 8,
                 "DEX superclass type index out of range",
             ));
         }
-        let source_file_string_index = optional_index(read_u32(self.bytes, offset + 16));
+        let source_file_string_index = optional_index(self.bytes.u32(offset + 16)?);
         if source_file_string_index
             .is_some_and(|index| index as usize >= self.header.string_ids.count)
         {
@@ -1150,11 +1749,11 @@ impl<'a> Dex<'a> {
                 "DEX source file string index out of range",
             ));
         }
-        let interfaces_offset = read_u32(self.bytes, offset + 12) as usize;
+        let interfaces_offset = self.data_pointer(offset + 12)?;
         self.type_list_count(interfaces_offset)?;
-        let annotations_offset = read_u32(self.bytes, offset + 20) as usize;
-        let class_data_offset = read_u32(self.bytes, offset + 24) as usize;
-        let static_values_offset = read_u32(self.bytes, offset + 28) as usize;
+        let annotations_offset = self.data_pointer(offset + 20)?;
+        let class_data_offset = self.data_pointer(offset + 24)?;
+        let static_values_offset = self.data_pointer(offset + 28)?;
         for (at, minimum, alignment) in [
             (annotations_offset, 16, 4),
             (class_data_offset, 4, 1),
@@ -1165,11 +1764,12 @@ impl<'a> Dex<'a> {
             }
         }
         Ok(DexClass {
+            dex_header_offset: self.header.container.map(|c| c.header_offset),
             index,
             class_def_offset: offset,
             class_type_index,
             descriptor: self.descriptor(class_type_index, offset)?,
-            access_flags: read_u32(self.bytes, offset + 4),
+            access_flags: self.bytes.u32(offset + 4)?,
             superclass_type_index,
             interfaces_offset,
             source_file_string_index,
@@ -1184,8 +1784,8 @@ impl<'a> Dex<'a> {
             return Ok(0);
         }
         self.data(offset, 4, 4)?;
-        let count = read_u32(self.bytes, offset) as usize;
-        if count > (self.data_end - offset - 4) / 2 {
+        let count = self.bytes.u32(offset)? as usize;
+        if count > (self.item_end(offset) - offset - 4) / 2 {
             return Err(failure(offset, "DEX type list exceeds the data section"));
         }
         Ok(count)
@@ -1193,22 +1793,22 @@ impl<'a> Dex<'a> {
 
     fn method(&self, index: u32) -> ReadResult<DexMethodId> {
         let offset = self.method_id_offset(index)?;
-        let class_type_index = u32::from(read_u16(self.bytes, offset));
-        let prototype_index = u32::from(read_u16(self.bytes, offset + 2));
-        let name_index = read_u32(self.bytes, offset + 4);
+        let class_type_index = u32::from(self.bytes.u16(offset)?);
+        let prototype_index = u32::from(self.bytes.u16(offset + 2)?);
+        let name_index = self.bytes.u32(offset + 4)?;
         let prototype_id_offset = self
             .header
             .proto_ids
             .entry(prototype_index as usize)
             .ok_or_else(|| failure(offset + 2, "DEX prototype index out of range"))?;
-        let shorty_index = read_u32(self.bytes, prototype_id_offset);
-        let return_type_index = read_u32(self.bytes, prototype_id_offset + 4);
-        let parameters_offset = read_u32(self.bytes, prototype_id_offset + 8) as usize;
+        let shorty_index = self.bytes.u32(prototype_id_offset)?;
+        let return_type_index = self.bytes.u32(prototype_id_offset + 4)?;
+        let parameters_offset = self.data_pointer(prototype_id_offset + 8)?;
         let parameter_count = self.type_list_count(parameters_offset)?;
         let mut parameter_types = Vec::with_capacity(parameter_count.min(MAX_PARAMETER_TYPES));
         for i in 0..parameter_count.min(MAX_PARAMETER_TYPES) {
             let type_list_entry_offset = parameters_offset + 4 + i * 2;
-            let type_index = u32::from(read_u16(self.bytes, type_list_entry_offset));
+            let type_index = u32::from(self.bytes.u16(type_list_entry_offset)?);
             parameter_types.push(DexParameterType {
                 type_list_entry_offset,
                 type_index,
@@ -1216,6 +1816,8 @@ impl<'a> Dex<'a> {
             });
         }
         Ok(DexMethodId {
+            compact_data_offset: self.header.compact.map(|_| self.data_start),
+            dex_header_offset: self.header.container.map(|c| c.header_offset),
             index,
             method_id_offset: offset,
             class_type_index,
@@ -1236,17 +1838,18 @@ impl<'a> Dex<'a> {
         self.header
             .method_ids
             .entry(index as usize)
-            .ok_or_else(|| failure(88, "DEX method ID out of range"))
+            .ok_or_else(|| failure(self.header_offset() + 88, "DEX method ID out of range"))
     }
 
+    #[cfg(any(test, feature = "full"))]
     fn method_name(&self, index: u32) -> ReadResult<DexName> {
         let at = self.method_id_offset(index)? + 4;
-        self.string(read_u32(self.bytes, at), at)
+        self.string(self.bytes.u32(at)?, at)
     }
 
     fn method_name_matches(&self, index: u32, expected: &[u16]) -> ReadResult<bool> {
         let at = self.method_id_offset(index)? + 4;
-        let (_, mut reader) = self.string_data(read_u32(self.bytes, at), at)?;
+        let (_, mut reader) = self.string_data(self.bytes.u32(at)?, at)?;
         if reader.uleb()? as usize != expected.len() {
             return Ok(false);
         }
@@ -1261,8 +1864,13 @@ impl<'a> Dex<'a> {
     fn members(&self, class: &DexClass) -> ReadResult<Members<'a>> {
         let offset = class.class_data_offset;
         let mut members = Members {
+            source: self.bytes,
+            data_base: self.data_base(),
             reader: Cursor {
-                bytes: &self.bytes[..self.data_end],
+                bytes: self
+                    .bytes
+                    .sub(0..self.item_end(offset))
+                    .ok_or_else(|| failure(offset, "invalid DEX item end"))?,
                 at: offset,
             },
             class_type_index: class.class_type_index,
@@ -1298,7 +1906,7 @@ impl<'a> Dex<'a> {
                 "DEX class exceeds the member scan limit",
             ));
         }
-        if fields * 2 + methods * 3 > self.data_end - members.reader.at {
+        if fields * 2 + methods * 3 > members.reader.bytes.len() - members.reader.at {
             return Err(failure(offset, "DEX class members exceed the data section"));
         }
         for field_count in [static_fields, instance_fields] {
@@ -1311,7 +1919,7 @@ impl<'a> Dex<'a> {
                     .field_ids
                     .entry(previous as usize)
                     .ok_or_else(|| failure(at, "DEX field index out of range"))?;
-                if u32::from(read_u16(self.bytes, field)) != class.class_type_index {
+                if u32::from(self.bytes.u16(field)?) != class.class_type_index {
                     return Err(failure(
                         field,
                         "DEX field owner differs from the class definition",
@@ -1325,7 +1933,11 @@ impl<'a> Dex<'a> {
 
     fn defined_method(&self, encoded: EncodedMethod) -> ReadResult<DexDefinedMethod> {
         if let Some(offset) = encoded.code_item_offset {
-            self.data(offset, 16, 4)?;
+            if self.header.compact.is_some() {
+                self.data(offset, 4, 2)?;
+            } else {
+                self.data(offset, 16, 4)?;
+            }
         }
         Ok(DexDefinedMethod {
             ordinal: encoded.ordinal,
@@ -1338,50 +1950,160 @@ impl<'a> Dex<'a> {
         })
     }
 
-    fn code_item(&self, offset: usize) -> ReadResult<DexCodeItem> {
-        self.data(offset, 16, 4)?;
-        let instruction_bytes_offset = offset + 16;
-        let instruction_code_units = read_u32(self.bytes, offset + 12) as usize;
-        if instruction_code_units > (self.data_end - instruction_bytes_offset) / 2 {
+    fn code_item(&self, offset: usize, method_index: u32) -> ReadResult<DexCodeItem> {
+        let item = if let Some(compact) = self.header.compact {
+            self.compact_code(offset, method_index, compact)?
+        } else {
+            self.data(offset, 16, 4)?;
+            DexCodeItem {
+                offset,
+                registers_size: self.bytes.u16(offset)?,
+                ins_size: self.bytes.u16(offset + 2)?,
+                outs_size: self.bytes.u16(offset + 4)?,
+                tries_size: self.bytes.u16(offset + 6)?,
+                debug_info_offset: self.bytes.u32(offset + 8)? as usize,
+                instruction_bytes_offset: offset + 16,
+                instruction_code_units: self.bytes.u32(offset + 12)? as usize,
+            }
+        };
+        if item.instruction_code_units > (self.data_end - item.instruction_bytes_offset) / 2 {
             return Err(failure(
-                offset + 12,
+                if self.header.compact.is_some() {
+                    offset + 2
+                } else {
+                    offset + 12
+                },
                 "DEX instruction code units exceed the data section",
             ));
         }
-        let registers_size = read_u16(self.bytes, offset);
-        let ins_size = read_u16(self.bytes, offset + 2);
-        if ins_size > registers_size {
+        self.data(
+            item.instruction_bytes_offset,
+            item.instruction_code_units * 2,
+            2,
+        )?;
+        if item.ins_size > item.registers_size {
             return Err(failure(
                 offset + 2,
                 "DEX incoming registers exceed the register file",
             ));
         }
-        let debug_info_offset = read_u32(self.bytes, offset + 8) as usize;
-        if debug_info_offset != 0 {
-            self.data(debug_info_offset, 1, 1)?;
+        if item.debug_info_offset != 0 {
+            self.data(item.debug_info_offset, 1, 1)?;
         }
-        let tries_size = read_u16(self.bytes, offset + 6);
-        if tries_size != 0 {
-            let code_end = instruction_bytes_offset + instruction_code_units * 2;
-            let padding = (instruction_code_units % 2) * 2;
-            self.data(code_end, padding + usize::from(tries_size) * 8 + 1, 2)?;
-            if padding != 0 && read_u16(self.bytes, code_end) != 0 {
+        if item.tries_size != 0 {
+            let code_end = item.instruction_bytes_offset + item.instruction_code_units * 2;
+            let padding = code_end % 4;
+            self.data(code_end, padding + usize::from(item.tries_size) * 8 + 1, 2)?;
+            if padding != 0 && self.bytes.u16(code_end)? != 0 {
                 return Err(failure(
                     code_end,
                     "DEX exception table alignment padding is nonzero",
                 ));
             }
         }
+        Ok(item)
+    }
+
+    fn compact_code(
+        &self,
+        offset: usize,
+        method_index: u32,
+        header: CompactDexHeader,
+    ) -> ReadResult<DexCodeItem> {
+        self.data(offset, 4, 2)?;
+        let fields = self.bytes.u16(offset)?;
+        let counts = self.bytes.u16(offset + 2)?;
+        // The recorded offset points past the optional preheader. Consume
+        // extension words backwards in the order used by ART's reader.
+        let mut start = offset;
+        let mut previous = || {
+            start = start
+                .checked_sub(2)
+                .ok_or_else(|| failure(offset, "truncated Compact DEX preheader"))?;
+            self.data(start, 2, 2)?;
+            self.bytes.u16(start)
+        };
+        let mut units = u32::from(counts >> 5);
+        if counts & 16 != 0 {
+            let low = u32::from(previous()?);
+            let high = u32::from(previous()?);
+            units = units
+                .checked_add((high << 16) | low)
+                .ok_or_else(|| failure(offset + 2, "Compact DEX instruction count overflows"))?;
+        }
+        let mut field = |shift: u32, flag: u16| {
+            let small = (fields >> shift) & 15;
+            let extra = if counts & flag != 0 { previous()? } else { 0 };
+            small
+                .checked_add(extra)
+                .ok_or_else(|| failure(offset, "Compact DEX code field overflows"))
+        };
+        let locals = field(12, 1)?;
+        let ins_size = field(8, 2)?;
+        let registers_size = locals
+            .checked_add(ins_size)
+            .ok_or_else(|| failure(offset, "Compact DEX register count overflows"))?;
         Ok(DexCodeItem {
             offset,
             registers_size,
             ins_size,
-            outs_size: read_u16(self.bytes, offset + 4),
-            tries_size,
-            debug_info_offset,
-            instruction_bytes_offset,
-            instruction_code_units,
+            outs_size: field(4, 4)?,
+            tries_size: field(0, 8)?,
+            debug_info_offset: self.compact_debug_offset(header, method_index as usize)?,
+            instruction_bytes_offset: offset + 4,
+            instruction_code_units: units as usize,
         })
+    }
+
+    fn compact_debug_offset(&self, header: CompactDexHeader, index: usize) -> ReadResult<usize> {
+        // One table entry selects a block of sixteen methods. The presence
+        // mask is big-endian even though the block offsets are little-endian.
+        let base = self
+            .data_start
+            .checked_add(header.debug_info_offsets_pos)
+            .ok_or_else(|| failure(116, "Compact DEX debug offset overflows"))?;
+        self.data(base, 2, 4)?;
+        let table = base
+            .checked_add(header.debug_info_offsets_table_offset)
+            .ok_or_else(|| failure(120, "Compact DEX debug table overflows"))?;
+        let blocks = self.header.method_ids.count.div_ceil(16);
+        self.data(table, blocks * 4, 4)?;
+        let block = index / 16;
+        let entry = table + block * 4;
+        let relative = self.bytes.u32(entry)? as usize;
+        let next = if block + 1 == blocks {
+            header.debug_info_offsets_table_offset
+        } else {
+            self.bytes.u32(entry + 4)? as usize
+        };
+        if next > header.debug_info_offsets_table_offset || relative >= next || next - relative < 2
+        {
+            return Err(failure(entry, "invalid Compact DEX debug block bounds"));
+        }
+        let mut reader = Cursor {
+            bytes: self
+                .bytes
+                .sub(0..base + next)
+                .ok_or_else(|| failure(base, "invalid DEX debug range"))?,
+            at: base + relative,
+        };
+        let mask = u16::from_be_bytes([reader.byte()?, reader.byte()?]);
+        let bit = index % 16;
+        if mask & (1 << bit) == 0 {
+            return Ok(0);
+        }
+        let mut current = header.debug_info_base;
+        for _ in 0..(mask << (15 - bit)).count_ones() {
+            // ART encodes descending offsets with unsigned modular deltas.
+            current = current.wrapping_add(reader.uleb()?);
+            if current == 0 || current as usize >= self.header.data_size {
+                return Err(failure(
+                    reader.at,
+                    "invalid Compact DEX debug information offset",
+                ));
+            }
+        }
+        Ok(self.data_start + current as usize)
     }
 }
 
@@ -1397,6 +2119,8 @@ struct EncodedMethod {
 }
 
 struct Members<'a> {
+    source: DexBytes<'a>,
+    data_base: usize,
     reader: Cursor<'a>,
     class_type_index: u32,
     method_table: DexTable,
@@ -1424,7 +2148,7 @@ impl Members<'_> {
             .method_table
             .entry(method_index as usize)
             .ok_or_else(|| failure(offset, "DEX class method index out of range"))?;
-        if u32::from(read_u16(self.reader.bytes, method)) != self.class_type_index {
+        if u32::from(self.source.u16(method)?) != self.class_type_index {
             return Err(failure(
                 method,
                 "DEX method owner differs from the class definition",
@@ -1432,7 +2156,7 @@ impl Members<'_> {
         }
         let access_flags = self.reader.uleb()?;
         let code_offset_field = self.reader.at;
-        let code_offset = self.reader.uleb()? as usize;
+        let code_offset = data_pointer(self.data_base, self.reader.uleb()?, code_offset_field)?;
         if (code_offset == 0) != (access_flags & (0x100 | 0x400) != 0) {
             return Err(failure(
                 code_offset_field,
@@ -1475,17 +2199,16 @@ fn optional_index(value: u32) -> Option<u32> {
 }
 
 struct Cursor<'a> {
-    bytes: &'a [u8],
+    bytes: DexBytes<'a>,
     at: usize,
 }
 
 impl Cursor<'_> {
     fn byte(&mut self) -> ReadResult<u8> {
-        let value = self
-            .bytes
-            .get(self.at)
-            .copied()
-            .ok_or_else(|| failure(self.at, "truncated DEX data item"))?;
+        if self.at >= self.bytes.len() {
+            return Err(failure(self.at, "truncated DEX data item"));
+        }
+        let [value] = self.bytes.array(self.at)?;
         self.at += 1;
         Ok(value)
     }
@@ -1545,8 +2268,13 @@ impl Cursor<'_> {
     }
 }
 
-fn read_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+// Zero denotes the absence of a data item in both encodings.
+fn data_pointer(base: usize, encoded: u32, at: usize) -> ReadResult<usize> {
+    if encoded == 0 {
+        return Ok(0);
+    }
+    base.checked_add(encoded as usize)
+        .ok_or_else(|| failure(at, "DEX data offset overflows"))
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
@@ -1554,8 +2282,13 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/dex_fixture.rs"]
+mod fixtures;
+
+#[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
+    pub(crate) use super::fixtures::{compact_fixture, container_fixture, fixture};
+    use super::{fixtures::write_u32, *};
 
     fn reference_fixture(parameter_count: u8) -> Vec<u8> {
         let mut bytes = vec![0; 1200];
@@ -1632,16 +2365,16 @@ pub(crate) mod tests {
         let method = refs.method(0, 1112).unwrap();
         assert_eq!(method.class_descriptor.value, "LWidget;");
         assert_eq!(method.name.value, "a");
-        assert_eq!(method.parameter_kinds.len(), 255);
+        assert_eq!(method.prototype.parameter_kinds.len(), 255);
         assert_eq!(
-            method.parameter_kinds[252..],
+            method.prototype.parameter_kinds[252..],
             [
                 DalvikValueKind::Scalar,
                 DalvikValueKind::Wide,
                 DalvikValueKind::Object
             ]
         );
-        assert_eq!(method.return_kind, DalvikValueKind::Object);
+        assert_eq!(method.prototype.return_kind, DalvikValueKind::Object);
     }
 
     #[test]
@@ -1702,72 +2435,403 @@ pub(crate) mod tests {
         assert_eq!(refs.type_descriptor(0, 1112).err(), Some(REFERENCE_BUDGET));
     }
 
-    fn write_u32(bytes: &mut [u8], at: usize, value: u32) {
-        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    #[test]
+    fn compact_dex_rebases_references_and_decodes_halfword_aligned_code() {
+        let bytes = compact_fixture();
+        let report = inspect(&bytes, 0, 2, 0, 2);
+        assert!(report.issue.is_none(), "{:?}", report.issue);
+        let class = &report.classes.unwrap().items[0];
+        assert_eq!(class.descriptor.value, "LWidget;");
+        assert_eq!(
+            (class.class_def_offset, class.class_data_offset),
+            (188, 244)
+        );
+        assert_eq!(class.descriptor.string_data_offset, 224);
+        let matches = find_defined_methods(&bytes, "a", None, 0, 1)
+            .methods
+            .unwrap();
+        assert_eq!(matches.items[0].definition.code_item_offset, Some(270));
+        let page = method_instructions(&bytes, 0, 0, 0, 8);
+        assert!(page.issue.is_none(), "{:?}", page.issue);
+        let code = page.code_item.unwrap();
+        assert_eq!(
+            (code.instruction_bytes_offset, code.instruction_code_units),
+            (274, 3)
+        );
+        assert_eq!(
+            (code.registers_size, code.ins_size, code.debug_info_offset),
+            (1, 0, 305)
+        );
+        assert_eq!(page.instructions.unwrap().items[1].file_offset, 278);
+        assert_eq!(method_inventory(&bytes).unwrap().len(), 2);
+        assert!(method_code(&bytes, 0, 1, 0, 1).code_item.is_none());
     }
 
-    pub(crate) fn fixture() -> Vec<u8> {
-        let mut bytes = vec![0; 376];
-        bytes[..8].copy_from_slice(b"dex\n039\0");
-        for (offset, value) in [
-            (32, 376),
+    #[test]
+    fn compact_dex_distinguishes_external_data_bad_ranges_and_incomplete_code() {
+        let bytes = compact_fixture();
+        assert_eq!(
+            inspect(&bytes[..220], 0, 1, 0, 1).status,
+            DexStatus::Unsupported
+        );
+        for end in (0..bytes.len()).filter(|&end| end != 220) {
+            assert_eq!(
+                inspect(&bytes[..end], 0, 1, 0, 1).status,
+                DexStatus::Failed,
+                "{end}"
+            );
+        }
+        for (at, value) in [
+            (32, 128),
             (36, 112),
-            (40, 0x1234_5678),
-            (52, 252),
-            (56, 4),
-            (60, 112),
-            (64, 2),
-            (68, 128),
-            (72, 1),
-            (76, 136),
-            (88, 2),
-            (92, 148),
-            (96, 1),
-            (100, 164),
-            (104, 180),
-            (108, 196),
-            (112, 196),
-            (116, 206),
-            (120, 209),
-            (124, 212),
-            (132, 1),
-            (136, 1),
-            (140, 1),
-            (152, 2),
-            (160, 3),
-            (168, 1),
-            (172, u32::MAX),
-            (180, u32::MAX),
-            (188, 216),
-            (240, 3),
-            (252, 10),
+            (52, 224),
+            (108, 216),
+            (132, 225),
+            (128, 225),
         ] {
-            write_u32(&mut bytes, offset, value);
+            let mut broken = bytes.clone();
+            write_u32(&mut broken, at, value);
+            assert_eq!(
+                inspect(&broken, 0, 2, 0, 2).status,
+                DexStatus::Failed,
+                "{at}"
+            );
         }
-        bytes[196..215].copy_from_slice(b"\x08LWidget;\0\x01V\0\x01a\0\x01b\0");
-        bytes[216..228].copy_from_slice(&[0, 0, 1, 1, 0, 9, 0xe4, 1, 1, 0x81, 2, 0]);
-        bytes[244..250].copy_from_slice(&[0, 0, 0, 0, 0x0e, 0]);
-        for (i, (kind, count, offset)) in [
-            (0x0000, 1, 0),
-            (0x0001, 4, 112),
-            (0x0002, 2, 128),
-            (0x0003, 1, 136),
-            (0x0005, 2, 148),
-            (0x0006, 1, 164),
-            (0x2002, 4, 196),
-            (0x2000, 1, 216),
-            (0x2001, 1, 228),
-            (0x1000, 1, 252),
-        ]
-        .into_iter()
-        .enumerate()
+        for (at, value) in [
+            (116, 224),
+            (120, u32::MAX),
+            (124, 224),
+            (432, 4),
+            (212, u32::MAX),
+        ] {
+            let mut broken = bytes.clone();
+            write_u32(&mut broken, at, value);
+            assert_eq!(
+                method_code(&broken, 0, 0, 0, 1).status,
+                DexStatus::Failed,
+                "{at}"
+            );
+        }
+        let mut broken = bytes.clone();
+        // Move the class name out of the way so the failing read really is
+        // the second extension word just before the start of the data area.
+        broken.copy_within(224..234, 280);
+        write_u32(&mut broken, 136, 60);
+        broken[250] = 2;
+        broken[224] = 0x10;
+        let result = method_code(&broken, 0, 0, 0, 1);
+        assert_eq!(result.status, DexStatus::Failed);
+        assert_eq!(result.issue.unwrap().offset, Some(218));
+        let mut broken = bytes;
+        broken[272] |= 1;
+        broken[268..270].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(method_code(&broken, 0, 0, 0, 1).status, DexStatus::Failed);
+    }
+
+    #[test]
+    fn compact_dex_debug_blocks_bound_variable_deltas_and_reset_the_base() {
+        let original = compact_fixture();
+        // Extend the two method IDs to 18. Method 16 is the first entry
+        // in the second block and becomes our selected definition.
+        let mut bytes = vec![0; original.len() + 128];
+        bytes[..188].copy_from_slice(&original[..188]);
+        bytes[300..].copy_from_slice(&original[172..]);
+        for (at, value) in [
+            (32, 348),
+            (88, 18),
+            (100, 316),
+            (108, 348),
+            (116, 184),
+            (120, 16),
+            (124, 120),
+        ] {
+            write_u32(&mut bytes, at, value);
+        }
+        bytes[348 + 28] = 16;
+        let base = 348 + 184;
+        // Bits 0, 1, 8 and 15. The second delta is -2 encoded modulo 2^32.
+        bytes[base..base + 13].copy_from_slice(&[
+            0x81, 0x03, 5, 0xfe, 0xff, 0xff, 0xff, 0x0f, 4, 2, 0x00, 0x01, 42,
+        ]);
+        write_u32(&mut bytes, base + 20, 10);
+        let files = Dex::files(&bytes).unwrap();
+        let dex = &files[0];
+        let compact = dex.header.compact.unwrap();
+        for (method, expected) in [
+            (0, 125),
+            (1, 123),
+            (2, 0),
+            (7, 0),
+            (8, 127),
+            (15, 129),
+            (16, 162),
+            (17, 0),
+        ] {
+            let offset = dex.compact_debug_offset(compact, method).unwrap();
+            assert_eq!(offset, if expected == 0 { 0 } else { 348 + expected });
+        }
+        let code = method_code(&bytes, 0, 16, 0, 1).code_item.unwrap();
+        assert_eq!(code.debug_info_offset, 348 + 162);
+        drop(files);
+
+        // A big-endian mask can still refer to entries past a short block.
+        // Reading them must stop before the following block's mask.
+        write_u32(&mut bytes, base + 20, 8);
+        let files = Dex::files(&bytes).unwrap();
+        assert!(files[0].compact_debug_offset(compact, 8).is_err());
+        assert_eq!(
+            files[0].compact_debug_offset(compact, 1).unwrap(),
+            348 + 123
+        );
+    }
+
+    #[test]
+    fn compact_dex_decodes_all_preheader_fields_and_lengths() {
+        let mut bytes = compact_fixture();
+        bytes.resize(220 + 5000, 0);
+        write_u32(&mut bytes, 104, 5000);
+        for (i, word) in [16u16, 32, 48, 64, 0, 2048, 0x1234, (3 << 5) | 31]
+            .iter()
+            .enumerate()
         {
-            let at = 256 + i * 12;
-            write_u32(&mut bytes, at, kind);
-            write_u32(&mut bytes, at + 4, count);
-            write_u32(&mut bytes, at + 8, offset);
+            bytes[258 + i * 2..260 + i * 2].copy_from_slice(&word.to_le_bytes());
         }
-        bytes
+        let page = method_code(&bytes, 0, 0, 0, 1);
+        assert!(page.issue.is_none(), "{:?}", page.issue);
+        let code = page.code_item.unwrap();
+        assert_eq!(
+            (
+                code.registers_size,
+                code.ins_size,
+                code.outs_size,
+                code.tries_size
+            ),
+            (115, 50, 35, 20)
+        );
+        assert_eq!(code.instruction_code_units, 2051);
+        bytes[266] = 1; // another 65536 units are outside the data area
+        assert_eq!(method_code(&bytes, 0, 0, 0, 1).status, DexStatus::Failed);
+    }
+
+    #[test]
+    fn every_standard_dex_version_reaches_the_method_decoder() {
+        for version in [b"035", b"037", b"038", b"039", b"040"] {
+            let mut bytes = fixture();
+            bytes[4..7].copy_from_slice(version);
+            let decoded = method_instructions(&bytes, 0, 0, 0, 8);
+            assert!(decoded.issue.is_none(), "{version:?}: {:?}", decoded.issue);
+            assert_eq!(decoded.code_item.unwrap().instruction_code_units, 3);
+        }
+    }
+
+    #[test]
+    fn dex041_shared_data_and_repeated_method_ids_use_the_owning_header() {
+        let bytes = container_fixture();
+        let info = inspect(&bytes, 0, 1, 1, 2);
+        assert!(info.issue.is_none(), "{:?}", info.issue);
+        let classes = info.classes.unwrap();
+        assert_eq!((classes.total, classes.next_start), (2, Some(1)));
+        assert_eq!(classes.items[0].descriptor.value, "LWidget;");
+        let methods = info.methods.unwrap();
+        assert_eq!((methods.total, methods.next_start), (4, Some(3)));
+        assert_eq!(methods.items[0].index, 1);
+        assert_eq!(methods.items[1].index, 0);
+        assert_eq!(methods.items[1].class_descriptor.value, "LGidget;");
+        let found = find_defined_methods(&bytes, "a", None, 0, 1)
+            .methods
+            .unwrap();
+        assert_eq!((found.total, found.next_start), (2, Some(1)));
+        assert_eq!(
+            found.items[0].definition.method.name.string_data_offset,
+            601
+        );
+        let second = find_defined_methods(&bytes, "a", None, 1, 1)
+            .methods
+            .unwrap();
+        assert_eq!(
+            (second.items[0].class_index, second.items[0].method_index),
+            (1, 0)
+        );
+        assert_eq!(class_methods(&bytes, 1, 0, 8).class.unwrap().index, 1);
+        assert_eq!(
+            method_code(&bytes, 1, 0, 0, 8)
+                .code_item
+                .unwrap()
+                .instruction_bytes_offset,
+            636
+        );
+        assert_eq!(
+            method_inventory(&bytes)
+                .unwrap()
+                .iter()
+                .map(DexMethodLocator::selector)
+                .collect::<Vec<_>>(),
+            [(0, 0), (0, 1), (1, 0), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn dex041_checks_physical_offsets_and_ignores_obsolete_data_bounds() {
+        let mut bytes = container_fixture();
+        // These fields carry no bounds in 041. Even their sum can overflow.
+        write_u32(&mut bytes, 104, u32::MAX);
+        write_u32(&mut bytes, 108, u32::MAX);
+        let second = inspect(&bytes, 1, 1, 0, 0);
+        let headers = second.logical_headers.unwrap();
+        assert_eq!((headers.total, headers.next_start), (2, None));
+        let position = headers.items[0].container.unwrap();
+        assert_eq!(
+            (position.header_offset, position.container_size),
+            (384, 768)
+        );
+        assert_eq!(
+            (position.first_class_index, position.first_method_ordinal),
+            (1, 2)
+        );
+        assert_eq!(
+            second.classes.unwrap().items[0].dex_header_offset,
+            Some(384)
+        );
+        assert_eq!(
+            DalvikReferences::at_header(&bytes, Some(0))
+                .unwrap()
+                .data_bounds(236),
+            120..260
+        );
+        for (at, value) in [
+            (32, 0),
+            (32, 116),
+            (32, 383),
+            (32, u32::MAX),
+            (36, 112),
+            (112, 384),
+            (116, 4),
+            (384, 0),
+            (384 + 32, 0),
+            (384 + 32, 388),
+            (384 + 112, 384),
+            (384 + 116, 0),
+            (384 + 52, 260),
+            (384 + 60, 120),
+            (384 + 60, 384),
+            (384 + 68, 384 + 120),
+            (384 + 100, u32::MAX - 3),
+        ] {
+            let mut broken = bytes.clone();
+            write_u32(&mut broken, at, value);
+            let report = inspect(&broken, 0, 1, 0, 1);
+            assert_eq!(report.status, DexStatus::Failed, "{at} {value}");
+            assert!(report.issue.is_some());
+            assert!(method_inventory(&broken).is_err());
+        }
+        // A reference from the second pool to the first is a backward
+        // reference even if its bytes are a valid string in that other file.
+        write_u32(&mut bytes, 384 + 120, 204);
+        assert_eq!(class_methods(&bytes, 1, 0, 2).status, DexStatus::Failed);
+        assert!(class_methods(&bytes, 0, 0, 2).issue.is_none());
+        assert_eq!(
+            method_code(&bytes, usize::MAX, 0, 0, 1).status,
+            DexStatus::Failed
+        );
+    }
+
+    #[test]
+    fn dex041_rejects_intersections_with_another_logical_files_fixed_sections() {
+        for (at, value) in [(60, 384), (60, 384 + 136), (52, 384), (52, 384 + 204 - 4)] {
+            let mut bytes = container_fixture();
+            write_u32(&mut bytes, at, value);
+            assert_eq!(
+                inspect(&bytes, 0, 0, 0, 0).status,
+                DexStatus::Failed,
+                "{at} {value}"
+            );
+        }
+        let mut bytes = container_fixture();
+        // A class list that looks empty only because it points into the
+        // zeroed checksum field of the next header must not pass inventory.
+        write_u32(&mut bytes, 196, 384 + 8);
+        assert!(method_inventory(&bytes).is_err());
+        let mut bytes = container_fixture();
+        // A string that starts in data but borrows its last byte and zero
+        // terminator from the following map is not a valid item.
+        write_u32(&mut bytes, 120, 259);
+        bytes[259] = 1;
+        assert_eq!(inspect(&bytes, 0, 1, 0, 0).status, DexStatus::Failed);
+        let mut bytes = container_fixture();
+        // The body also cannot consume the following map.
+        write_u32(&mut bytes, 248, 6);
+        let inventory = method_inventory(&bytes).unwrap();
+        assert_eq!(method_code(&bytes, 0, 0, 0, 1).status, DexStatus::Failed);
+        assert_eq!(
+            located_method_code((&bytes).into(), &inventory[0]).status,
+            DexStatus::Failed
+        );
+        let mut shared = container_fixture();
+        // Genuine shared table of the same type, with data beyond it.
+        write_u32(&mut shared, 60, 384 + 120);
+        assert!(inspect(&shared, 0, 2, 0, 4).issue.is_none());
+        assert_eq!(method_inventory(&shared).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn dex041_bounds_header_walk_and_keeps_single_header_coordinates() {
+        let mut one = container_fixture();
+        one.truncate(384);
+        write_u32(&mut one, 112, 384);
+        write_u32(&mut one, 128, 217);
+        assert_eq!(method_inventory(&one).unwrap().len(), 2);
+        for end in 0..one.len() {
+            assert_eq!(inspect(&one[..end], 0, 1, 0, 1).status, DexStatus::Failed);
+        }
+        let mut many = one.repeat(MAX_LOGICAL_FILES + 1);
+        let size = many.len() as u32;
+        for (index, file) in many.chunks_exact_mut(384).enumerate() {
+            let offset = index as u32 * 384;
+            write_u32(file, 112, size);
+            write_u32(file, 116, offset);
+            for at in [52, 60, 68, 76, 92, 100] {
+                write_u32(file, at, offset + read_u32(file, at));
+            }
+        }
+        let report = inspect(&many, 0, 1, 0, 1);
+        assert_eq!(report.status, DexStatus::Unsupported);
+        assert_eq!(report.issue.unwrap().offset, Some(MAX_LOGICAL_FILES * 384));
+    }
+
+    #[test]
+    fn dex041_jni_proof_checks_owners_across_all_local_type_pools() {
+        let mut bytes = container_fixture();
+        let result = jni_class_methods(&bytes, 1, 1).unwrap();
+        let declaration = result.declaration.unwrap();
+        assert_eq!(declaration.method.class_descriptor.value, "LGidget;");
+        assert_eq!(declaration.method.dex_header_offset, Some(384));
+        let references =
+            DalvikReferences::at_header(&bytes, declaration.method.dex_header_offset).unwrap();
+        assert_eq!(
+            references.method(1, 0).unwrap().class_descriptor.value,
+            "LGidget;"
+        );
+        bytes[384 + 206] = b'W';
+        assert!(matches!(
+            jni_class_methods(&bytes, 1, 1),
+            Err((DexStatus::Unsupported, _))
+        ));
+    }
+
+    #[test]
+    fn definition_checks_parameter_descriptors_beyond_the_display_preview() {
+        let mut bytes = reference_fixture(10);
+        let refs = DalvikReferences::parse(&bytes).unwrap();
+        let method = refs.method_id(0).unwrap();
+        assert_eq!(method.parameter_types.len(), MAX_PARAMETER_TYPES);
+        refs.check_definition(&method).unwrap();
+        bytes[516 + 2 * 9] = 2; // J instead of I
+        let refs = DalvikReferences::parse(&bytes).unwrap();
+        assert_eq!(
+            refs.check_definition(&refs.method_id(0).unwrap())
+                .unwrap_err(),
+            "DEX prototype shorty does not match the parameter descriptors"
+        );
     }
 
     #[test]
@@ -1884,6 +2948,10 @@ pub(crate) mod tests {
             failure(224, "duplicate DEX encoded method in class definition")
         );
 
+        let direct = method_code(&duplicate, 0, 1, 0, 1);
+        assert_eq!(direct.status, DexStatus::Failed);
+        assert_eq!(direct.issue.unwrap().offset, Some(224));
+
         let mut invalid_size = fixture();
         write_u32(&mut invalid_size, 240, u32::MAX);
         let mut invalid_opcode = fixture();
@@ -1906,7 +2974,7 @@ pub(crate) mod tests {
                         class_index as usize,
                         method_index,
                         ArrayWidthCheck::Reference,
-                        max_rows,
+                        Some(max_rows),
                         |row| {
                             targeted_rows.push(row);
                             Ok::<(), ()>(())
@@ -1937,7 +3005,9 @@ pub(crate) mod tests {
     #[test]
     fn differentiates_unsupported_and_invalid_inputs() {
         assert!(recognizes(b"cdex001\0"));
-        for magic in [b"cdex001\0", b"dex\n041\0", b"dex\n999\0"] {
+        assert_eq!(inspect(b"dex\n041\0", 0, 1, 0, 1).status, DexStatus::Failed);
+        assert_eq!(inspect(b"cdex001\0", 0, 1, 0, 1).status, DexStatus::Failed);
+        for magic in [b"cdex002\0", b"dex\n999\0"] {
             assert_eq!(inspect(magic, 0, 1, 0, 1).status, DexStatus::Unsupported);
         }
         let mut bytes = fixture();
@@ -1962,7 +3032,7 @@ pub(crate) mod tests {
     #[test]
     fn handles_modified_utf8_and_rejects_overflowing_uleb() {
         let mut reader = Cursor {
-            bytes: &[0xc0, 0x80, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80],
+            bytes: (&[0xc0, 0x80, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80]).into(),
             at: 0,
         };
         let units = [
@@ -1972,7 +3042,7 @@ pub(crate) mod tests {
         ];
         assert_eq!(String::from_utf16(&units).unwrap(), "\0😀");
         let mut reader = Cursor {
-            bytes: &[0xff, 0xff, 0xff, 0xff, 0x10],
+            bytes: (&[0xff, 0xff, 0xff, 0xff, 0x10]).into(),
             at: 0,
         };
         assert_eq!(reader.uleb().unwrap_err().0, DexStatus::Failed);

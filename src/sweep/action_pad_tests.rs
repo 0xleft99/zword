@@ -499,15 +499,13 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
             with_aarch64_call_arguments(with_slot_types(with_tail_jumps(with_arm_operands(
                 with_expressions(newest_key(profile(MACHO_FLOAT_CHECKS_SWEEP_PROFILE))),
             ))));
-        assert_eq!(
-            default.sweep_id,
-            profile_id_for(
-                limits,
-                &with_outputs_025(with_ssa_provenance(
-                    macho_arm64_float_dispatch(&before_dispatch).unwrap()
-                ))
-            )?
-        );
+        let request = with_revision_2(with_outputs_025(with_ssa_provenance(
+            macho_arm64_float_dispatch(&before_dispatch).unwrap(),
+        )));
+        let mut selected = request.clone();
+        selected.selected_tables = true;
+        assert_ne!(default.sweep_id, profile_id_for(limits, &request)?);
+        assert_eq!(default.sweep_id, profile_id_for(limits, &selected)?);
         let mut v183 = before_dispatch;
         v183.name = MACHO_BRANCH_PROOFS_SWEEP_PROFILE.to_owned();
         assert_eq!(
@@ -551,7 +549,10 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
         );
         assert_eq!(
             store.graph(current_row)?.analyzer_version,
-            concat!(identity_version!(), "+reachable-disassembly-call-cycles-v1")
+            concat!(
+                identity_version!(),
+                "+reachable-disassembly-aarch64-selected-v1"
+            )
         );
         let offline = prepare_sweep(&store.root, &store.binary_id, limits)?;
         assert_eq!(offline.sweep_id, default.sweep_id);

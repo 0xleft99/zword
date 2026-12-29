@@ -131,6 +131,7 @@ fn multiboot_segments(length: u64) -> Vec<ViewSegment> {
     gba::rom_parts(length)
         .into_iter()
         .map(|(name, offset, size, executable)| ViewSegment {
+            mode: None,
             name: name.replace("rom", "multiboot"),
             address: gba::MULTIBOOT_BASE + offset,
             file_offset: offset,
@@ -154,6 +155,7 @@ fn segments(length: u64, copies: &[RamCopy]) -> Vec<ViewSegment> {
     let mut rom = |name: &str, start: u64, end: u64, executable: bool| {
         if start < end {
             result.push(ViewSegment {
+                mode: None,
                 name: name.to_owned(),
                 address: gba::ROM_BASE + start,
                 file_offset: start,
@@ -180,6 +182,7 @@ fn segments(length: u64, copies: &[RamCopy]) -> Vec<ViewSegment> {
     for (index, copy) in copies.iter().enumerate() {
         let region = gba::region_at(copy.address).map_or("ram", |region| region.name);
         result.push(ViewSegment {
+            mode: None,
             name: format!("{region}_copy_{index}"),
             address: copy.address,
             file_offset: copy.offset,
@@ -193,6 +196,7 @@ fn segments(length: u64, copies: &[RamCopy]) -> Vec<ViewSegment> {
 }
 
 /// Whether `path` is recognized as a cartridge image.
+#[cfg(zword_commands)]
 pub(crate) fn file_is_rom(path: &Path) -> bool {
     gba::is_rom_file(path)
 }
@@ -364,6 +368,7 @@ pub(crate) fn firmware(
         "user_supplied"
     };
     let view = RawFirmwareView {
+        keil: None,
         version: 1,
         parent_binary_id: parent_id.to_ascii_lowercase(),
         label,

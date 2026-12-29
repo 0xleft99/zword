@@ -595,15 +595,25 @@ fn a_register_jump_to_a_declared_start_not_in_tail_position_stays_a_jump() {
 
 #[test]
 fn an_unmodeled_instruction_before_a_memory_less_jump_leaves_the_jump() {
-    // `pcmpeqd xmm0, xmm0` and `crc32 eax, esi`, which the lifter does not
-    // model, then `mov rax, rdi; jmp rax`. The function names no memory,
+    // Before revision 3 both instructions were opaque. The exact XMM
+    // self-comparison now leaves memory alone. Each is followed by `mov rax, rdi; jmp rax`. The function names no memory,
     // and what the unmodeled instruction did to it is not known: the jump
     // is not given the entry memory.
     for (name, bytes) in [("pcmpeqd", "660f76c0"), ("crc32", "f20f38f1c6")] {
         let graph = lone("x86_64", &[bytes, "4889f8"], "ffe0");
-        for profile in [profile::before_mixed_tail_jumps(), profile::current()] {
+        for profile in [
+            profile::before_mixed_tail_jumps(),
+            profile::revision_2(),
+            profile::current(),
+        ] {
             let output = run(&graph, profile);
             let text = output.decompilation.text();
+            if name == "pcmpeqd" && profile.has_revision_3() {
+                assert!(!text.contains("__opaque"), "{text}");
+                assert_eq!(tail_calls(&output), 1, "{text}");
+                assert!(text.contains("tail call"), "{text}");
+                continue;
+            }
             assert!(
                 text.contains("__opaque(\"instruction semantics are not implemented\");"),
                 "{name}: {text}"

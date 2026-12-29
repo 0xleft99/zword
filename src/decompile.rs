@@ -26,6 +26,7 @@ pub mod arm32_caller_widths;
 pub mod arm32_calls;
 #[cfg(test)]
 mod arm32_carry_text_tests;
+mod arm32_copies;
 mod arm32_float_results;
 #[cfg(test)]
 mod arm32_float_results_tests;
@@ -38,6 +39,7 @@ pub(crate) mod arm_vectors;
 mod array_types_tests;
 pub mod ast;
 pub mod atomic;
+pub mod behavior;
 #[cfg(test)]
 mod bit_count_text_tests;
 pub(crate) mod by_value;
@@ -74,6 +76,7 @@ mod darwin_stack_check;
 #[cfg(test)]
 mod data_symbols_tests;
 pub mod dce;
+mod decision_switch;
 #[cfg(test)]
 mod decl_folds_tests;
 #[cfg(test)]
@@ -170,11 +173,15 @@ pub(crate) mod narrow_results;
 #[cfg(test)]
 mod narrow_results_tests;
 mod no_convention;
+pub(crate) const REGISTER_NOTICE: &str =
+    "// Calling convention unknown. Registers show inputs and possible results.";
 pub mod objc_messages;
 #[cfg(test)]
 mod objc_messages_tests;
 pub mod origin;
 mod outlined;
+#[cfg(test)]
+mod output_revision_tests;
 pub(crate) mod overwritten;
 pub mod pac;
 pub mod pair_results;
@@ -183,7 +190,9 @@ mod partial_causes_tests;
 #[cfg(test)]
 mod pe32_tail_tests;
 pub(crate) mod pe32_thunks;
+mod pe_calls;
 pub(crate) mod pe_catch;
+pub(crate) mod pe_evidence;
 mod pe_stack_probe;
 #[cfg(test)]
 mod pe_stack_probe_tests;
@@ -250,6 +259,7 @@ mod structure_loops;
 mod structure_merge;
 pub mod structure_tail;
 pub mod summary;
+mod swift_witness;
 pub mod switch;
 mod switch_targets;
 #[cfg(test)]
@@ -926,6 +936,10 @@ fn render_instructions(
                 } => {
                     let value = expression.value(value);
                     let rhs = match destination {
+                        Location::ComputedByte { address } => {
+                            let memory = expression.read(&Variable::Memory);
+                            format!("store8({memory}, {}, {value})", expression.value(address))
+                        }
                         Location::Register { slice }
                             if slice.low_bit == 0 && slice.bits == slice.root_bits() =>
                         {
@@ -1079,6 +1093,10 @@ fn render_instructions(
                         FlagRule::X86Add => "x86_add_flags",
                         FlagRule::X86Subtract => "x86_sub_flags",
                         FlagRule::X86AddCarry => "x86_adc_flags",
+                        FlagRule::X86PackedTest => "x86_ptest_flags",
+                        FlagRule::X86StringIndex => "x86_pcmpistri_flags",
+                        FlagRule::X86Adcx => "x86_adcx_flags",
+                        FlagRule::X86Adox => "x86_adox_flags",
                         FlagRule::X86SubtractBorrow => "x86_sbb_flags",
                         FlagRule::X86Logic => "x86_logic_flags",
                         FlagRule::X86Increment => "x86_inc_flags",
@@ -1158,7 +1176,44 @@ fn render_instructions(
                     signed,
                     ia32: false,
                 } => expression.x86_multiply(multiplier, *bits, *signed),
+                Effect::R5900Sync { pipeline: false } => "__r5900_sync_l();".to_owned(),
+                Effect::R5900Sync { pipeline: true } => "__r5900_sync_p();".to_owned(),
+                Effect::R5900Merge { .. } => {
+                    output.result.unknown(
+                        Some(instruction.address),
+                        "EE byte merges are outside the legacy renderer",
+                    );
+                    "unknown_effects();".to_owned()
+                }
+                Effect::R5900Accumulator { .. } => {
+                    output.result.unknown(
+                        Some(instruction.address),
+                        "EE packed accumulators require native rendering",
+                    );
+                    "unknown_effects();".to_owned()
+                }
+                Effect::R5900VuMath { .. } | Effect::R5900Float { .. } => {
+                    output.result.unknown(
+                        Some(instruction.address),
+                        "EE floating-point effects are outside the legacy renderer",
+                    );
+                    "unknown_effects();".to_owned()
+                }
+                Effect::MosArithmetic { .. } => {
+                    output.result.unknown(
+                        Some(instruction.address),
+                        "MOS arithmetic requires native byte registers",
+                    );
+                    "unknown_effects();".to_owned()
+                }
                 // Profile bit 60 only, which no legacy profile has.
+                Effect::X86WordString { .. } | Effect::X86WordArithmetic { .. } => {
+                    output.result.unknown(
+                        Some(instruction.address),
+                        "DOS word effects are outside the legacy renderer",
+                    );
+                    "unknown_effects();".to_owned()
+                }
                 Effect::X86Divide { ia32: true, .. }
                 | Effect::X86WideMultiply { ia32: true, .. }
                 | Effect::X86String { ia32: true, .. }
@@ -1565,6 +1620,13 @@ fn render_instructions(
                     ia32: false,
                 } => expression.x86_string(*op, *element_bits, *repeat),
                 Effect::X86System { op } => match op {
+                    X86SystemOp::DosMachine(op) => match op.literal() {
+                        Some((label, value)) => format!("{}({label}={value:#x});", op.name()),
+                        None => format!("{}();", op.name()),
+                    },
+                    X86SystemOp::DosInterrupt(int) => {
+                        format!("{}({});", int.name(), int.inputs().join(", "))
+                    }
                     X86SystemOp::Syscall => {
                         output.result.unknown(
                             Some(instruction.address),
@@ -1769,6 +1831,9 @@ fn import_annotation(target: &PeImportTarget) -> String {
     let table = match target.table {
         PeImportTable::Ordinary => "PE import",
         PeImportTable::DelayLoad => "PE delay import",
+        PeImportTable::DosFarPointer | PeImportTable::DosSegment => {
+            return format!(" /* DOS MZ relocation to 0x{:x} */", target.slot_address);
+        }
         PeImportTable::NeRelocation => {
             let symbol = match (&target.name, target.ordinal) {
                 (Some(name), _) => name.text.clone(),
@@ -1947,6 +2012,7 @@ impl Expression<'_> {
         let index = self.value(index);
         let prior_flags = self.read(&Variable::Flags);
         let rhs = match target {
+            Location::ComputedByte { .. } => return self.unknown_outputs(),
             Location::Register { slice } => {
                 let root = self.register(slice);
                 format!("x86_{name}{bits}({root}, {index}, {prior_flags})")
@@ -2023,6 +2089,7 @@ impl Expression<'_> {
     /// address, for an x86 effect that updates its destination in place.
     fn x86_target(&mut self, target: &Location) -> (&'static str, String) {
         match target {
+            Location::ComputedByte { .. } => ("_mem", "unknown_address".into()),
             Location::Register { slice } => {
                 ("", format!("{}, {}", self.register(slice), slice.low_bit))
             }
@@ -2187,6 +2254,12 @@ impl Expression<'_> {
             terms.join(" + ")
         };
         let offset = format!("wrap{}({offset})", address.address_bits);
+        if let Some(root) = crate::dos::segment_register(address) {
+            let value = self.read(&Variable::Register {
+                root: root.to_owned(),
+            });
+            return format!("((uint32_t){value} << 4) + {offset}");
+        }
         if let Some(segment) = &address.segment {
             let base = self.read(&Variable::SegmentBase {
                 segment: segment.clone(),
@@ -2204,6 +2277,10 @@ impl Expression<'_> {
     fn value(&mut self, value: &Value) -> String {
         match value {
             Value::Read { location } => match location.as_ref() {
+                Location::ComputedByte { address } => {
+                    let memory = self.read(&Variable::Memory);
+                    format!("load8({memory}, {})", self.value(address))
+                }
                 Location::Register { slice } => self.slice(slice),
                 Location::Memory { address, bits } => {
                     let memory = self.read(&Variable::Memory);
@@ -2288,6 +2365,20 @@ impl Expression<'_> {
                 self.value(right),
                 self.value(ge)
             ),
+            Value::R5900Packed { op, operands } => {
+                if !op.valid_operands(operands) {
+                    return "__invalid_r5900_packed()".to_owned();
+                }
+                let args: Vec<_> = operands.iter().map(|arg| self.value(arg)).collect();
+                format!("__r5900_{}({})", op.mnemonic(), args.join(", "))
+            }
+            Value::R5900Vector { op, operands } => {
+                if !op.valid_operands(operands) {
+                    return "__invalid_r5900_vector()".to_owned();
+                }
+                let args: Vec<_> = operands.iter().map(|arg| self.value(arg)).collect();
+                format!("__r5900_{}({})", op.mnemonic(), args.join(", "))
+            }
             Value::Aarch64Intrinsic { op, operands } => {
                 let operands: Vec<String> =
                     operands.iter().map(|operand| self.value(operand)).collect();
@@ -2316,7 +2407,12 @@ impl Expression<'_> {
                 bits,
                 lane_bits,
             } => {
+                let x86;
                 let name = match op {
+                    PackedBinaryOp::X86(kind) => {
+                        x86 = format!("x86_{}", kind.name(*lane_bits));
+                        &x86
+                    }
                     PackedBinaryOp::Add => "packed_add",
                     PackedBinaryOp::Subtract => "packed_sub",
                     PackedBinaryOp::Multiply => "packed_mul",

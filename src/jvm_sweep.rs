@@ -10,9 +10,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    dex_store::{checked_file, digest},
     jvm_archive::{self, ClassMember, MemberIssue},
     jvm_store::{FORMAT, JvmInputCache, Profile, build_sweep_batch},
+    store::{checked_file, digest},
     store::{object_directory, trust, validate_binary_id},
     sweep::{SweepResultStatus, SweepStatus, publish_json},
     sweep_results::{
@@ -25,6 +25,7 @@ const MAX_METHODS: usize = 1_000_000;
 const MAX_PLAN_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_SLICE: usize = sweep_results::MAX_BATCH_ROWS;
 pub const MAX_PAGE: usize = 128;
+pub const MAX_WORKERS: usize = sweep_results::MAX_BATCH_WORKERS;
 pub const MAX_CLASS_PAGE: usize = 32;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -229,7 +230,16 @@ pub fn prepare_with_snapshot(
     binary_id: &str,
     path: &Path,
 ) -> Result<Progress> {
-    let profile = Profile::CURRENT;
+    prepare_profile(cache, root, binary_id, path, Profile::CURRENT)
+}
+
+fn prepare_profile(
+    cache: &JvmInputCache,
+    root: &Path,
+    binary_id: &str,
+    path: &Path,
+    profile: Profile,
+) -> Result<Progress> {
     let parent = plans_directory(root, binary_id, true)?;
     let version = profile.version();
     let pointer = parent.join(format!("current-v{version}.json"));
@@ -395,6 +405,39 @@ impl Runner {
         let directory = checked_directory(&self.directory, "results", true)?;
         let claims_path = checked_directory(&self.directory, "claims", true)?;
         let claims = claim_batch(&claims_path, 0, limit, || self.statuses(&directory))?;
+        let processed = self.run_claims(cache, &directory, &claims, &mut resolve)?;
+        drop(claims);
+        Ok(self.summarize(&self.statuses(&directory)?, Some(processed)))
+    }
+
+    /// Run all currently available methods using the same claim files,
+    /// profile and batch publication as a bounded slice. A sweep can
+    /// still have pending rows when another client holds their claims.
+    pub fn run_to_completion(
+        &self,
+        cache: &JvmInputCache,
+        workers: usize,
+        resolve: impl Fn(&str) -> Result<PathBuf> + Sync,
+    ) -> Result<Progress> {
+        let results = checked_directory(&self.directory, "results", true)?;
+        let claims = checked_directory(&self.directory, "claims", true)?;
+        let (statuses, processed) = sweep_results::run_all_batches(
+            &claims,
+            0,
+            workers,
+            || self.statuses(&results),
+            |rows| self.run_claims(cache, &results, rows, &resolve),
+        )?;
+        Ok(self.summarize(&statuses, Some(processed)))
+    }
+
+    fn run_claims(
+        &self,
+        cache: &JvmInputCache,
+        directory: &Path,
+        claims: &[(usize, std::fs::File)],
+        mut resolve: impl FnMut(&str) -> Result<PathBuf>,
+    ) -> Result<usize> {
         let selected: Vec<_> = claims
             .iter()
             .map(|(row, _)| {
@@ -457,10 +500,9 @@ impl Runner {
             }
         }
         if !saved.is_empty() {
-            sweep_results::publish_batch(&directory, &saved)?;
+            sweep_results::publish_batch(directory, &saved)?;
         }
-        drop(claims);
-        Ok(self.summarize(&self.statuses(&directory)?, Some(saved.len())))
+        Ok(saved.len())
     }
 
     pub fn read_classes(&self, offset: usize, limit: usize) -> Result<ClassPage<'_>> {
@@ -478,6 +520,40 @@ impl Runner {
     pub fn read_page(&self, offset: usize, limit: usize) -> Result<Page> {
         let count = self.inventory.methods;
         let end = page_end(count, offset, limit, MAX_PAGE)?;
+        let directory = checked_directory(&self.directory, "results", false)?;
+        let index = sweep_results::scan_batches_for_store(&self.root, &directory, count, 0)?;
+        self.read_indexed_page(&directory, &index, offset, end)
+    }
+
+    /// Visit monotonically ordered pages from one verified result index.
+    /// At most one page of method rows is built at a time.
+    pub fn visit_pages(
+        &self,
+        limit: usize,
+        mut visit: impl FnMut(Page) -> Result<()>,
+    ) -> Result<()> {
+        let count = self.inventory.methods;
+        let mut offset = 0;
+        let mut end = page_end(count, offset, limit, MAX_PAGE)?;
+        let directory = checked_directory(&self.directory, "results", false)?;
+        let index = sweep_results::scan_batches_for_store(&self.root, &directory, count, 0)?;
+        loop {
+            visit(self.read_indexed_page(&directory, &index, offset, end)?)?;
+            if end == count {
+                return Ok(());
+            }
+            offset = end;
+            end = (offset + limit).min(count);
+        }
+    }
+
+    fn read_indexed_page(
+        &self,
+        directory: &Path,
+        index: &sweep_results::ResultIndex,
+        offset: usize,
+        end: usize,
+    ) -> Result<Page> {
         let mut entries = Vec::with_capacity(end - offset);
         for index in offset..end {
             let (class_ordinal, method_index) = self.selector(index);
@@ -488,9 +564,7 @@ impl Runner {
                 result: None,
             });
         }
-        let directory = checked_directory(&self.directory, "results", false)?;
-        let index = sweep_results::scan_batches_for_store(&self.root, &directory, count, 0)?;
-        index.visit_records(&directory, offset..end, |row, saved: StoredResult| {
+        index.visit_records(directory, offset..end, |row, saved: StoredResult| {
             let entry = &mut entries[row - offset];
             validate_result_row(
                 &self.sweep_id,
@@ -505,7 +579,7 @@ impl Runner {
             sweep_id: self.sweep_id.clone(),
             offset,
             entries,
-            next_offset: (end < count).then_some(end),
+            next_offset: (end < self.inventory.methods).then_some(end),
         })
     }
 
@@ -760,11 +834,38 @@ mod tests {
         let old_pointer = serde_json::to_vec(&old_id)?;
         fs::write(&pointer, &old_pointer)?;
 
+        let previous = prepare_profile(&cache, root, id, &snapshot.path, Profile::V2)?;
+        let local = prepare_profile(&cache, root, id, &snapshot.path, Profile::V3)?;
+        let records = prepare_profile(&cache, root, id, &snapshot.path, Profile::V4)?;
+        let calls = prepare_profile(&cache, root, id, &snapshot.path, Profile::V5)?;
         let new = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
+        assert_ne!(old_id, previous.sweep_id);
+        assert_ne!(previous.sweep_id, new.sweep_id);
         assert_ne!(old_id, new.sweep_id);
         assert_eq!(fs::read(&pointer)?, old_pointer);
         assert_eq!(fs::read(&plan)?, old_plan);
-        let new_pointer = parent.join("current-v2.json");
+        assert_eq!(
+            read_checked::<String>(root, &parent.join("current-v2.json"), 1024)?,
+            previous.sweep_id
+        );
+        assert_eq!(
+            read_checked::<String>(root, &parent.join("current-v3.json"), 1024)?,
+            local.sweep_id
+        );
+        assert_ne!(local.sweep_id, new.sweep_id);
+        assert_ne!(local.sweep_id, records.sweep_id);
+        assert_ne!(records.sweep_id, new.sweep_id);
+        assert_eq!(
+            read_checked::<String>(root, &parent.join("current-v4.json"), 1024)?,
+            records.sweep_id
+        );
+        assert_eq!(
+            read_checked::<String>(root, &parent.join("current-v5.json"), 1024)?,
+            calls.sweep_id
+        );
+        assert_ne!(records.sweep_id, calls.sweep_id);
+        assert_ne!(calls.sweep_id, new.sweep_id);
+        let new_pointer = parent.join("current-v6.json");
         assert_eq!(
             read_checked::<String>(root, &new_pointer, 1024)?,
             new.sweep_id
@@ -788,10 +889,78 @@ mod tests {
         let read = |pin: &str| crate::jvm_store::page(root, id, 0, pin, 0, 1);
         assert_eq!(read(v1_pin)?.artifact.metadata.schema_version, 1);
 
-        let v2 = cache.build_with_snapshot(root, id, 0, &snapshot.path)?;
-        assert_ne!(v2.artifact_id, *v1_pin);
+        let previous_runner = Runner::open(root, id, &previous.sweep_id)?;
+        assert_eq!(
+            previous_runner
+                .run(&cache, 1, |_| Ok(snapshot.path.clone()))?
+                .complete,
+            1
+        );
+        let previous_page = previous_runner.read_page(0, 1)?;
+        let v2_pin = previous_page.entries[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .artifact_id
+            .as_ref()
+            .unwrap();
+        assert_ne!(v2_pin, v1_pin);
+        let local_runner = Runner::open(root, id, &local.sweep_id)?;
+        assert_eq!(
+            local_runner
+                .run(&cache, 1, |_| Ok(snapshot.path.clone()))?
+                .complete,
+            1
+        );
+        let v3_pin = local_runner.read_page(0, 1)?.entries[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .artifact_id
+            .clone()
+            .unwrap();
+        assert_ne!(v3_pin, *v1_pin);
+        assert_ne!(v3_pin, *v2_pin);
+        let records_runner = Runner::open(root, id, &records.sweep_id)?;
+        assert_eq!(
+            records_runner
+                .run(&cache, 1, |_| Ok(snapshot.path.clone()))?
+                .complete,
+            1
+        );
+        let v4 = records_runner.read_page(0, 1)?.entries[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .artifact_id
+            .clone()
+            .unwrap();
+        let calls_runner = Runner::open(root, id, &calls.sweep_id)?;
+        assert_eq!(
+            calls_runner
+                .run(&cache, 1, |_| Ok(snapshot.path.clone()))?
+                .complete,
+            1
+        );
+        let v5 = calls_runner.read_page(0, 1)?.entries[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .artifact_id
+            .clone()
+            .unwrap();
+        let v6 = cache.build_with_snapshot(root, id, 0, &snapshot.path)?;
+        assert_ne!(v6.artifact_id, v5);
+        assert_ne!(v5, v4);
+        assert_ne!(v4, *v1_pin);
+        assert_ne!(v4, *v2_pin);
+        assert_ne!(v4, v3_pin);
         assert_eq!(read(v1_pin)?.artifact.metadata.schema_version, 1);
-        assert_eq!(read(&v2.artifact_id)?.artifact.metadata.schema_version, 2);
+        assert_eq!(read(v2_pin)?.artifact.metadata.schema_version, 2);
+        assert_eq!(read(&v3_pin)?.artifact.metadata.schema_version, 3);
+        assert_eq!(read(&v4)?.artifact.metadata.schema_version, 4);
+        assert_eq!(read(&v5)?.artifact.metadata.schema_version, 5);
+        assert_eq!(read(&v6.artifact_id)?.artifact.metadata.schema_version, 6);
         assert!(
             read(&"0".repeat(64))
                 .unwrap_err()
@@ -809,7 +978,7 @@ mod tests {
         let page = new_runner.read_page(0, 1)?;
         assert_eq!(
             page.entries[0].result.as_ref().unwrap().artifact_id,
-            Some(v2.artifact_id)
+            Some(v6.artifact_id)
         );
         fs::write(new_pointer, old_pointer)?;
         assert!(
@@ -817,6 +986,448 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("pointer profile mismatch")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn long_jvm_code_keeps_its_final_instruction_and_the_v3_prefix() -> Result<()> {
+        let (_test_root, staging) = test_materialization()?;
+        let root = staging.directory();
+        let file = root.join("Large.class");
+        let cache = JvmInputCache::default();
+        for (descriptor, count, tail, expected) in [
+            (b"()V", 65_535_usize, &[0xb1][..], "complete"),
+            (b"()I", 16_386, &[0x1a, 0xac][..], "failed"),
+        ] {
+            let mut code = vec![0; count - tail.len()];
+            code.extend(tail);
+            fs::write(&file, class_with_method(descriptor, &code, &[0; 4]))?;
+            let snapshot = store::snapshot_input(&file, root, 128 * 1024)?;
+            let id = &snapshot.binary_id;
+            let old = prepare_profile(&cache, root, id, &snapshot.path, Profile::V3)?;
+            let current = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
+            let direct = cache.build_with_snapshot(root, id, 0, &snapshot.path)?;
+            assert_eq!(direct.metadata.decoded_bytes, count);
+            assert_eq!(direct.metadata.line_count, count);
+            assert_eq!(direct.metadata.status, expected);
+            assert_ne!(current.sweep_id, old.sweep_id);
+            let v4 = prepare_profile(&cache, root, id, &snapshot.path, Profile::V4)?;
+            let v5 = prepare_profile(&cache, root, id, &snapshot.path, Profile::V5)?;
+            for (plan, version) in [(old, 3), (v4, 4), (v5, 5), (current, 6)] {
+                let runner = Runner::open(root, id, &plan.sweep_id)?;
+                let progress = runner.run(&cache, 1, |_| Ok(snapshot.path.clone()))?;
+                assert_eq!(progress.pending, 0);
+                let pin = runner.read_page(0, 1)?.entries[0]
+                    .result
+                    .as_ref()
+                    .unwrap()
+                    .artifact_id
+                    .clone()
+                    .unwrap();
+                let end = if version == 3 { 16_384 } else { count };
+                let page = crate::jvm_store::page(root, id, 0, &pin, end - 2, 16)?;
+                let meta = page.artifact.metadata;
+                assert_eq!(meta.schema_version, version);
+                assert_eq!(meta.decoded_bytes, end);
+                assert_eq!(meta.line_count, end);
+                assert_eq!(page.next_offset, None);
+                assert_eq!(page.lines.len(), 2);
+                assert_eq!(page.lines[1].offset, end - 1);
+                assert_eq!(page.lines[1].opcode, code[end - 1]);
+                if version == 3 {
+                    assert_eq!(meta.status, "partial");
+                    assert_ne!(pin, direct.artifact_id);
+                } else {
+                    assert_eq!(meta.status, expected);
+                    assert_eq!(pin == direct.artifact_id, version == 6);
+                    if expected == "failed" {
+                        assert_eq!(page.lines[0].text, "opaque iload_0");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nonzero_switch_padding_resumes_with_the_original_decoding_policy() -> Result<()> {
+        let (_test_root, staging) = test_materialization()?;
+        let root = staging.directory();
+        let path = root.join("Padding.class");
+        let code = [4, 0xab, 0xa7, 0xff, 0, 0, 0, 11, 0, 0, 0, 0, 0xb1];
+        let cache = JvmInputCache::default();
+        for major in [50u16, 51, 61] {
+            let mut class = class_with_method(b"()V", &code, &[0; 4]);
+            class[6..8].copy_from_slice(&major.to_be_bytes());
+            fs::write(&path, class)?;
+            let snapshot = store::snapshot_input(&path, root, 4096)?;
+            let id = &snapshot.binary_id;
+            let previous = prepare_profile(&cache, root, id, &snapshot.path, Profile::V4)?;
+            let direct = cache.build_with_snapshot(root, id, 0, &snapshot.path)?;
+            let current = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
+            assert_ne!(previous.sweep_id, current.sweep_id);
+            let v5 = prepare_profile(&cache, root, id, &snapshot.path, Profile::V5)?;
+            for (plan, version) in [(previous, 4), (v5, 5), (current, 6)] {
+                let valid = version >= 5 && major >= 51;
+                let runner = Runner::open(root, id, &plan.sweep_id)?;
+                let progress = runner.run(&cache, 1, |_| Ok(snapshot.path.clone()))?;
+                assert_eq!(progress.failed, usize::from(!valid));
+                assert_eq!(progress.complete, usize::from(valid));
+                let pin = runner.read_page(0, 1)?.entries[0]
+                    .result
+                    .as_ref()
+                    .unwrap()
+                    .artifact_id
+                    .clone()
+                    .unwrap();
+                let page = crate::jvm_store::page(root, id, 0, &pin, 0, 8)?;
+                assert_eq!(pin == direct.artifact_id, version == 6);
+                let meta = page.artifact.metadata;
+                assert_eq!(meta.schema_version, version);
+                if valid {
+                    assert_eq!(meta.decoded_bytes, code.len());
+                    assert_eq!(page.lines.len(), 3);
+                    assert_eq!(page.lines[1].bytes_hex, "aba7ff0000000b00000000");
+                    assert_eq!(page.lines[2].offset, 12);
+                } else {
+                    assert_eq!(meta.decoded_bytes, 1);
+                    assert!(
+                        meta.diagnostics
+                            .iter()
+                            .any(|m| m.contains("nonzero switch padding"))
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jvm_local_failure_keeps_the_instructions_and_historical_sweep_answers() -> Result<()> {
+        let (_test_root, staging) = test_materialization()?;
+        let root = staging.directory();
+        let file = root.join("MissingLocal.class");
+        fs::write(&file, class_with_method(b"()I", &[0x1a, 0xac], &[0; 4]))?;
+        let snapshot = store::snapshot_input(&file, root, 4096)?;
+        let id = &snapshot.binary_id;
+        let cache = JvmInputCache::default();
+        let mut runners = Vec::new();
+        for profile in Profile::READABLE.into_iter().rev() {
+            let progress = prepare_profile(&cache, root, id, &snapshot.path, profile)?;
+            let runner = Runner::open(root, id, &progress.sweep_id)?;
+            assert_eq!(runner.progress()?.pending, 1);
+            runners.push((profile, runner));
+        }
+        let current = cache.build_with_snapshot(root, id, 0, &snapshot.path)?;
+        assert_eq!(current.metadata.status, "failed");
+        // Resume every older plan after the direct build wrote a v6 page.
+        for (profile, runner) in runners {
+            let now = profile.version() >= 3;
+            let progress = runner.run(&cache, 1, |_| Ok(snapshot.path.clone()))?;
+            assert_eq!(progress.failed, usize::from(now));
+            assert_eq!(progress.complete, usize::from(!now));
+            assert_eq!(progress.pending, 0);
+            let page = runner.read_page(0, 1)?;
+            let saved = page.entries[0].result.as_ref().unwrap();
+            let pin = saved
+                .artifact_id
+                .as_deref()
+                .expect("failed method keeps its evidence");
+            assert_eq!(pin == current.artifact_id, profile == Profile::CURRENT);
+            let result = crate::jvm_store::page(root, id, 0, pin, 0, 16)?;
+            assert_eq!(result.artifact.metadata.schema_version, profile.version());
+            assert_eq!(result.lines.len(), 2);
+            assert_eq!(result.lines[0].bytes_hex, "1a");
+            assert_eq!(
+                result.lines[0].text,
+                if now { "opaque iload_0" } else { "s0 = l0" }
+            );
+            assert_eq!(result.lines[0].stack_after, (!now).then_some(1));
+            assert_eq!(
+                result
+                    .artifact
+                    .metadata
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.contains("local 0")),
+                now
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "archive")]
+    fn sample_archive() -> Result<(Vec<u8>, Vec<u8>)> {
+        use std::io::{Cursor, Write};
+        let first = class_with_method(b"()V", &[0xb1], &[0, 0, 0, 0]);
+        let second = class_with_method(b"()I", &[3, 0xac], &[0, 0, 0, 0]);
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in [
+            ("classes/First.class", &first),
+            ("classes/Middle.class", &second),
+            ("classes/Last.class", &first),
+        ] {
+            zip.start_file(name, options)?;
+            zip.write_all(bytes)?;
+        }
+        Ok((zip.finish()?.into_inner(), second))
+    }
+
+    #[cfg(feature = "archive")]
+    #[test]
+    fn jmod_generic_inventory_preserves_the_four_byte_origin() -> Result<()> {
+        use crate::artifact::{self, ArtifactKind};
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let (archive, second) = sample_archive()?;
+        let path = root.join("no-extension");
+        let bytes = [b"JM\x01\x00".as_slice(), &archive].concat();
+        fs::write(&path, &bytes)?;
+        assert_eq!(artifact::kind(&path)?, ArtifactKind::Zip);
+        let listing = artifact::inspect_page(&path, 0, 2)?
+            .archive
+            .context("JMOD directory")?;
+        assert_eq!(listing.total_entries, 3);
+        assert_eq!(listing.next_offset, Some(2));
+        assert_eq!(listing.entries[0].headers.local_header_offset, 4);
+        let filtered = artifact::archive_members_containing(&path, "middle", 0, 1)?;
+        assert_eq!(filtered.entries[0].index, 1);
+        let item = artifact::materialize_entry(&path, 1, root, 4096)?;
+        let stored = item.source.as_ref().unwrap();
+        let offset = stored.stored_offset as usize;
+        assert_eq!(
+            stored.headers.local_header_offset,
+            listing.entries[1].headers.local_header_offset
+        );
+        let central = stored.headers.central_directory_offset as usize;
+        assert_eq!(&bytes[central..central + 4], b"PK\x01\x02");
+        assert_eq!(&bytes[offset..offset + second.len()], &second);
+        assert_eq!(fs::read(&item.path)?, second);
+        let snapshot = store::snapshot_input(&path, root, 65536)?;
+        let plan = prepare_with_snapshot(
+            &JvmInputCache::default(),
+            root,
+            &snapshot.binary_id,
+            &snapshot.path,
+        )?;
+        let runner = Runner::open(root, &snapshot.binary_id, &plan.sweep_id)?;
+        let classes = runner.read_classes(1, 1)?;
+        assert_eq!(classes.entries[0].binary_id.as_ref(), Some(&item.sha256));
+        for bad in [
+            b"JM\x01\x00".as_slice(),
+            b"JM\x01\x00xxxx",
+            b"JM\x01\x01PK\x03\x04",
+        ] {
+            fs::write(&path, bad)?;
+            assert_ne!(artifact::kind(&path)?, ArtifactKind::Zip);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "archive")]
+    #[test]
+    fn jvm_zip_bad_crc_keeps_later_classes_and_never_publishes_the_bad_body() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let (mut bytes, second) = sample_archive()?;
+        let offset = bytes
+            .windows(second.len())
+            .position(|s| s == second)
+            .unwrap();
+        bytes[offset + second.len() - 2] ^= 1;
+        let bad_id = digest(&bytes[offset..offset + second.len()]);
+        let file = root.join("mixed.jar");
+        fs::write(&file, bytes)?;
+        let snapshot = store::snapshot_input(&file, root, 65536)?;
+        let cache = JvmInputCache::default();
+        let plan = prepare_with_snapshot(&cache, root, &snapshot.binary_id, &snapshot.path)?;
+        assert_eq!(
+            (plan.class_count, plan.failed_classes, plan.method_count),
+            (3, 1, 2)
+        );
+        let runner = Runner::open(root, &snapshot.binary_id, &plan.sweep_id)?;
+        let classes = runner.read_classes(0, 3)?;
+        let broken = &classes.entries[1];
+        assert_eq!(broken.entry_name.as_deref(), Some("classes/Middle.class"));
+        assert!(matches!(&broken.issue, Some(MemberIssue::Failed(_))));
+        assert!(broken.binary_id.is_none());
+        assert!(store::open_snapshot(root, &bad_id).is_err());
+        let done = runner.run(&cache, 2, |id| store::open_snapshot(root, id))?;
+        assert_eq!(
+            (done.status, done.pending, done.complete),
+            (SweepStatus::Partial, 0, 2)
+        );
+        let rows = runner.read_page(0, 2)?.entries;
+        assert_eq!((rows[0].class_ordinal, rows[1].class_ordinal), (0, 2));
+        let pin = |i: usize| {
+            rows[i]
+                .result
+                .as_ref()
+                .unwrap()
+                .artifact_id
+                .as_deref()
+                .unwrap()
+        };
+        assert_eq!(pin(0), pin(1));
+        assert_eq!(runner.progress()?.failed_classes, 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "archive")]
+    #[test]
+    fn large_jvm_directories_reject_excess_classes_before_extraction_but_allow_resources()
+    -> Result<()> {
+        use std::io::{Cursor, Write};
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let cache = JvmInputCache::default();
+        let body = class_with_method(b"()V", &[0xb1], &[0, 0, 0, 0]);
+        let id = digest(&body);
+        for resources in [false, true] {
+            let file = root.join(if resources {
+                "resources.jar"
+            } else {
+                "classes.jar"
+            });
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for n in 0..=jvm_archive::MAX_CLASSES {
+                let extension = if resources && n > 0 { "txt" } else { "class" };
+                zip.start_file(format!("item{n}.{extension}"), options)?;
+                zip.write_all(&body)?;
+            }
+            fs::write(&file, zip.finish()?.into_inner())?;
+            let snapshot = store::snapshot_input(&file, root, 8 << 20)?;
+            let result = prepare_with_snapshot(&cache, root, &snapshot.binary_id, &snapshot.path);
+            if resources {
+                let p = result?;
+                assert_eq!((p.class_count, p.pending), (1, 1));
+                assert_eq!(fs::read(store::open_snapshot(root, &id)?)?, body);
+            } else {
+                let err = result.unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<io::Error>().unwrap().kind(),
+                    io::ErrorKind::Unsupported
+                );
+                assert!(err.to_string().contains("class members"));
+                assert!(store::open_snapshot(root, &id).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "archive")]
+    fn repeated_classes(root: &Path, count: usize) -> Result<Runner> {
+        use std::io::{Cursor, Write};
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let body = class_with_method(b"()V", &[0xb1], &[0, 0, 0, 0]);
+        for n in 0..count {
+            zip.start_file(
+                format!("variant{n}/Sample.class"),
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            zip.write_all(&body)?;
+        }
+        let file = root.join("variants.jar");
+        fs::write(&file, zip.finish()?.into_inner())?;
+        let snapshot = store::snapshot_input(&file, root, 1 << 20)?;
+        let plan = prepare_with_snapshot(
+            &JvmInputCache::default(),
+            root,
+            &snapshot.binary_id,
+            &snapshot.path,
+        )?;
+        Runner::open(root, &plan.binary_id, &plan.sweep_id)
+    }
+
+    #[cfg(feature = "archive")]
+    #[test]
+    fn full_jvm_runs_skip_held_claims_and_reopen_the_same_ordered_pages() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let runner = repeated_classes(root, 4 * MAX_SLICE + 3)?;
+        let cache = JvmInputCache::default();
+        let open = |id: &str| store::open_snapshot(root, id);
+        for workers in [0, MAX_WORKERS + 1] {
+            assert!(runner.run_to_completion(&cache, workers, open).is_err());
+        }
+        let sliced = runner.run(&cache, 1, open)?;
+        assert_eq!(sliced.complete, 1);
+        let held = open_checked_lock(&runner.directory.join("claims/33.lock"))?;
+        held.lock()?;
+        let all = runner.run_to_completion(&cache, MAX_WORKERS, open)?;
+        assert_eq!(all.processed_this_call, Some(4 * MAX_SLICE + 1));
+        assert_eq!((all.pending, all.complete), (1, 4 * MAX_SLICE + 2));
+        let busy = runner.run_to_completion(&cache, 2, |_| bail!("no free claims"))?;
+        assert_eq!((busy.pending, busy.processed_this_call), (1, Some(0)));
+        let pending = runner.read_page(33, 1)?;
+        assert!(pending.entries[0].result.is_none());
+        drop(held);
+        let restarted = Runner::open(root, &all.binary_id, &all.sweep_id)?;
+        let done = restarted.run_to_completion(&cache, 1, open)?;
+        assert_eq!((done.processed_this_call, done.pending), (Some(1), 0));
+        let mut n = 0;
+        let mut pin = None;
+        restarted.visit_pages(13, |page| {
+            assert_eq!(page.offset, n);
+            assert_eq!(
+                serde_json::to_value(&page)?,
+                serde_json::to_value(restarted.read_page(n, 13)?)?
+            );
+            for entry in page.entries {
+                assert_eq!((entry.class_ordinal, entry.method_index), (n, 0));
+                let id = entry.result.unwrap().artifact_id.unwrap();
+                assert_eq!(pin.get_or_insert_with(|| id.clone()), &id);
+                n += 1;
+            }
+            Ok(())
+        })?;
+        assert_eq!(n, done.method_count);
+        assert!(restarted.visit_pages(0, |_| Ok(())).is_err());
+        assert!(restarted.visit_pages(MAX_PAGE + 1, |_| Ok(())).is_err());
+        assert!(
+            restarted
+                .visit_pages(23, |_| bail!("interrupted sink"))
+                .is_err()
+        );
+        assert_eq!(
+            restarted
+                .run_to_completion(&cache, MAX_WORKERS, |_| bail!("already saved"))?
+                .processed_this_call,
+            Some(0)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "archive")]
+    #[test]
+    fn full_jvm_partial_worker_failure_keeps_the_other_batch_and_releases_the_locks() -> Result<()>
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let runner = repeated_classes(root, 2 * MAX_SLICE)?;
+        let cache = JvmInputCache::default();
+        let fail_once = AtomicBool::new(true);
+        let error = runner
+            .run_to_completion(&cache, 2, |id| {
+                if fail_once.swap(false, Ordering::Relaxed) {
+                    bail!("transient lookup failure");
+                }
+                store::open_snapshot(root, id)
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("transient lookup failure"));
+        let partial = runner.progress()?;
+        assert_eq!((partial.complete, partial.pending), (MAX_SLICE, MAX_SLICE));
+        let done = runner.run_to_completion(&cache, 2, |id| store::open_snapshot(root, id))?;
+        assert_eq!(
+            (done.processed_this_call, done.complete),
+            (Some(MAX_SLICE), 2 * MAX_SLICE)
         );
         Ok(())
     }

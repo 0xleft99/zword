@@ -2,7 +2,7 @@
 //! analysis of `Pass::named_memory`.
 
 use super::super::calls::{self, CallTable};
-use super::super::hir::{Class, IntrinsicDef, Op, Pred, ValueId, VarId};
+use super::super::hir::{Class, Function, IntrinsicDef, Op, Pred, ValueId, VarId};
 use super::structs::StructField;
 use super::{BinaryOp, Decl, Inferred, Pass, User};
 use crate::ir::{Effect, Location, Value as IrValue};
@@ -124,6 +124,12 @@ pub struct FrameInputs<'a> {
     /// them or at none. Where one width stays memory, an access of it reads
     /// or writes the bytes the others would hold.
     pub whole_places: bool,
+    /// Revision 1 separates saved registers and stack guards from
+    /// escaping locals and prints uniform objects as arrays.
+    /// The entry SP modulo 16. Both x64 conventions push an eight-byte
+    /// return address after aligning the caller's stack. None keeps the
+    /// earlier frame declarations.
+    pub array_stack_origin: Option<i64>,
 }
 
 /// Semantic bit 126: the frame bytes an x86 effect reads through its one
@@ -296,6 +302,7 @@ struct ObjectPlan {
     offset: i64,
     end: i64,
     fields: Vec<StructField>,
+    array: Option<super::FrameArray>,
     /// The address values the function lets go of.
     escapes: Vec<ValueId>,
     /// Addresses inside the object the function lets go of, with their
@@ -306,6 +313,39 @@ struct ObjectPlan {
 
 /// The bytes of the largest frame object declared.
 const MAX_OBJECT_BYTES: i64 = 0x10000;
+
+/// A constant argument immediately after an escaping pointer may be
+/// its element count. Use this only to corroborate a complete set of
+/// accesses separated from a frame boundary by alignment padding.
+/// Differing or absent counts at any other call revoke the hint.
+fn passed_counts(
+    function: &Function,
+    calls: &CallTable,
+    escapes: &[(i64, ValueId)],
+) -> std::collections::BTreeMap<i64, Option<usize>> {
+    let addresses: std::collections::BTreeMap<_, _> =
+        escapes.iter().map(|&(offset, id)| (id, offset)).collect();
+    let mut counts = std::collections::BTreeMap::new();
+    for call in &calls.calls {
+        for (index, arg) in call.args.iter().enumerate() {
+            let Some(&offset) = addresses.get(&arg.value) else {
+                continue;
+            };
+            let next = call.args.get(index + 1).filter(|len| {
+                !arg.unknown && !len.unknown && arg.float.is_none() && len.float.is_none()
+            });
+            let count = next.and_then(|len| match function.value(len.value).op {
+                Op::Const(n) => usize::try_from(n.get()).ok(),
+                _ => None,
+            });
+            let known = counts.entry(offset).or_insert(count);
+            if *known != count {
+                *known = None;
+            }
+        }
+    }
+    counts
+}
 
 /// The use-types layer: the fields of the frame object from `offset` to
 /// `end`, when the object can be one C object of that many bytes:
@@ -329,6 +369,7 @@ const MAX_OBJECT_BYTES: i64 = 0x10000;
 ///
 /// Accesses the text prints nothing of make no field: their bytes are
 /// padding of the definition.
+#[allow(clippy::too_many_arguments)]
 fn frame_object(
     offset: i64,
     end: i64,
@@ -337,7 +378,9 @@ fn frame_object(
     accesses: &[FrameAccess],
     compared: &[(i64, ValueId)],
     inner: &[i64],
-) -> Option<Vec<StructField>> {
+    stack_origin: Option<i64>,
+    passed_count: Option<usize>,
+) -> Option<(Vec<StructField>, Option<super::FrameArray>)> {
     let bytes = end.checked_sub(offset)?;
     if bytes <= 0 || bytes > MAX_OBJECT_BYTES || !(end <= 0 || (home && end <= HOME_END)) {
         return None;
@@ -345,7 +388,9 @@ fn frame_object(
     if compared.iter().any(|&(at, _)| at > offset && at < end) {
         return None;
     }
-    let mut fields: Vec<StructField> = Vec::new();
+    // Avoid a linear search per access: an array can be much longer
+    // than the declaration limit for a structure.
+    let mut widths = std::collections::BTreeMap::<u64, u16>::new();
     let inside = |access: &FrameAccess| {
         let last = access.offset + i64::from(access.bits.div_ceil(8));
         last > offset && access.offset < end
@@ -362,36 +407,60 @@ fn frame_object(
             return None;
         }
         let at = (access.offset - offset) as u64;
-        match fields.iter_mut().find(|field| field.offset == at) {
-            Some(field) => field.bits = field.bits.max(access.bits),
-            None => fields.push(StructField {
-                offset: at,
-                bits: access.bits,
-                pointee: None,
-            }),
-        }
+        let bits = widths.entry(at).or_default();
+        *bits = (*bits).max(access.bits);
     }
+    let fields: Vec<_> = widths
+        .into_iter()
+        .map(|(offset, bits)| StructField {
+            offset,
+            bits,
+            pointee: None,
+        })
+        .collect();
+    let first = fields.first()?;
+    let stride = i64::from(first.bits / 8);
+    let covered = fields.len() as i64 * stride;
+    let padded = passed_count == Some(fields.len())
+        && (1..16).contains(&(bytes - covered))
+        && !accesses.iter().any(|access| {
+            access.offset < end
+                && access.offset + i64::from(access.bits.div_ceil(8)) > offset + covered
+        });
+    let mut uniform = fields.len() >= 4
+        && stack_origin.is_some_and(|bias| (offset + bias).rem_euclid(stride) == 0)
+        && (bytes == covered || padded)
+        && fields.iter().enumerate().all(|(index, field)| {
+            field.bits == first.bits && field.offset == index as u64 * stride as u64
+        });
     let mut saved = 0usize;
     for access in accesses
         .iter()
         .filter(|access| inside(access) && !access.silent)
     {
         let at = (access.offset - offset) as u64;
-        let field = fields.iter().find(|field| field.offset == at)?;
+        let field = &fields[fields
+            .binary_search_by_key(&at, |field| field.offset)
+            .ok()?];
         if access.bits == field.bits {
             // A split store of 0 is one cast fewer, not one for each piece.
             saved += usize::from(access.piece < 2 && !access.pointer);
         } else if access.store {
             return None;
+        } else {
+            // A narrow load may be a field view of a wider object.
+            uniform = false;
         }
     }
-    fields.sort_unstable_by_key(|field| field.offset);
-    if fields.is_empty()
-        || fields.len() > super::structs::MAX_FIELDS
+    let array = uniform.then_some(super::FrameArray {
+        bits: first.bits,
+        count: fields.len(),
+    });
+    if (!uniform && fields.len() > super::structs::MAX_FIELDS)
         || fields
             .windows(2)
             .any(|pair| pair[0].offset + u64::from(pair[0].bits / 8) > pair[1].offset)
-        || saved < uses + 2
+        || (!uniform && saved < uses + 2)
         || inner.iter().any(|&at| {
             !fields
                 .iter()
@@ -400,21 +469,40 @@ fn frame_object(
     {
         return None;
     }
-    Some(fields)
+    Some((fields, array))
 }
 
 impl Inferred {
+    fn frame_field(&self, index: usize, offset: u64) -> Option<StructField> {
+        if let Some(array) = self.frame_arrays.get(&index) {
+            let bytes = u64::from(array.bits / 8);
+            return (offset.is_multiple_of(bytes) && offset / bytes < array.count as u64)
+                .then_some(StructField {
+                    offset,
+                    bits: array.bits,
+                    pointee: None,
+                });
+        }
+        self.structs
+            .get(*self.objects.get(&index)?)?
+            .fields
+            .iter()
+            .find(|field| field.offset == offset)
+            .copied()
+    }
+
+    pub fn frame_subscript(&self, index: usize, offset: u64) -> Option<u64> {
+        let array = self.frame_arrays.get(&index)?;
+        Some(offset / u64::from(array.bits / 8))
+    }
+
     /// The use-types layer: the field of a frame object that an access of
     /// `bits` at `address` reads or writes: the object's slot, the field,
     /// and whether the access reads only the field's low bits.
     pub fn object_field(&self, address: ValueId, bits: u16) -> Option<(usize, StructField, bool)> {
         let &(index, offset) = self.object_at.get(&address)?;
-        let structure = self.structs.get(*self.objects.get(&index)?)?;
-        let field = structure
-            .fields
-            .iter()
-            .find(|field| field.offset == offset && field.bits >= bits)?;
-        Some((index, *field, field.bits > bits))
+        let field = self.frame_field(index, offset)?;
+        (field.bits >= bits).then_some((index, field, field.bits > bits))
     }
 
     /// The use-types layer: what the piece of `bits` at frame offset `at`
@@ -425,19 +513,12 @@ impl Inferred {
             let Place::Frame(offset) = named.place else {
                 return None;
             };
-            match self.objects.get(&index) {
-                None => (offset == at && named.taken && !named.split && named.bits == bits)
-                    .then_some((index, None)),
-                Some(&structure) => {
-                    let within = u64::try_from(at - offset).ok()?;
-                    self.structs
-                        .get(structure)?
-                        .fields
-                        .iter()
-                        .find(|field| field.offset == within && field.bits == bits)
-                        .map(|field| (index, Some(*field)))
-                }
+            if named.bits != 0 {
+                return (offset == at && named.taken && !named.split && named.bits == bits)
+                    .then_some((index, None));
             }
+            let field = self.frame_field(index, u64::try_from(at.checked_sub(offset)?).ok()?)?;
+            (field.bits == bits).then_some((index, Some(field)))
         })
     }
 }
@@ -582,6 +663,10 @@ impl Pass<'_> {
         // objects of several fields (`frame_object`), and the frame
         // addresses the text compares.
         let with_objects = use_types && structs.is_some();
+        let stack_origin = frame
+            .filter(|_| with_objects)
+            .and_then(|f| f.array_stack_origin);
+        let arrays = stack_origin.is_some();
         let mut touches: Vec<FrameAccess> = Vec::new();
         let mut compared: Vec<(i64, ValueId)> = Vec::new();
         // The offsets of the frame addresses stored or joined into a
@@ -611,6 +696,16 @@ impl Pass<'_> {
             _ => Vec::new(),
         };
         let mut cookie_slots: Vec<(i128, i128)> = Vec::new();
+        if arrays && sp.is_some() {
+            let guards = super::super::condense_canary::guard_slots_from(
+                function,
+                calls.constants.import_source(),
+            );
+            cookie_slots.extend(guards.into_iter().map(|(_, offset)| {
+                let start = i128::from(offset);
+                (start, start + 8)
+            }));
+        }
         if let Some(sp) = sp.filter(|_| !masks.is_empty()) {
             for value in &function.values {
                 if let Op::Store { addr, v, .. } = value.op
@@ -799,6 +894,7 @@ impl Pass<'_> {
         // object there` in the text's assumptions).
         let mut refused: Vec<(i128, i128)> = cookie_slots;
         if !escapes.is_empty() {
+            let counts = arrays.then(|| passed_counts(function, calls, &escapes));
             let mut lets_go: Vec<i64> = escapes.iter().map(|&(offset, _)| offset).collect();
             lets_go.sort_unstable();
             lets_go.dedup();
@@ -879,13 +975,66 @@ impl Pass<'_> {
                         .min(top),
                 }
             };
+            // A proven guard is an upper bound. A hidden register save is
+            // only a bound if it is above the last visible access, never
+            // a reason to cut a hole out of a live object.
+            let guards: Vec<i64> = refused
+                .iter()
+                .filter_map(|&(at, _)| i64::try_from(at).ok())
+                .collect();
+            let ends: Vec<_> = touches
+                .iter()
+                .filter(|touch| arrays && !touch.silent)
+                .map(|touch| {
+                    (
+                        touch.offset,
+                        touch
+                            .offset
+                            .saturating_add(i64::from(touch.bits.div_ceil(8))),
+                    )
+                })
+                .collect();
+            let saves: Vec<_> = touches
+                .iter()
+                .filter(|touch| arrays && touch.store && touch.silent)
+                .map(|touch| touch.offset)
+                .collect();
             let object_end = |offset: i64| {
                 let end = object_end(offset);
-                frame
+                let end = frame
                     .map_or(&[][..], |frame| frame.objects.as_slice())
                     .iter()
                     .map(|&(start, _)| start)
                     .filter(|&start| start > offset)
+                    .fold(end, i64::min);
+                if !arrays {
+                    return end;
+                }
+                let end = guards
+                    .iter()
+                    .copied()
+                    .filter(|&at| at > offset)
+                    .fold(end, i64::min);
+                // Only use a save as an aggregate boundary after seeing
+                // distinct fields. A push of two registers on a path
+                // ending with an indirect jump can expose only its first
+                // store. That is not evidence of a single local variable.
+                let mut last = offset;
+                let mut first = None;
+                let mut multiple = false;
+                for &(at, after) in &ends {
+                    if (offset..end).contains(&at) {
+                        last = last.max(after);
+                        multiple |= *first.get_or_insert(at) != at;
+                    }
+                }
+                if !multiple {
+                    return end;
+                }
+                saves
+                    .iter()
+                    .copied()
+                    .filter(|&at| at > offset && at >= last)
                     .fold(end, i64::min)
             };
             // The use-types layer over the struct-types layer: stores of 0
@@ -1008,18 +1157,37 @@ impl Pass<'_> {
                             + compared.iter().filter(|&&(at, _)| at == offset).count();
                         // An address inside whose own aggregate would
                         // reach past the object's end: the sizes disagree.
-                        let fits = !sized
-                            .iter()
-                            .any(|&(from, to)| from > offset && from < end && to > end);
+                        let fits = !sized.iter().any(|&(from, to)| {
+                            (from > offset || (arrays && from == offset)) && from < end && to > end
+                        });
+                        let passed_count = counts.as_ref().and_then(|counts| {
+                            let count = counts.get(&offset).copied().flatten()?;
+                            (uses == 0
+                                && !home
+                                && inner.is_empty()
+                                && !sized.iter().any(|&(at, _)| at == offset)
+                                && (end == 0 || guards.contains(&end) || saves.contains(&end)))
+                            .then_some(count)
+                        });
                         let plan = if fits {
-                            frame_object(offset, end, home, uses, &touches, &compared, &inner)
+                            frame_object(
+                                offset,
+                                end,
+                                home,
+                                uses,
+                                &touches,
+                                &compared,
+                                &inner,
+                                stack_origin,
+                                passed_count,
+                            )
                         } else {
                             None
                         };
                         match plan {
                             // One slot that is the whole object, read
                             // also at its low bits.
-                            Some(fields)
+                            Some((fields, _))
                                 if fields.len() == 1
                                     && fields[0].offset == 0
                                     && fields[0].bits <= 64
@@ -1030,12 +1198,18 @@ impl Pass<'_> {
                                     narrow_taken.push(offset);
                                 }
                             }
-                            Some(fields) => {
+                            Some((fields, array)) => {
                                 refused.push(whole);
+                                // The gap remains reserved. No field or
+                                // array element is invented for its bytes.
+                                let end = array.map_or(end, |a| {
+                                    offset + a.count as i64 * i64::from(a.bits / 8)
+                                });
                                 objects.push(ObjectPlan {
                                     offset,
                                     end,
                                     fields,
+                                    array,
                                     escapes: vec![address],
                                     inner: inner_all
                                         .iter()
@@ -1467,8 +1641,15 @@ impl Pass<'_> {
                 rbp_relative: false,
                 byte_cursor: false,
             });
-            inferred.named_types.insert(index, format!("struct {name}"));
-            inferred.objects.insert(index, structure);
+            if let Some(array) = object.array {
+                inferred
+                    .named_types
+                    .insert(index, format!("uint{}_t", array.bits));
+                inferred.frame_arrays.insert(index, array);
+            } else {
+                inferred.named_types.insert(index, format!("struct {name}"));
+                inferred.objects.insert(index, structure);
+            }
             let mut printed = 0;
             for access in accesses {
                 if !access.silent && access.offset >= object.offset && access.offset < object.end {
@@ -1499,6 +1680,9 @@ impl Pass<'_> {
                     inferred.taken.insert(address);
                     inferred.inner_fields.insert(address, *field);
                 }
+            }
+            if object.array.is_some() {
+                continue;
             }
             inferred.structs.push(super::structs::StructDef {
                 name,

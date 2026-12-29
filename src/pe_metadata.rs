@@ -17,12 +17,14 @@ pub(crate) use import_index::{
 };
 
 pub const MAX_PAGE: usize = 256;
-const MAX_NAME: usize = 1024;
+/// MSVC template decoration can exceed 1 KiB. Keep the scan bounded
+/// including the NUL, and never read past the mapped section or directory.
+const MAX_NAME: usize = 4096;
 const MAX_IMPORT_ENTRIES: usize = 262_144;
 const MAX_EXPORT_NAMES: usize = 262_144;
 const MAX_EXPORT_SCAN: usize = 16_384;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct PePage<T> {
     pub status: &'static str,
     pub offset: usize,
@@ -51,6 +53,11 @@ pub enum PeImportTable {
     /// pointer of a far call or far jump (`crate::ne`). The slot is the
     /// patched pointer; the file offsets are 0.
     NeRelocation,
+    /// A DOS MZ relocation of the segment word in a far transfer.
+    DosFarPointer,
+    /// A DOS MZ relocation of a segment-valued immediate. The target
+    /// names the load-relative segment at offset zero.
+    DosSegment,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +72,7 @@ pub struct PeImportTarget {
     pub table: PeImportTable,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct PeImport {
     pub library: PeString,
     pub descriptor_file_offset: u64,
@@ -110,7 +117,7 @@ pub struct PeDelayThunk {
     pub thunk_value: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct PeExport {
     pub directory_file_offset: u64,
     pub ordinal: u32,
@@ -261,6 +268,7 @@ struct Pe {
     directories: [Directory; 14],
     thunk_size: u32,
     image_base: u64,
+    dll_characteristics: u16,
     layout: Layout,
 }
 
@@ -286,6 +294,7 @@ impl Pe {
             directories: [Directory::default(); 14],
             thunk_size: 0,
             image_base: 0,
+            dll_characteristics: 0,
             layout,
         };
         if pe.file_len < 2 || pe.read::<2>(0)? != *b"MZ" {
@@ -313,6 +322,7 @@ impl Pe {
         ensure!(optional_size >= directories, "truncated PE optional header");
         let mut optional = vec![0; optional_size];
         pe.read_into(optional_start, &mut optional)?;
+        pe.dll_characteristics = word(&optional, 70);
         pe.image_base = if magic == 0x20b {
             u64::from_le_bytes(optional[24..32].try_into()?)
         } else {
@@ -1321,6 +1331,66 @@ fn read_pe32_load_config_address(file: ImageInput, field: u64) -> Result<Option<
     let start = pe.map(directory.rva, field + 4)?;
     let address = dword(&pe.read::<4>(start + field)?, 0);
     Ok((address != 0).then_some(u64::from(address)))
+}
+
+/// IMAGE_LOAD_CONFIG_DIRECTORY32 has a VA at 0x40 followed by a count.
+/// Its entries, unlike the table pointer, are RVAs. Verify the whole
+/// sorted table before returning even a limited prefix.
+pub(crate) fn read_pe32_safe_seh(
+    file: ImageInput,
+    limit: usize,
+    executable: impl Fn(u64) -> bool,
+) -> Result<(Vec<(u64, u64)>, bool)> {
+    const NO_SEH: u16 = 0x0400;
+    const MAX_HANDLERS: usize = 1 << 18;
+    let Some(mut pe) = Pe::parse(file, Layout::Declared)? else {
+        return Ok((Vec::new(), false));
+    };
+    let directory = pe.directories[10];
+    if pe.thunk_size != 4
+        || pe.dll_characteristics & NO_SEH != 0
+        || directory.rva == 0
+        || directory.size < 72
+    {
+        return Ok((Vec::new(), false));
+    }
+    let config = pe.map(directory.rva, 72)?;
+    let bytes = pe.read::<72>(config)?;
+    if dword(&bytes, 0) < 72 {
+        return Ok((Vec::new(), false));
+    }
+    let va = u64::from(dword(&bytes, 64));
+    let count = dword(&bytes, 68) as usize;
+    if va == 0 && count == 0 {
+        return Ok((Vec::new(), false));
+    }
+    ensure!(
+        va != 0 && va.is_multiple_of(4) && (1..=MAX_HANDLERS).contains(&count),
+        "invalid or oversized PE32 handler table"
+    );
+    let rva = va
+        .checked_sub(pe.image_base)
+        .context("handler table below image")?;
+    let size = count * 4;
+    ensure!(va + size as u64 <= 1 << 32, "handler table VA overflow");
+    let start = pe.map(u32::try_from(rva)?, size as u64)?;
+    let mut entries = vec![0; size];
+    pe.read_into(start, &mut entries)?;
+    let mut out = Vec::with_capacity(count.min(limit));
+    let mut previous = 0;
+    for (index, &row) in entries.as_chunks::<4>().0.iter().enumerate() {
+        let rva = u32::from_le_bytes(row);
+        let address = pe.image_base + u64::from(rva);
+        ensure!(
+            rva > previous && address <= u64::from(u32::MAX) && executable(address),
+            "invalid or unordered PE32 exception handler at row {index}"
+        );
+        previous = rva;
+        if index < limit {
+            out.push((address, start + 4 * index as u64));
+        }
+    }
+    Ok((out, count > limit))
 }
 
 /// What a PE32 image's base relocation directory says about its 32-bit

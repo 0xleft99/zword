@@ -1439,7 +1439,27 @@ fn broken_pe_chains_are_parts_without_an_identified_primary() {
     assert!(answers.unwind_entry(base).is_none());
     for i in 1..8 {
         let graph = crate::analysis::analyze_function(&image, base + i, PAD_LIMITS).unwrap();
-        let output = pipeline::run_with(&graph, &Context::current(), &answers).decompilation;
+        use crate::decompile::structure_check::{TextCheck, check};
+        let mut result = pipeline::run_with(&graph, &Context::current(), &answers);
+        let checked = check(&result.ir, &result, 0..4);
+        assert!(
+            matches!(checked, TextCheck::Passed { compared: 4 }),
+            "{checked:?}"
+        );
+        if i == 1 {
+            for at in [1, result.decompilation.lines.len() - 1] {
+                let before = std::mem::replace(
+                    &mut result.decompilation.lines[at].text,
+                    "return 17;".into(),
+                );
+                assert!(matches!(
+                    check(&result.ir, &result, 0..4),
+                    TextCheck::Failed(_)
+                ));
+                result.decompilation.lines[at].text = before;
+            }
+        }
+        let output = result.decompilation;
         let text = output.text();
         let owner = Header::read(text.lines()).part_of;
         assert_eq!(

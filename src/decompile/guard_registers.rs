@@ -127,6 +127,7 @@ fn read(value: &Value) -> Option<&Location> {
 fn load(instruction: &InstructionIr) -> Option<(&RegisterName, &EffectiveAddress)> {
     match write(instruction)? {
         (Location::Register { slice }, value) if slice.low_bit == 0 => match read(value)? {
+            Location::ComputedByte { .. } => None,
             Location::Memory { address, .. } => Some((&slice.root, address)),
             Location::Register { .. } => None,
         },

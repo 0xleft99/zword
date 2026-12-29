@@ -1,26 +1,33 @@
+#[cfg(any(test, feature = "native"))]
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(any(test, feature = "native"))]
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
 
 pub(crate) const MAX_PACK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const SEMANTIC_MAGIC: [u8; 8] = *b"ZWDSEM01";
+#[cfg(any(test, feature = "native"))]
 const GRAPH_MAGIC: [u8; 8] = *b"ZWDGRF01";
 const FOOTER_BYTES: u64 = 16;
+#[cfg(any(test, feature = "native"))]
 const MAX_CACHED_MANIFESTS: usize = 24;
 
+#[cfg(any(test, feature = "native"))]
 pub(crate) struct ManifestCache<T> {
     state: Mutex<ManifestCacheState<T>>,
     max_encoded_bytes: usize,
 }
 
+#[cfg(any(test, feature = "native"))]
 struct ManifestCacheState<T> {
     entries: VecDeque<CachedManifest<T>>,
     encoded_bytes: usize,
 }
 
+#[cfg(any(test, feature = "native"))]
 struct CachedManifest<T> {
     artifact_id: String,
     payload_bytes: u64,
@@ -28,6 +35,7 @@ struct CachedManifest<T> {
     manifest: Arc<T>,
 }
 
+#[cfg(any(test, feature = "native"))]
 impl<T> ManifestCache<T> {
     pub(crate) const fn new(max_encoded_bytes: usize) -> Self {
         Self {
@@ -40,7 +48,7 @@ impl<T> ManifestCache<T> {
     }
 
     /// Drop every cached entry, for measurements of cold reads.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "native"))]
     pub(crate) fn clear(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.entries.clear();
@@ -118,6 +126,7 @@ pub(crate) fn append_manifest(
     )
 }
 
+#[cfg(any(test, feature = "native"))]
 pub(crate) fn append_graph_manifest(
     writer: &mut impl Write,
     payload_bytes: u64,
@@ -157,6 +166,7 @@ pub(crate) fn read_manifest(file: &mut File, max_manifest_bytes: u64) -> Result<
     read_pack_manifest(file, max_manifest_bytes, SEMANTIC_MAGIC, "semantic pack")
 }
 
+#[cfg(any(test, feature = "native"))]
 pub(crate) fn read_graph_manifest(
     file: &mut File,
     max_manifest_bytes: u64,

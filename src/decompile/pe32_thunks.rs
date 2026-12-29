@@ -146,6 +146,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.arm32_vfp_arguments()
     }
 
+    fn arm32_base_pcs(&self) -> bool {
+        self.inner.arm32_base_pcs()
+    }
+
     fn names_globals(&self) -> bool {
         self.inner.names_globals()
     }
@@ -367,6 +371,30 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.saved_vector_registers(entry)
     }
 
+    fn pe_register_outputs(&self, entry: u64) -> u8 {
+        self.inner.pe_register_outputs(entry)
+    }
+
+    fn pe_saved_vectors(&self, address: u64) -> u8 {
+        self.inner.pe_saved_vectors(address)
+    }
+    fn pe_throw_stub(&self, address: u64) -> bool {
+        self.inner.pe_throw_stub(address)
+    }
+    fn pe_throw_types(&self, address: u64) -> Option<Vec<u64>> {
+        self.inner.pe_throw_types(address)
+    }
+    fn pe_catch_type(&self, descriptor: u64) -> Option<String> {
+        self.inner.pe_catch_type(descriptor)
+    }
+    fn pe_code_pointer(&self, slot: u64) -> Option<u64> {
+        self.inner.pe_code_pointer(slot)
+    }
+
+    fn pe_zeroed_prefix(&self, entry: u64) -> u8 {
+        self.inner.pe_zeroed_prefix(entry)
+    }
+
     fn result_address(&self, address: u64, own: bool) -> Option<super::result_addresses::Answer> {
         self.inner.result_address(address, own)
     }
@@ -420,6 +448,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
 
     fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
         self.inner.closed_argument_reads(address, convention)
+    }
+
+    fn itanium_register_counts(&self, address: u64) -> u8 {
+        self.inner.itanium_register_counts(address)
     }
 
     fn call_pointers(&self, address: u64) -> u16 {

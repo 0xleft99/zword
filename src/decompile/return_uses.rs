@@ -415,6 +415,9 @@ pub struct UnreadView {
     /// [`ReachedCalls::float`] and [`ReachedCalls::float_callees`]
     /// (semantic profile bit 91).
     pub float_calls: bool,
+    /// Revision one also follows XMM0 and XMM1 through local callees
+    /// whose return paths leave those registers untouched.
+    pub preserved_floats: bool,
     /// [`ReachedCalls::second`] (semantic profile bit 92).
     pub second_calls: bool,
     /// [`UnreadResult::entered_above`], the same for RDX (`unsettled` of
@@ -434,6 +437,7 @@ impl UnreadView {
     pub(crate) const fn without_float_calls(self) -> Self {
         Self {
             float_calls: false,
+            preserved_floats: false,
             ..self
         }
     }
@@ -2135,6 +2139,49 @@ impl CallerIndex {
         self.second_result_and_calls(entry).0
     }
 
+    /// The PE register-output layer asks for a positive observation.
+    /// A popular function may have more callers than the limit for a
+    /// whole-image negative answer. Examine at most the same number of
+    /// sites, accepting only an explicit read in straight-line code.
+    /// An inconclusive prefix cannot prove a value unused.
+    pub(super) fn pe_second_result(&self, entry: u64) -> Option<SecondResult> {
+        let sites = self.calls.targeting(entry);
+        let mut factory = InstructionInfoFactory::new();
+        for (_, next) in sites.iter().take(MAX_CALL_SITES) {
+            let mut ip = next;
+            for _ in 0..12 {
+                let Some(i) = self.decode_at(ip) else { break };
+                if i.flow_control() != FlowControl::Next || i.mnemonic() == Mnemonic::Push {
+                    break;
+                }
+                match rdx_access(&mut factory, &i) {
+                    RdxAccess::Read => {
+                        return Some(SecondResult::Read {
+                            call: next.checked_sub(5)?,
+                        });
+                    }
+                    RdxAccess::None => {
+                        // A zeroing idiom may leave part of the incoming
+                        // register intact. A later byte read might only
+                        // observe the part it just cleared.
+                        if i.op_count() != 0
+                            && i.op0_kind() == OpKind::Register
+                            && i.op0_register().full_register() == Register::RDX
+                        {
+                            break;
+                        }
+                        ip = i.next_ip();
+                    }
+                    _ => break,
+                }
+            }
+        }
+        // Keep the existing negative and forwarding evidence. An RDX
+        // read needs the stricter, bounded witness above for this layer.
+        self.second_result_with_calls(entry)
+            .filter(|v| !matches!(v, SecondResult::Read { .. }))
+    }
+
     /// [`second_result`](Self::second_result), with the calls RDX reaches
     /// as the function left it (semantic profile bit 92): where a caller
     /// gets to a call before anything writes RDX, and no caller reads it,
@@ -2607,7 +2654,7 @@ impl CallerIndex {
                 // passed XMM0 alone when AL is one.
                 let handed = live | al;
                 match self.callee_reads(target, handed, factory) {
-                    Reader::No => Taker::No,
+                    Reader::No(kept) => Taker::No(kept),
                     Reader::Reads => Taker::Reads,
                     // Its prototype, if the image has one, may say.
                     Reader::Unknown => listed,
@@ -2687,6 +2734,7 @@ impl CallerIndex {
         // Some path could not be followed. The others are still walked: a
         // read on one of them is an answer.
         let mut unknown = false;
+        let mut kept = 0;
         while let Some((mut address, mut live)) = work.pop() {
             // The instruction before this one was `test al, al` with AL
             // known ([`AL_ZERO`] or [`AL_ONE`], else 0): the branch on it
@@ -2808,7 +2856,11 @@ impl CallerIndex {
                             break;
                         }
                     },
-                    FlowControl::Exception | FlowControl::Return => break,
+                    FlowControl::Return => {
+                        kept |= live & (XMM0 | XMM1);
+                        break;
+                    }
+                    FlowControl::Exception => break,
                     FlowControl::Interrupt if instruction.mnemonic() == Mnemonic::Int3 => break,
                     FlowControl::Call | FlowControl::IndirectCall => {
                         // The nested callee is handed the registers as they
@@ -2822,7 +2874,7 @@ impl CallerIndex {
                                 match self.callee_reads_walk(target, live, depth + 1, factory) {
                                     Reader::Reads => return Reader::Reads,
                                     Reader::Unknown => unknown = true,
-                                    Reader::No => {}
+                                    Reader::No(_) => {}
                                 }
                             }
                             _ => unknown = true,
@@ -2838,7 +2890,46 @@ impl CallerIndex {
                 }
             }
         }
-        if unknown { Reader::Unknown } else { Reader::No }
+        if unknown {
+            Reader::Unknown
+        } else {
+            Reader::No(kept)
+        }
+    }
+
+    /// The ordinary walk also serves old profiles and the integer result
+    /// cache. Revisit only the floating-point registers for a revised
+    /// query. Record additional reads in the existing reached-calls log
+    /// so replay never needs the input and the integer answer stays put.
+    pub(crate) fn account_for_preserved_floats(&self, answer: &mut UnreadResult) {
+        let reached = &mut answer.reached_calls;
+        if reached.float_read || answer.calls.is_empty() {
+            return;
+        }
+        let mut factory = InstructionInfoFactory::new();
+        let mut callees = HashMap::new();
+        for &call in &answer.calls {
+            let next = call.wrapping_add(5);
+            let Some(found) = self.walk(
+                next,
+                XMM0 | XMM1,
+                Mode::Carried,
+                true,
+                0,
+                &mut factory,
+                &mut callees,
+                None,
+            ) else {
+                // A path that exceeds the walk budget cannot prove a kill.
+                reached.float = true;
+                break;
+            };
+            reached.float |=
+                found.float_reaches_call || (!answer.float_handed_on && found.float_handed_on);
+            reached.float_read |= found.float_read;
+            reached.add_callees(found.float_callees.as_slice());
+        }
+        reached.float_callees.sort_unstable();
     }
 
     /// The instruction at `address`, when its bytes decode.
@@ -2934,7 +3025,7 @@ impl CallerIndex {
                 if steps > MAX_STEPS {
                     // A callee too long to follow may keep RAX.
                     return match mode {
-                        Mode::Caller => None,
+                        Mode::Caller | Mode::Carried => None,
                         Mode::Callee => {
                             outcome.keeps = true;
                             Some(outcome)
@@ -2946,8 +3037,22 @@ impl CallerIndex {
                 if instruction.code() == iced_x86::Code::INVALID {
                     return None;
                 }
-                live = step(factory, &instruction, live, &mut outcome.named_only)?;
-                if floats && mode == Mode::Caller && live & (XMM0 | XMM1) != 0 {
+                let Some(after) = step(factory, &instruction, live, &mut outcome.named_only) else {
+                    if mode == Mode::Carried {
+                        if matches!(
+                            instruction.mnemonic(),
+                            Mnemonic::Syscall | Mnemonic::Sysenter | Mnemonic::Int | Mnemonic::Into
+                        ) {
+                            outcome.float_reaches_call = true;
+                        } else {
+                            outcome.float_read = true;
+                        }
+                        break;
+                    }
+                    return None;
+                };
+                live = after;
+                if floats && mode != Mode::Callee && live & (XMM0 | XMM1) != 0 {
                     live = al_after(&instruction, live);
                 }
                 match instruction.flow_control() {
@@ -2964,14 +3069,16 @@ impl CallerIndex {
                     FlowControl::Call | FlowControl::IndirectCall => {
                         // XMM0 and XMM1 are argument registers too: what
                         // they still hold, the callee may take.
-                        if floats && mode == Mode::Caller && live & (XMM0 | XMM1) != 0 {
+                        let mut carried = 0;
+                        if floats && mode != Mode::Callee && live & (XMM0 | XMM1) != 0 {
                             match self.float_taker(
                                 &instruction,
                                 live & (XMM0 | XMM1),
                                 live & AL_KNOWN,
                                 factory,
                             ) {
-                                Taker::No => {}
+                                Taker::No(kept) if mode == Mode::Carried => carried = kept,
+                                Taker::No(_) => {}
                                 Taker::Reads => outcome.float_read = true,
                                 Taker::Listed(callee) if outcome.float_callees.push(callee) => {}
                                 Taker::Listed(_) | Taker::May => outcome.float_reaches_call = true,
@@ -3020,12 +3127,12 @@ impl CallerIndex {
                                 Some(_) => true,
                                 None => false,
                             };
-                        live = if keeps { RAX } else { 0 };
+                        live = carried | if keeps { RAX } else { 0 };
                         address = instruction.next_ip();
                     }
                     FlowControl::Return => {
                         match mode {
-                            Mode::Caller => {
+                            Mode::Caller | Mode::Carried => {
                                 if live & RAX != 0 {
                                     match handing_on.as_deref_mut() {
                                         Some(returns) => returns.push(address),
@@ -3080,6 +3187,8 @@ pub const MAX_SECOND_STEPS: usize = 2048;
 enum Mode {
     /// The code after a call of the function.
     Caller,
+    /// Only the SSE registers, including the ones a local callee keeps.
+    Carried,
     /// The body of a function that code calls.
     Callee,
 }
@@ -3168,8 +3277,8 @@ impl SiteCallees {
 /// What the callee of a call reached with a floating-point result register
 /// untouched may do with it.
 enum Taker {
-    /// Its body, code of the image, writes the register or returns first.
-    No,
+    /// No read. These registers survive on at least one return path.
+    No(u8),
     /// Its prototype says, when it is known ([`takes_float`]).
     Listed(ReachedCallee),
     /// Its body, code of the image, reads the register first.
@@ -3181,7 +3290,7 @@ enum Taker {
 /// `CallerIndex::callee_reads`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reader {
-    No,
+    No(u8),
     Unknown,
     Reads,
 }

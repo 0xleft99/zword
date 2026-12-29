@@ -172,7 +172,7 @@ fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Va
         "site": hex(call.site),
         "class": class,
         "slot": call.slot,
-        "vtable_offset": hex(8 * call.slot as u64),
+        "vtable_offset": hex(model.word() * call.slot as u64),
         "name": name,
         "basis": call.basis.name(),
         "dynamic": call.basis.dynamic(),
@@ -233,6 +233,7 @@ fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Va
 /// group in the line is followed by an argument list.
 fn replace_callee(line: &str, k: u64, name: &str) -> Option<String> {
     let suffix = format!(" + 0x{k:x}))");
+    let decimal = format!(" + {k}))");
     let mut found = None;
     let bytes = line.as_bytes();
     let starts = ["(**(", "((uint64_t (*)())*(", "((uint32_t (*)())*("]
@@ -263,9 +264,11 @@ fn replace_callee(line: &str, k: u64, name: &str) -> Option<String> {
         let group = &line[start..=end];
         // `((T (*)())...)`: the cast's own parentheses hold no offset.
         let matches = if k == 0 {
-            !group.contains(" + 0x") && !group.contains(" - 0x")
+            !group.contains(" + ") && !group.contains(" - ")
         } else {
-            group.ends_with(&suffix) && group.matches(" + 0x").count() == 1
+            (group.ends_with(&suffix) || group.ends_with(&decimal))
+                && group.matches(" + ").count() == 1
+                && !group.contains(" - ")
         };
         if matches {
             if found.is_some() {
@@ -276,6 +279,40 @@ fn replace_callee(line: &str, k: u64, name: &str) -> Option<String> {
     }
     let (start, end) = found?;
     Some(format!("{}{}{}", &line[..start], name, &line[end + 1..]))
+}
+
+/// Possible sizes of the integer register prefix of a direct call (bit n
+/// means n registers). A nested name alone cannot distinguish a free or
+/// static function from a method. Never use this as a prototype: a caller
+/// must also prove the callee actually uses an allowed prefix.
+pub(crate) fn itanium_register_counts(raw: &str) -> u8 {
+    if raw.len() > 256 || !raw.starts_with("_ZN") || raw.contains(['.', '@']) {
+        return 0;
+    }
+    let mut work = demangle::Work::new(4096);
+    let Ok(symbol) = demangle::itanium_symbol_within(raw, &mut work) else {
+        return 0;
+    };
+    let n = symbol.params.len();
+    if !(1..=7).contains(&n)
+        || symbol.special.is_some()
+        || symbol.structor.is_some()
+        || symbol.scope.is_none()
+        || !symbol.clones.is_empty()
+        || symbol
+            .params
+            .iter()
+            .any(|ty| signature::classify(ty).is_err())
+    {
+        return 0;
+    }
+    let ordinary = 1u8 << n;
+    let member = ordinary << 1;
+    if symbol.is_const {
+        member
+    } else {
+        ordinary | member
+    }
 }
 
 /// The declaration of a function typed from its own mangled symbol.
@@ -396,6 +433,7 @@ mod signature {
     pub(super) fn parameter_types(
         symbol: &ItaniumSymbol,
         shown: usize,
+        virtual_member: bool,
     ) -> Result<Vec<Typed>, &'static str> {
         if symbol.special.is_some() {
             return Err("special_symbol");
@@ -410,14 +448,16 @@ mod signature {
                 passed: Passed::Address,
                 implicit_this: true,
             }),
-            (Some(scope), false, Some(_)) => typed.push(Typed {
-                spelled: format!("{scope}*"),
-                passed: Passed::Address,
-                implicit_this: true,
-            }),
+            (Some(scope), false, structor) if structor.is_some() || virtual_member => {
+                typed.push(Typed {
+                    spelled: format!("{scope}*"),
+                    passed: Passed::Address,
+                    implicit_this: true,
+                })
+            }
             // A namespace-scope function, a static member function and a
             // non-const member function mangle alike.
-            (Some(_), false, None) => return Err("object_parameter_unknown"),
+            (Some(_), false, _) => return Err("object_parameter_unknown"),
         }
         for spelled in &symbol.params {
             typed.push(Typed {
@@ -481,7 +521,10 @@ mod signature {
         return_type: &'a str,
         pub(super) open: usize,
         pub(super) names: Vec<&'a str>,
-        stored: Vec<Stored>,
+        stored: Vec<Stored<'a>>,
+        // The vtable address point and zero-based slot that establish
+        // membership independently of the spelling of the symbol.
+        object_slot: Option<(u64, usize)>,
         settled: usize,
         marked: Vec<&'a str>,
     }
@@ -490,11 +533,79 @@ mod signature {
     const UNCERTAIN: &str = "/*?*/ ";
 
     impl Header<'_> {
+        /// AAPCS32 passes a word-sized implicit object in r0. Only handle
+        /// contiguous core-register parameters backed by a verified ARM32
+        /// vtable, with no holes, stack arguments or register pairs.
+        fn arm32_core(&self) -> bool {
+            const REGISTERS: [&str; 4] = ["arm_r0", "arm_r1", "arm_r2", "arm_r3"];
+            !self.names.is_empty()
+                && REGISTERS.starts_with(&self.names)
+                && matches!(self.return_type, NARROW | "void")
+        }
+
+        /// A free function can take a class pointer explicitly. In this
+        /// case r0 already belongs to the symbol and no object is inserted.
+        fn arm32_explicit(&self, session: &Session<'_>, symbol: &ItaniumSymbol) -> bool {
+            let [param] = symbol.params.as_slice() else {
+                return false;
+            };
+            if !self.arm32_core() || symbol.scope.is_some() || !param.ends_with('*') {
+                return false;
+            }
+            let Ok(Ok((_, model))) = super::super::tools::prepared(session, false) else {
+                return false;
+            };
+            model.architecture == "arm"
+                && model.format == "elf"
+                && model.word() == 4
+                && super::super::virtual_calls::pointee_class(param, &model).is_some()
+        }
+
+        /// Only query the model when one more parameter could actually
+        /// fit. A class name alone does not exclude a static method.
+        fn object_slot(
+            &self,
+            session: &Session<'_>,
+            entry: u64,
+            symbol: &ItaniumSymbol,
+        ) -> Option<(u64, usize)> {
+            let count = symbol.params.len() + 1;
+            if symbol.scope.is_none()
+                || symbol.special.is_some()
+                || symbol.is_const
+                || symbol.structor.is_some()
+                || !(self.settled..=self.names.len()).contains(&count)
+                || self.stored.first() == Some(&Stored::Narrow)
+            {
+                return None;
+            }
+            let (_, model) = super::super::tools::prepared(session, false).ok()?.ok()?;
+            if model.abi != super::super::Abi::Itanium
+                || self.arm32_core()
+                    != (model.architecture == "arm" && model.format == "elf" && model.word() == 4)
+            {
+                return None;
+            }
+            // A guessed address point from a constructor store alone is
+            // insufficient. Use an actual slot, never its adjustment thunk's
+            // destination or a different function with the same short name.
+            model
+                .slot_functions
+                .get(&entry)?
+                .iter()
+                .find_map(|&(table, slot)| {
+                    let vt = model.vtables.get(table)?;
+                    (!vt.source.inferred()
+                        && vt.slots.get(slot) == Some(&super::SlotTarget::Code(entry)))
+                    .then_some((vt.address, slot))
+                })
+        }
+
         /// Keep the locations that are settled and as many of the marked
         /// ones as `symbol` has parameters for. The others stay marked.
         fn settle(&mut self, symbol: &ItaniumSymbol) {
             let settled = (self.settled..=self.names.len())
-                .find(|&count| parameter_types(symbol, count).is_ok())
+                .find(|&count| parameter_types(symbol, count, self.object_slot.is_some()).is_ok())
                 .unwrap_or(self.settled);
             self.marked.drain(..settled - self.settled);
             self.names.truncate(settled);
@@ -512,13 +623,13 @@ mod signature {
     /// any other type is evidence of its own and leaves the declaration as
     /// it is.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Stored {
+    enum Stored<'a> {
         Generic,
         Narrow,
-        Pointer,
+        Pointer(&'a str),
     }
 
-    fn stored_type(spelled: &str) -> Option<Stored> {
+    fn stored_type(spelled: &str) -> Option<Stored<'_>> {
         if spelled == GENERIC {
             return Some(Stored::Generic);
         }
@@ -533,7 +644,7 @@ mod signature {
                     .bytes()
                     .all(|byte| byte.is_ascii_hexdigit() || byte == b'_')
         });
-        (width_only || inferred_struct).then_some(Stored::Pointer)
+        (width_only || inferred_struct).then_some(Stored::Pointer(spelled))
     }
 
     /// The names of the settled locations and the marked parameters of the
@@ -596,8 +707,12 @@ mod signature {
                 None if before.ends_with('*') => before,
                 None => return None,
             };
-            let kind = stored_type(spelled)?;
             let name = token_text(line, token)?;
+            let kind = if spelled == NARROW && name.starts_with("arm_r") {
+                Stored::Generic
+            } else {
+                stored_type(spelled)?
+            };
             at = start.checked_add(name.len())?;
             if index == 0 && name == crate::decompile::result_addresses::REGISTER {
                 let more = if params.len() > 1 { ", ".len() } else { 0 };
@@ -612,6 +727,7 @@ mod signature {
         }
         (line.text.get(at..)? == ") {").then(|| Header {
             return_type,
+            object_slot: None,
             open,
             settled: names.len() - marked.len(),
             names,
@@ -998,6 +1114,71 @@ mod signature {
         (all.len() == count).then(|| std::borrow::Cow::Owned(all.to_vec()))
     }
 
+    fn scaled_access(line: &SourceLine, token: &Token) -> bool {
+        if token.kind != TokenKind::Param {
+            return false;
+        }
+        let start = token.start as usize;
+        let end = start + usize::from(token.len);
+        line.text
+            .get(..start)
+            .is_some_and(|before| before.ends_with('*'))
+            || line.text.get(end..).is_some_and(|after| {
+                after.starts_with('[')
+                    || after.starts_with("->")
+                    || after.starts_with(" + ")
+                    || after.starts_with(" - ")
+            })
+    }
+
+    /// The subscript of a uint32_t* is in four-byte words. Changing its
+    /// declaration to e.g. Gauge* must not multiply the index by sizeof(Gauge).
+    /// Keep the original element type at accesses, using parameter tokens
+    /// only. Evidence continues to refer to the unchanged stored line.
+    fn preserve_scale(
+        header: &Header<'_>,
+        lines: &[SourceLine],
+        texts: &mut [String],
+        changed: &mut BTreeSet<usize>,
+    ) {
+        let Some(name) = header.names.first() else {
+            return;
+        };
+        let pointer = match header.stored.first() {
+            Some(Stored::Pointer(pointer)) => *pointer,
+            // The original base was an integer. Its offsets are bytes,
+            // even after the declaration becomes e.g. Gauge*.
+            Some(Stored::Generic) if header.arm32_core() => NARROW,
+            Some(Stored::Generic) => GENERIC,
+            _ => return,
+        };
+        let cast = format!("(({pointer}){name})");
+        for (position, (line, text)) in lines.iter().zip(texts.iter_mut()).enumerate() {
+            if !text.starts_with(&line.text) {
+                continue;
+            }
+            let mut at = 0;
+            let mut out = String::new();
+            for token in &line.tokens {
+                if !scaled_access(line, token) || token_text(line, token) != Some(name) {
+                    continue;
+                }
+                let start = token.start as usize;
+                if start < at {
+                    continue;
+                }
+                out.push_str(&line.text[at..start]);
+                out.push_str(&cast);
+                at = start + usize::from(token.len);
+            }
+            if at != 0 {
+                out.push_str(&text[at..]);
+                *text = out;
+                changed.insert(position);
+            }
+        }
+    }
+
     /// Type the declaration among `lines` (the first lines of the function)
     /// in `texts`, and describe what was done.
     pub(super) fn apply(
@@ -1010,12 +1191,36 @@ mod signature {
         changed: &mut BTreeSet<usize>,
     ) -> Option<Value> {
         let symbol = own_symbol(&answer["function"])?;
-        let (position, line, mut header) = lines
+        // Later pages do not include the declaration. Only re-open it if
+        // a typed object access on this page might need its original scale.
+        let later = answer["offset"].as_u64()? != 0;
+        let body;
+        let source = if later {
+            if (symbol.scope.is_none()
+                && !matches!(symbol.params.as_slice(),[p] if p.ends_with('*')))
+                || symbol.is_const
+                || symbol.structor.is_some()
+                || !lines
+                    .iter()
+                    .any(|l| l.tokens.iter().any(|t| scaled_access(l, t)))
+            {
+                return None;
+            }
+            body = whole_function(session, answer, entry, artifact, lines)?;
+            body.as_ref()
+        } else {
+            lines
+        };
+        let (position, line, mut header) = source
             .iter()
             .enumerate()
             .take(8)
             .find_map(|(position, line)| Some((position, line, header(line, entry)?)))?;
-        if !matches!(header.return_type, GENERIC | "void") {
+        let arm32 = header.arm32_core();
+        if !matches!(header.return_type, GENERIC | "void") && !arm32 {
+            return None;
+        }
+        if !arm32 && header.names.iter().any(|name| name.starts_with("arm_r")) {
             return None;
         }
         // Precedence, one rule for every source of a saved signature
@@ -1026,14 +1231,23 @@ mod signature {
         // The symbol is still reported when the function has a saved
         // signature, compared with it, so neither source is dropped and a
         // disagreement is stated instead of hidden.
-        let annotated = texts.get(position)? != &line.text;
+        let annotated = !later && texts.get(position)? != &line.text;
         let saved = saved_signature(session, entry);
         if annotated && saved.is_none() {
             // A renamed function without a saved signature: as before.
             return None;
         }
+        header.object_slot = header.object_slot(session, entry, &symbol);
+        let preserve_object =
+            header.object_slot.is_some() || header.arm32_explicit(session, &symbol);
+        if arm32 && !preserve_object {
+            return None;
+        }
+        if later && (saved.is_some() || !preserve_object) {
+            return None;
+        }
         header.settle(&symbol);
-        let placed = place(session, answer, entry, artifact, lines, &symbol, &header);
+        let placed = place(session, answer, entry, artifact, source, &symbol, &header);
         let (typed, narrow) = match placed {
             Ok(placed) => placed,
             Err(reason) => {
@@ -1053,7 +1267,7 @@ mod signature {
                 }));
             }
         };
-        if !annotated {
+        if !annotated && !later {
             let mut text = String::with_capacity(line.text.len() + 32);
             text.push_str(if narrow { NARROW } else { header.return_type });
             text.push_str(line.text.get(header.return_type.len()..header.open)?);
@@ -1078,6 +1292,13 @@ mod signature {
             texts[position] = text;
             changed.insert(position);
         }
+        if !annotated && preserve_object {
+            let before = changed.len();
+            preserve_scale(&header, lines, texts, changed);
+            if later && changed.len() == before {
+                return None;
+            }
+        }
         let parameters: Vec<Value> = typed
             .iter()
             .zip(&header.names)
@@ -1090,6 +1311,13 @@ mod signature {
                 });
                 if parameter.implicit_this {
                     row["implicit_object"] = json!(true);
+                    if let Some((address, slot)) = header.object_slot {
+                        row["object_evidence"] = json!({
+                            "kind": "vtable_slot",
+                            "address_point": format!("{address:#x}"),
+                            "slot": slot,
+                        });
+                    }
                 }
                 row
             })
@@ -1107,7 +1335,7 @@ mod signature {
                     "basis": "every_return_zero_extends_32_bits",
                     "signedness": "unresolved",
                 })
-            } else if header.return_type == GENERIC {
+            } else if matches!(header.return_type,GENERIC|NARROW) {
                 json!("unresolved")
             } else {
                 json!("not_typed_by_symbol")
@@ -1149,7 +1377,14 @@ mod signature {
         symbol: &ItaniumSymbol,
         header: &Header<'_>,
     ) -> Result<(Vec<Typed>, bool), &'static str> {
-        let typed = parameter_types(symbol, header.names.len())?;
+        let typed = parameter_types(symbol, header.names.len(), header.object_slot.is_some())?;
+        if header.arm32_core()
+            && typed.iter().any(|parameter| {
+                parameter.passed == Passed::Integer && parameter.spelled.contains("long long")
+            })
+        {
+            return Err("register_pair_parameter");
+        }
         let body = whole_function(session, answer, entry, artifact, lines)
             .ok_or("function_text_not_read")?;
         // The symbol says integer where the code reads memory through the
@@ -1162,7 +1397,7 @@ mod signature {
             .zip(&header.stored)
             .any(|((parameter, name), stored)| {
                 parameter.passed == Passed::Integer
-                    && (*stored == Stored::Pointer || dereferenced(&body, name))
+                    && (matches!(stored, Stored::Pointer(_)) || dereferenced(&body, name))
             })
         {
             return Err("integer_parameter_dereferenced");
@@ -1601,17 +1836,15 @@ fn decompile(session: &Session<'_>, answer: &Value) -> Option<Addition> {
     );
     // The declaration, typed from the function's own mangled symbol.
     let rewritten = changed.len();
-    if offset == 0
-        && let Some(signature) = signature::apply(
-            session,
-            answer,
-            entry,
-            artifact,
-            &lines,
-            &mut texts,
-            &mut changed,
-        )
-    {
+    if let Some(signature) = signature::apply(
+        session,
+        answer,
+        entry,
+        artifact,
+        &lines,
+        &mut texts,
+        &mut changed,
+    ) {
         let value = value.get_or_insert_with(|| json!({"applied": true, "substitutions": 0}));
         // Reported without a rewrite when a saved signature has the line.
         if changed.len() > rewritten {
@@ -1717,7 +1950,9 @@ fn virtual_layer(
                 continue;
             };
             let name = &call.name;
-            match replace_callee(text, 8 * call.slot as u64, name) {
+            match parse_hex(&call.row["vtable_offset"])
+                .and_then(|offset| replace_callee(text, offset, name))
+            {
                 Some(replaced) => *text = replaced,
                 None => {
                     if !text.contains("// virtual: ") {
@@ -1925,12 +2160,37 @@ mod tests {
 
     fn placed(mangled: &str, shown: usize) -> Result<Vec<String>, &'static str> {
         let symbol = itanium_symbol(mangled).unwrap();
-        parameter_types(&symbol, shown).map(|typed| {
+        parameter_types(&symbol, shown, false).map(|typed| {
             typed
                 .into_iter()
                 .map(|parameter| parameter.spelled)
                 .collect()
         })
+    }
+
+    #[test]
+    fn itanium_register_counts_only_cover_one_word_integer_parameters() {
+        use super::itanium_register_counts as counts;
+        assert_eq!(counts("_ZN3lab5MeterIiE4bumpEi"), 0b110);
+        assert_eq!(counts("_ZNK3lab5MeterIiEplEi"), 0b100);
+        assert_eq!(counts("_ZN3lab6finishB5localEi"), 0b110);
+        assert_eq!(counts("_ZN3lab7combineIiEET_RKNS_5MeterIS1_EES5_"), 0b1100);
+        for raw in [
+            "_Z3fooi",
+            "_ZN3FooC1Ei",
+            "_ZN3Foo3barEv",
+            "_ZN3Foo3barEiz",
+            "_ZN3Foo3barEd",
+            "_ZN3Foo3barEn",
+            "_ZN3Foo3barE3Bar",
+            "_ZN3Foo3barEiiiiiiii",
+            "_ZN3Foo3barEi.cold",
+            "_ZN3Foo3barEi@@VER",
+            "_ZThn8_N3Foo3barEi",
+            "_ZN3Foo3barE",
+        ] {
+            assert_eq!(counts(raw), 0, "{raw}");
+        }
     }
 
     #[test]
@@ -2193,11 +2453,13 @@ mod tests {
             };
             let outcome = match itanium_symbol(raw) {
                 None => "not_decoded",
-                Some(symbol) => match parameter_types(&symbol, shown.trim().parse().unwrap()) {
-                    Ok(typed) if typed.is_empty() => "placed_no_parameters",
-                    Ok(_) => "placed",
-                    Err(reason) => reason,
-                },
+                Some(symbol) => {
+                    match parameter_types(&symbol, shown.trim().parse().unwrap(), false) {
+                        Ok(typed) if typed.is_empty() => "placed_no_parameters",
+                        Ok(_) => "placed",
+                        Err(reason) => reason,
+                    }
+                }
             };
             let outcome = format!("{outcome}{}", if applied { " (shown)" } else { "" });
             println!("{outcome}\t{mangled}");
@@ -2262,6 +2524,14 @@ mod tests {
             "    uint64_t v1 = Animal::describe(rdi, 4);"
         );
         let slot0 = "    return (**(uint64_t*)(*(uint64_t*)rdi))(rdi) + v1;";
+        let thumb_slot =
+            "    return ((uint32_t (*)())*(uint32_t*)(*(uint32_t*)arm_r0 + 8))(arm_r0);";
+        assert_eq!(
+            replace_callee(thumb_slot, 8, "Shape::area").as_deref(),
+            Some("    return Shape::area(arm_r0);")
+        );
+        assert!(replace_callee(thumb_slot, 0, "wrong").is_none());
+        assert!(replace_callee(thumb_slot, 16, "wrong").is_none());
         assert_eq!(
             replace_callee(slot0, 0, "Animal::speak").unwrap(),
             "    return Animal::speak(rdi) + v1;"

@@ -101,6 +101,60 @@ impl Tests<'_> {
         }
     }
 
+    /// Inline reads of the printed expression, stopping at materialized
+    /// variables. Memory inputs are SSA dependencies, not source operands.
+    fn inline_reads(&self, root: ValueId) -> Option<smallvec::SmallVec<[ValueId; 2]>> {
+        let mut result = smallvec::SmallVec::new();
+        let mut pending: smallvec::SmallVec<[ValueId; 8]> = smallvec::smallvec![root];
+        let mut visited = smallvec::SmallVec::<[ValueId; 8]>::new();
+        while let Some(id) = pending.pop() {
+            if self.var(id) != NONE || visited.contains(&id) {
+                continue;
+            }
+            if visited.len() >= 64 {
+                return None;
+            }
+            visited.push(id);
+            let op = &self.function.value(id).op;
+            if let Op::Load { addr, .. } = op {
+                result.push(id);
+                pending.push(*addr);
+            } else {
+                op.for_each_operand(|x| pending.push(x));
+            }
+        }
+        Some(result)
+    }
+
+    /// A rotated source test reads the memory before its first iteration
+    /// and the latch's memory on subsequent iterations. Record both SSA
+    /// names, and only for identical, inline reads in a proven rotation.
+    fn entry_reads(&self, guard: Cond, latch: Cond, result: &mut Vec<(ValueId, ValueId)>) {
+        let Some(entries) = self.inline_reads(guard.value) else {
+            return;
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let Some(reads) = self.inline_reads(latch.value) else {
+            return;
+        };
+        for read in reads {
+            let Op::Load { mem, .. } = self.function.value(read).op else {
+                continue;
+            };
+            for &entry in &entries {
+                let Op::Load { mem: first, .. } = self.function.value(entry).op else {
+                    continue;
+                };
+                if mem != first && self.same_value(read, entry, 0) {
+                    result.push((read, first));
+                    break;
+                }
+            }
+        }
+    }
+
     /// How the tests `a` and `b` relate.
     fn relation(&self, a: Cond, b: Cond) -> Relation {
         if self.same_value(a.value, b.value, 0) {
@@ -259,17 +313,19 @@ fn names_used_label(nodes: &[Node], label_used: &[bool]) -> bool {
     })
 }
 
-/// Rewrite every rotated loop of the tree as a `while`; returns how many.
+/// Rewrite rotated loops and record their first memory inputs.
 pub(crate) fn unrotate(
     function: &Function,
     var_of: &[u32],
     nodes: &mut Vec<Node>,
     label_used: &[bool],
-) -> u32 {
+) -> Vec<(ValueId, ValueId)> {
     let tests = Tests { function, var_of };
-    let mut count = 0;
-    visit(&tests, nodes, label_used, 0, &mut count);
-    count
+    let mut entries = Vec::new();
+    visit(&tests, nodes, label_used, 0, &mut entries);
+    entries.sort_unstable();
+    entries.dedup();
+    entries
 }
 
 fn visit(
@@ -277,7 +333,7 @@ fn visit(
     nodes: &mut Vec<Node>,
     label_used: &[bool],
     depth: usize,
-    count: &mut u32,
+    entries: &mut Vec<(ValueId, ValueId)>,
 ) {
     if depth > MAX_NESTING {
         return;
@@ -285,22 +341,22 @@ fn visit(
     for node in nodes.iter_mut() {
         match node {
             Node::If { then_, else_, .. } => {
-                visit(tests, then_, label_used, depth + 1, count);
-                visit(tests, else_, label_used, depth + 1, count);
+                visit(tests, then_, label_used, depth + 1, entries);
+                visit(tests, else_, label_used, depth + 1, entries);
             }
             Node::While { prelude, body, .. } => {
-                visit(tests, prelude, label_used, depth + 1, count);
-                visit(tests, body, label_used, depth + 1, count);
+                visit(tests, prelude, label_used, depth + 1, entries);
+                visit(tests, body, label_used, depth + 1, entries);
             }
             Node::DoWhile { body, .. } | Node::Loop { body, .. } => {
-                visit(tests, body, label_used, depth + 1, count);
+                visit(tests, body, label_used, depth + 1, entries);
             }
             Node::Switch { cases, default, .. } => {
                 for case in cases {
-                    visit(tests, &mut case.body, label_used, depth + 1, count);
+                    visit(tests, &mut case.body, label_used, depth + 1, entries);
                 }
                 if let Some(default) = default {
-                    visit(tests, default, label_used, depth + 1, count);
+                    visit(tests, default, label_used, depth + 1, entries);
                 }
             }
             _ => {}
@@ -308,8 +364,8 @@ fn visit(
     }
     let mut index = 0;
     while index < nodes.len() {
-        if wrapped(tests, nodes, index, label_used) || guarded(tests, nodes, index, label_used) {
-            *count += 1;
+        if !wrapped(tests, nodes, index, label_used, entries) {
+            guarded(tests, nodes, index, label_used, entries);
         }
         index += 1;
     }
@@ -340,7 +396,13 @@ fn silent_nodes(nodes: &[Node], label_used: &[bool]) -> Vec<Node> {
 }
 
 /// `if (c) { do body while (c); }` at `index`: becomes `while (c) body`.
-fn wrapped(tests: &Tests<'_>, nodes: &mut Vec<Node>, index: usize, label_used: &[bool]) -> bool {
+fn wrapped(
+    tests: &Tests<'_>,
+    nodes: &mut Vec<Node>,
+    index: usize,
+    label_used: &[bool],
+    entries: &mut Vec<(ValueId, ValueId)>,
+) -> bool {
     let Node::If {
         cond, then_, else_, ..
     } = &nodes[index]
@@ -368,6 +430,7 @@ fn wrapped(tests: &Tests<'_>, nodes: &mut Vec<Node>, index: usize, label_used: &
     }
     // The silent nodes of both arms print nothing: they stand where the
     // `if` stood, before the loop.
+    tests.entry_reads(*cond, *test, entries);
     let mut replacement = silent_nodes(other, label_used);
     replacement.extend(silent_nodes(arm, label_used));
     replacement.push(Node::While {
@@ -382,7 +445,13 @@ fn wrapped(tests: &Tests<'_>, nodes: &mut Vec<Node>, index: usize, label_used: &
 
 /// `if (!c) T; do body while (c); R` at `index`, `T` the same code as `R`:
 /// becomes `while (c) body; R`.
-fn guarded(tests: &Tests<'_>, nodes: &mut Vec<Node>, index: usize, label_used: &[bool]) -> bool {
+fn guarded(
+    tests: &Tests<'_>,
+    nodes: &mut Vec<Node>,
+    index: usize,
+    label_used: &[bool],
+    entries: &mut Vec<(ValueId, ValueId)>,
+) -> bool {
     let Node::If {
         cond, then_, else_, ..
     } = &nodes[index]
@@ -430,6 +499,7 @@ fn guarded(tests: &Tests<'_>, nodes: &mut Vec<Node>, index: usize, label_used: &
     if rest.is_empty() || !same {
         return false;
     }
+    tests.entry_reads(leave, *test, entries);
     let mut kept = silent_nodes(then_, label_used);
     kept.extend(silent_nodes(else_, label_used));
     let Node::DoWhile { latch, body, cond } = nodes[at].clone() else {
@@ -988,7 +1058,11 @@ fn entry_visit(
                 known.clear(fresh);
             }
             Node::Landing { .. } => known.clear(fresh),
-            Node::Break { .. } | Node::Continue { .. } | Node::Goto { .. } | Node::Exit { .. } => {}
+            Node::Break { .. }
+            | Node::Continue { .. }
+            | Node::Goto { .. }
+            | Node::Exit { .. }
+            | Node::CaseReturn { .. } => {}
         }
         if entered {
             known.clear(fresh);

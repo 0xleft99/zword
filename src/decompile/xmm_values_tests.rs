@@ -936,6 +936,9 @@ mod native {
             let source_bits = op.source_bits(*bits, *integer_bits).unwrap();
             let source = match source {
                 Value::Read { location } => match location.as_ref() {
+                    Location::ComputedByte { .. } => {
+                        panic!("unexpected computed byte in x86 fixture")
+                    }
                     Location::Register { slice } => {
                         (read[slice.root.as_str()] >> slice.low_bit) & mask(source_bits)
                     }

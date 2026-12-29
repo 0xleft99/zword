@@ -120,7 +120,7 @@ fn what_the_blocks_and_calls_already_rule_out_is_told_without_the_values() {
             })
             .collect();
         let outline = ssa_build::Outline::of(ir, &options).unwrap();
-        let quick = says_nothing(&outline, MICROSOFT, &conventions, false);
+        let quick = says_nothing(&outline, MICROSOFT, &conventions, false, false);
         // A quick no is what the values say, too.
         let full = outline.build(&options).unwrap().function;
         let full = summarize_returns(&full, MICROSOFT, &conventions, false, false);
@@ -289,7 +289,7 @@ fn a_path_that_reaches_no_return_does_not_hold_back_the_summary() {
     // X1 and X2 and defines X8 (and the flags of its comparison).
     let ends = ending_blocks(&ir);
     assert_eq!(ends, [false, false, true]);
-    let summary = summarize_ir_with(&ir, AAPCS64, true, &ends, false);
+    let summary = summarize_ir_with(&ir, AAPCS64, true, &ends, false, None);
     assert_eq!(summary.kept, ["x1", "x2"]);
     assert_eq!(summary.written, ["flags", "x8"]);
 }
@@ -973,4 +973,401 @@ fn a_macho_arm64_callee_summary_under_callee_keeps_stops_at_a_call_that_does_not
     assert!(kept.kept.contains(&"x2"), "{kept:?}");
     // The two settings keep their summaries apart in the image's cache.
     assert_eq!(summarize(&image, key, FAILING_CALLEE), earlier);
+}
+
+fn microsoft_outputs(ir: &FunctionIr) -> Summary {
+    summarize_ir_with(
+        ir,
+        MICROSOFT,
+        false,
+        &vec![false; ir.blocks.len()],
+        false,
+        Some(&[]),
+    )
+}
+
+#[test]
+fn pe_x64_outputs_survive_only_a_proven_full_definition() {
+    let other = || call(CallConvention::MicrosoftX64, None);
+    let defines = |ir: &FunctionIr| microsoft_outputs(ir).written.iter().any(|r| r == "rdx");
+    let known = program(vec![other(), write("rdx", load(based("rdi", 8))), ret()]);
+    assert!(defines(&known));
+    assert!(summarize_ir(&known, MICROSOFT, false).written.is_empty());
+    for effects in [
+        vec![write("rdx", constant(123)), other(), ret()],
+        vec![other(), write("rdx", read("r8")), ret()],
+        vec![other(), write("rdx", load(based("r8", 0))), ret()],
+        vec![other(), write("rdx", load(based("rsp", 32))), ret()],
+        vec![other(), write("rdx", constant(42)), other(), ret()],
+    ] {
+        assert!(!defines(&program(effects)));
+    }
+    let split = |last: Effect| {
+        function(vec![
+            block(
+                0,
+                &[2, 8],
+                vec![compare(read("rcx"), constant(0)), branch(8, Some("ne"))],
+            ),
+            block(2, &[], vec![other(), write("rdx", constant(5)), ret()]),
+            block(8, &[], vec![last, ret()]),
+        ])
+    };
+    assert!(defines(&split(write("rdx", constant(73)))));
+    assert!(!defines(&split(write("rcx", constant(73)))));
+    assert!(!defines(&split(other())));
+}
+
+#[test]
+fn pe_x64_output_checks_all_incoming_values_at_a_join() {
+    let other = || call(CallConvention::MicrosoftX64, None);
+    let diamond = |last: Effect| {
+        function(vec![
+            block(
+                0,
+                &[2, 8],
+                vec![compare(read("rcx"), constant(0)), branch(8, Some("ne"))],
+            ),
+            block(
+                2,
+                &[12],
+                vec![other(), write("rdx", constant(2)), branch(12, None)],
+            ),
+            block(8, &[12], vec![last, branch(12, None)]),
+            block(12, &[], vec![ret()]),
+        ])
+    };
+    let defines = |ir: &FunctionIr| microsoft_outputs(ir).written.iter().any(|r| r == "rdx");
+    assert!(defines(&diamond(write("rdx", read("rdi")))));
+    assert!(!defines(&diamond(write("rcx", constant(1)))));
+    assert!(!defines(&diamond(other())));
+}
+
+#[test]
+fn pe_output_cache_separates_old_and_new_graphs_in_both_orders() -> anyhow::Result<()> {
+    use crate::analysis::{AnalysisProfile, analyze_function_with_profile};
+    use crate::decompile::{
+        pipeline::{self, Context},
+        profile,
+    };
+    use crate::strings::fixtures;
+    let mut code = [0xcc_u8; 96];
+    // call 1020; mov [rdi],rdx; ret. The observable store requires RDX.
+    code[..9].copy_from_slice(&[0xe8, 0x1b, 0, 0, 0, 0x48, 0x89, 0x17, 0xc3]);
+    // call 1040; mov rdx,[rdi+8]; ret. A genuine nested call
+    // clobbers RDX and the enclosing helper then defines it again.
+    code[32..42].copy_from_slice(&[0xe8, 0x1b, 0, 0, 0, 0x48, 0x8b, 0x57, 8, 0xc3]);
+    code[64..67].copy_from_slice(&[0x31, 0xd2, 0xc3]);
+    let scratch = fixtures::Scratch::new("pe-output-cache");
+    let file = fixtures::write(&scratch.0, &fixtures::pe64_sections(&code, &[0; 16]));
+    for current_first in [false, true] {
+        let image = crate::image::Image::open(&file)?;
+        for revised in [current_first, !current_first, current_first] {
+            let mode = if revised {
+                AnalysisProfile::Current
+            } else {
+                AnalysisProfile::PreSelectedX64
+            };
+            let g =
+                analyze_function_with_profile(&image, 0x1_4000_1000, SUMMARY_LIMITS, mode, None)?;
+            let evidence = g
+                .warnings
+                .iter()
+                .flat_map(|w| parse_warning(CALLEE_WRITES_WARNING_PREFIX, w))
+                .any(|(address, registers)| {
+                    address == 0x1_4000_1020 && registers.iter().any(|r| r == "rdx")
+                });
+            assert_eq!(evidence, revised, "{:?}", g.warnings);
+            let ctx = if revised {
+                Context::current()
+            } else {
+                Context::for_profile(profile::revision_2())
+            };
+            let out = pipeline::run(&g, &ctx);
+            let s = out.decompilation.text();
+            assert_eq!(s.contains("__result_rdx("), revised, "{s}");
+            assert_eq!(s.contains("unknown_rdx_"), !revised, "{s}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pe_output_after_indirect_call_needs_a_complete_normal_exit_proof() -> anyhow::Result<()> {
+    use crate::analysis::{AnalysisProfile, analyze_callee_code};
+    use crate::decompile::pipeline::{self, Context};
+    use crate::strings::fixtures;
+    for (index, (body, defined, closed)) in [
+        // Either a new word or a register result independent of RDX.
+        (&[0xff, 0xd3, 0xba, 0x2a, 0, 0, 0, 0xc3][..], true, true),
+        (&[0xff, 0xd3, 0x48, 0x8d, 0x57, 0x10, 0xc3][..], true, true),
+        // RAX is an ABI result. All alternatives define EDX.
+        (
+            &[
+                0xff, 0xd3, 0xba, 0x2a, 0, 0, 0, 0x85, 0xc0, 0x0f, 0x45, 0xd0, 0xc3,
+            ][..],
+            true,
+            true,
+        ),
+        // A path leaves the indirect call's RDX untouched.
+        (
+            &[0xff, 0xd3, 0x85, 0xc0, 0x74, 5, 0xba, 0x2a, 0, 0, 0, 0xc3][..],
+            false,
+            true,
+        ),
+        // A partial write, a read of a clobber and a later clobber.
+        (&[0xff, 0xd3, 0xb2, 0x2a, 0xc3][..], false, true),
+        (&[0xff, 0xd3, 0x48, 0x89, 0xca, 0xc3][..], false, true),
+        (
+            &[0xff, 0xd3, 0xba, 0x2a, 0, 0, 0, 0xff, 0xd7, 0xc3][..],
+            false,
+            true,
+        ),
+        // No local successor for a register jump. Breakpoints can resume.
+        (
+            &[0xff, 0xd3, 0xba, 0x2a, 0, 0, 0, 0xff, 0xe3][..],
+            false,
+            false,
+        ),
+        (
+            &[
+                0xff, 0xd3, 0x85, 0xc0, 0x74, 6, 0xba, 0x2a, 0, 0, 0, 0xc3, 0xcc,
+            ][..],
+            false,
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut code = [0xcc; 64];
+        code[..9].copy_from_slice(&[0xe8, 0x1b, 0, 0, 0, 0x48, 0x89, 0x17, 0xc3]);
+        code[32..32 + body.len()].copy_from_slice(body);
+        let scratch = fixtures::Scratch::new("pe-calls-normal");
+        let file = fixtures::write(&scratch.0, &fixtures::pe64_sections(&code, &[0; 16]));
+        let image = crate::image::Image::open(&file)?;
+        let callee = 0x1_4000_1020;
+        let lifted = analyze_callee_code(
+            &image,
+            callee,
+            SUMMARY_LIMITS,
+            AnalysisProfile::PreFunctionBounds,
+        )?;
+        let g = lifted.to_lift();
+        assert_eq!(g.status, AnalysisStatus::Partial);
+        assert_eq!(pe_outputs::closed_after_calls(g), closed, "{index}: {g:?}");
+        if closed {
+            let mut bad = g.clone();
+            bad.warnings.push("instruction limit reached".into());
+            assert!(!pe_outputs::closed_after_calls(&bad));
+            let mut bad = g.clone();
+            bad.blocks[0].instructions[0].successors.clear();
+            assert!(!pe_outputs::closed_after_calls(&bad));
+        }
+        let key = image_key(&image);
+        assert!(summarize(&image, key, callee).written.is_empty());
+        let info = summarize_pe_outputs(&image, key, callee);
+        assert!(info.kept.is_empty());
+        assert_eq!(
+            info.written.iter().any(|reg| reg == "rdx"),
+            defined,
+            "{index}: {info:?}"
+        );
+        assert!(summarize(&image, key, callee).written.is_empty());
+        let parent = crate::analysis::analyze_function(&image, 0x1_4000_1000, SUMMARY_LIMITS)?;
+        let text = pipeline::run(&parent, &Context::current())
+            .decompilation
+            .text();
+        assert_eq!(text.contains("__result_rdx("), defined, "{index}: {text}");
+        assert_eq!(text.contains("unknown_rdx_"), !defined, "{index}: {text}");
+    }
+    Ok(())
+}
+
+fn pe_return_fixture(
+    name: &str,
+    first: &[u8],
+    second: &[u8],
+    check: impl FnOnce(&crate::image::Image, u64, u64) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use crate::strings::fixtures;
+    let mut code = [0xcc; 256];
+    // The first call's RDX is read before it is overwritten.
+    code[..9].copy_from_slice(&[0xe8, 0x1b, 0, 0, 0, 0x48, 0x89, 0x17, 0xc3]);
+    code[32..32 + first.len()].copy_from_slice(first);
+    code[128..128 + second.len()].copy_from_slice(second);
+    let scratch = fixtures::Scratch::new(name);
+    let image = crate::image::Image::open(&fixtures::write(
+        &scratch.0,
+        &fixtures::pe64_sections(&code, &[0; 16]),
+    ))?;
+    check(&image, image_key(&image), 0x1_4000_1020)
+}
+
+#[test]
+fn pe_output_zeroed_local_must_match_the_argument_the_live_memory_and_the_entire_word()
+-> anyhow::Result<()> {
+    // Reserve 32 bytes of shadow space and two private words. Zero both
+    // using XORPS, pass their address, read back the second word.
+    let prologue = [
+        0x48, 0x83, 0xec, 0x38, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x44, 0x24, 0x20, 0x48, 0x8d, 0x4c,
+        0x24, 0x20, 0xff, 0xd3,
+    ];
+    for case in 0..8 {
+        let mut bytes = prologue.to_vec();
+        let mut slot = 0x28;
+        match case {
+            1 => bytes[6] = 0xc1,  // xmm0 xor xmm1 is not known zero
+            2 => bytes[16] = 0x28, // RCX names the second field
+            3 => slot = 0x2c,      // only four bytes of this load were initialized
+            4 => {
+                bytes[11] = 0x10;
+                bytes[16] = 0x10;
+                slot = 0x18;
+            } // home area
+            5 => bytes.extend([0x48, 0x89, 0x44, 0x24, 0x28]), // another memory epoch
+            6 => bytes[14] = 0x54, // pass RDX, not RCX
+            7 => {
+                bytes[11] = 0x30;
+                bytes[16] = 0x30;
+                slot = 0x30;
+            } // crosses return address
+            _ => {}
+        }
+        bytes.extend([0x48, 0x8b, 0x54, 0x24, slot, 0x48, 0x83, 0xc4, 0x38, 0xc3]);
+        pe_return_fixture("pe-initialized-local", &bytes, &[], |img, key, addr| {
+            let summary = summarize_pe_outputs(img, key, addr);
+            assert_eq!(
+                summary.written.iter().any(|r| r == "rdx"),
+                case == 0,
+                "{case} {summary:?}"
+            );
+            assert!(summary.kept.is_empty());
+            assert!(summarize(img, key, addr).written.is_empty());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pe_outputs_follow_one_direct_definition_and_respect_depth_and_later_clobbers()
+-> anyhow::Result<()> {
+    let known = &[0xff, 0xd3, 0xba, 0x91, 0, 0, 0, 0xc3][..];
+    let unknown = &[0xff, 0xd3, 0xc3][..];
+    let fixed = &[0xc3][..];
+    for (case, (producer, tail, yes)) in [
+        (known, fixed, true),
+        (known, &[0x83, 0xc2, 0x03, 0xc3][..], true),
+        (unknown, fixed, false),
+        (unknown, &[0x83, 0xc2, 0x03, 0xc3], false),
+        (known, &[0xff, 0xd7, 0xc3], false),
+        (known, &[0x89, 0xca, 0xc3], false),
+        (known, &[0x85, 0xc0, 0x74, 2, 0xff, 0xd7, 0xc3], false),
+        (known, &[0xeb, 0xfe], false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut wrapper = vec![0xe8, 0x5b, 0, 0, 0];
+        wrapper.extend(tail);
+        pe_return_fixture("pe-forwarded-word", &wrapper, producer, |img, key, addr| {
+            let seen = |s: &Summary| s.written.iter().any(|r| r == "rdx");
+            assert!(!seen(&summarize_at_with(img, key, addr, 0, true).0));
+            assert!(!seen(&summarize(img, key, addr)));
+            let summary = summarize_pe_outputs(img, key, addr);
+            assert_eq!(seen(&summary), yes, "{case} {summary:?}");
+            assert!(!seen(&summarize_at_with(img, key, addr, 0, true).0));
+            assert!(!seen(&summarize(img, key, addr)));
+            let graph = crate::analysis::analyze_function(img, addr - 32, SUMMARY_LIMITS)?;
+            let output = crate::decompile::pipeline::run(
+                &graph,
+                &crate::decompile::pipeline::Context::current(),
+            );
+            let text = output.decompilation.text();
+            assert_eq!(text.contains("__result_rdx("), yes, "{case} {text}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pe_output_wide_arithmetic_requires_both_dividend_halves_and_a_defined_divisor()
+-> anyhow::Result<()> {
+    for (head, divisor, yes) in [
+        (&[0x31, 0xd2][..], 0xf7, true), // xor edx,edx; div edi
+        (&[][..], 0xf7, false),          // no definition of edx after call
+        (&[0x31, 0xd2], 0xf1, false),    // div ecx with clobbered divisor
+        (&[0x31, 0xca], 0xf7, false),    // xor edx,ecx
+    ] {
+        let mut wrapper = vec![0xff, 0xd3];
+        wrapper.extend(head);
+        wrapper.extend([0xf7, divisor, 0xc3]);
+        pe_return_fixture("pe-wide-result", &wrapper, &[], |img, key, addr| {
+            let summary = summarize_pe_outputs(img, key, addr);
+            assert_eq!(
+                summary.written.iter().any(|r| r == "rdx"),
+                yes,
+                "{wrapper:x?} {summary:?}"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pe_outputs_use_proved_no_return_calls_but_never_a_bare_breakpoint() -> anyhow::Result<()> {
+    use crate::analysis::{AnalysisProfile, analyze_callee_code, pe_noreturn_closure_tests};
+    use crate::strings::fixtures;
+    // The direct call originally falls through to a return shared with
+    // the JS. Give it a breakpoint instead. Only the JS reaches the MOV.
+    for returns in [false, true] {
+        let mut bytes = pe_noreturn_closure_tests::image(None);
+        let branch = bytes
+            .windows(5)
+            .position(|s| s == [0x85, 0xc9, 0x78, 5, 0xe8])
+            .unwrap();
+        bytes[branch + 3] = 6;
+        bytes[branch + 9..branch + 14].copy_from_slice(&[0xcc, 0x89, 0xca, 0x90, 0x90]);
+        if returns {
+            // Redirect to the ordinary returning leaf in the same image.
+            bytes[branch + 5..branch + 9].copy_from_slice(&0x13u32.to_le_bytes());
+        }
+        let fixture = fixtures::Scratch::new("pe-output-no-return");
+        let addr = 0x1_4000_1050;
+        let image = crate::image::Image::open(&fixtures::write(&fixture.0, &bytes))?;
+        let old = analyze_callee_code(
+            &image,
+            addr,
+            SUMMARY_LIMITS,
+            AnalysisProfile::PreFunctionBounds,
+        )?;
+        assert!(
+            pe_outputs::needs_no_return_proof(old.to_lift()),
+            "{:?}",
+            old.to_lift().warnings
+        );
+        let new = analyze_callee_code(&image, addr, SUMMARY_LIMITS, AnalysisProfile::Current)?;
+        assert_eq!(
+            pe_outputs::refined_normal_exits(new.to_lift()),
+            !returns,
+            "{:?}",
+            new.to_lift().warnings
+        );
+        let mut broken = new.to_lift().clone();
+        broken.warnings.clear();
+        assert!(!pe_outputs::refined_normal_exits(&broken));
+        let key = image_key(&image);
+        let summary = summarize_pe_outputs(&image, key, addr);
+        assert_eq!(
+            summary.written.iter().any(|r| r == "rdx"),
+            !returns,
+            "{summary:?}"
+        );
+        assert!(summary.kept.is_empty());
+        assert!(summarize(&image, key, addr).written.is_empty());
+    }
+    Ok(())
 }

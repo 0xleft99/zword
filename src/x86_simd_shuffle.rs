@@ -6,8 +6,8 @@
 //! inputs, built from register slices, zero extension, shifts, masks and
 //! ORs, following the operation pseudocode of the Intel SDM, Volume 2. The
 //! lanes of an XMM register are numbered from the least significant bit.
-//! Only legacy (non-VEX) encodings are lifted: a VEX form also clears the
-//! upper half of the YMM register, which the IR does not track.
+//! The legacy decoder here preserves upper lanes. The separate VEX
+//! decoder reuses only the scalar projections with no vector destination.
 
 use iced_x86::{EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
@@ -202,54 +202,7 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
                 zero_extend_upper: false,
             }
         }
-        Pextrb | Pextrw | Pextrd | Pextrq => {
-            let lane_bits: u16 = match instruction.mnemonic() {
-                Pextrb => 8,
-                Pextrw => 16,
-                Pextrd => 32,
-                _ => 64,
-            };
-            let source = xmm_register(instruction, 1)?;
-            let lanes = u64::from(XMM_BITS / lane_bits);
-            let lane = immediate(instruction, 2)? % lanes;
-            let value = read(Location::Register {
-                slice: xmm_slice(source, (lane * u64::from(lane_bits)) as u8, lane_bits),
-            });
-            match instruction.op0_kind() {
-                // A general-purpose destination receives the lane
-                // zero-extended to the register's width.
-                OpKind::Register => {
-                    let slice = register_slice(instruction.op0_register())?;
-                    let destination = Location::Register { slice };
-                    let bits = u16::from(match &destination {
-                        Location::Register { slice } => slice.bits,
-                        Location::Memory { .. } => return None,
-                    });
-                    let value = if bits > lane_bits {
-                        Value::Extend {
-                            value: Box::new(value),
-                            bits,
-                            signed: false,
-                        }
-                    } else if bits == lane_bits {
-                        value
-                    } else {
-                        return None;
-                    };
-                    Effect::Write {
-                        zero_extend_upper: zero_extends(&destination),
-                        destination,
-                        value,
-                    }
-                }
-                OpKind::Memory => Effect::Write {
-                    destination: memory(instruction, lane_bits)?,
-                    value,
-                    zero_extend_upper: false,
-                },
-                _ => return None,
-            }
-        }
+        Pextrb | Pextrw | Pextrd | Pextrq => extract(instruction)?,
         Pmovmskb | Movmskps | Movmskpd => {
             let lane_bits = match instruction.mnemonic() {
                 Pmovmskb => 8,
@@ -260,6 +213,7 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
             let slice = register_slice(instruction.op0_register())?;
             let destination = Location::Register { slice };
             let bits = match &destination {
+                Location::ComputedByte { .. } => return None,
                 Location::Register { slice } => u16::from(slice.bits),
                 Location::Memory { .. } => return None,
             };
@@ -300,6 +254,63 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
         _ => return None,
     };
     Some(vec![effect])
+}
+
+/// An extract writes a scalar register or memory. Both encodings read
+/// just the low XMM lane and leave the source untouched.
+pub(super) fn extract(instruction: &Instruction) -> Option<Effect> {
+    use Mnemonic::*;
+    if instruction.op_count() != 3 {
+        return None;
+    }
+    let lane_bits: u16 = match instruction.mnemonic() {
+        Pextrb | Vpextrb => 8,
+        Pextrw | Vpextrw => 16,
+        Pextrd | Vpextrd => 32,
+        Pextrq | Vpextrq => 64,
+        _ => return None,
+    };
+    let source = xmm_register(instruction, 1)?;
+    let lanes = u64::from(XMM_BITS / lane_bits);
+    let lane = immediate(instruction, 2)? % lanes;
+    let value = read(Location::Register {
+        slice: xmm_slice(source, (lane * u64::from(lane_bits)) as u8, lane_bits),
+    });
+    Some(match instruction.op0_kind() {
+        // A general-purpose destination receives the lane
+        // zero-extended to the register's width.
+        OpKind::Register => {
+            let slice = register_slice(instruction.op0_register())?;
+            let destination = Location::Register { slice };
+            let bits = u16::from(match &destination {
+                Location::ComputedByte { .. } => return None,
+                Location::Register { slice } => slice.bits,
+                Location::Memory { .. } => return None,
+            });
+            let value = if bits > lane_bits {
+                Value::Extend {
+                    value: Box::new(value),
+                    bits,
+                    signed: false,
+                }
+            } else if bits == lane_bits {
+                value
+            } else {
+                return None;
+            };
+            Effect::Write {
+                zero_extend_upper: zero_extends(&destination),
+                destination,
+                value,
+            }
+        }
+        OpKind::Memory => Effect::Write {
+            destination: memory(instruction, lane_bits)?,
+            value,
+            zero_extend_upper: false,
+        },
+        _ => return None,
+    })
 }
 
 /// The lanes of an operand: an XMM register's slices, or a 128-bit memory

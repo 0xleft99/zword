@@ -645,6 +645,7 @@ const MAX_DERIVED_RECORDS: usize = 8;
 const MAX_DERIVED_RECORD_BYTES: u64 = 16 * 1024;
 
 /// Publish derived bytes and record their provenance beside the snapshot.
+#[cfg(feature = "full")]
 pub(crate) fn publish_derived(
     root: &Path,
     bytes: &[u8],

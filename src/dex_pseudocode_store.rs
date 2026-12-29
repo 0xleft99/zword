@@ -11,7 +11,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use crate::dalvik_exceptions::{DalvikExceptionRegion, DalvikExceptionTarget};
+pub use crate::dalvik_exceptions::{
+    DalvikExceptionRegion, DalvikExceptionTarget, DalvikHandlerPage, DalvikHandlerRange,
+};
 pub use crate::dalvik_pseudocode::DalvikPseudocodeLine;
 
 use crate::{
@@ -20,6 +22,7 @@ use crate::{
         ArrayWidthCheck, DalvikReferences, DexCodeItem, DexDefinedMethod, DexIssue,
         DexMethodLocator, DexStatus, method_inventory, visit_located_method, visit_method,
     },
+    dex::{DexBytes, DexFile, FORMAT_BYTES, FORMAT_LIMIT},
     dex_store::{checked_file, digest},
     semantic_pack,
     store::{
@@ -31,8 +34,12 @@ use crate::{
 mod batch;
 
 const SEMANTIC_FORMAT: &str = "dalvik_pseudocode";
-const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_LINES: usize = 16_384;
+const LEGACY_MAX_LINES: usize = 16_384;
+// Keep room for the verified directory and manifest of an isolated pack.
+// v7 never decides completeness from the number of rendered lines.
+mod directory;
+mod segments;
+use dalvik_pseudocode::{Emit, Record};
 const MAX_ROW_BYTES: usize = 8 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_PACK_METHODS: usize = 128;
@@ -42,17 +49,22 @@ pub const MAX_PAGE: usize = 64;
 /// Maximum encoded size of the page's line array.
 pub const MAX_PAGE_BYTES: usize = 32 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Profile {
     V1,
     V2,
     V3,
     V4,
     V5,
+    V6,
+    V7,
+    V8,
+    V9,
+    V10,
 }
 
 impl Profile {
-    pub(crate) const CURRENT: Self = Self::V5;
+    pub(crate) const CURRENT: Self = Self::V10;
 
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -61,6 +73,11 @@ impl Profile {
             Self::V3 => "dalvik_pseudocode-v3",
             Self::V4 => "dalvik_pseudocode-v4",
             Self::V5 => "dalvik_pseudocode-v5",
+            Self::V6 => "dalvik_pseudocode-v6",
+            Self::V7 => "dalvik_pseudocode-v7",
+            Self::V8 => "dalvik_pseudocode-v8",
+            Self::V9 => "dalvik_pseudocode-v9",
+            Self::V10 => "dalvik_pseudocode-v10",
         }
     }
 
@@ -71,6 +88,11 @@ impl Profile {
             "dalvik_pseudocode-v3" => Ok(Self::V3),
             "dalvik_pseudocode-v4" => Ok(Self::V4),
             "dalvik_pseudocode-v5" => Ok(Self::V5),
+            "dalvik_pseudocode-v6" => Ok(Self::V6),
+            "dalvik_pseudocode-v7" => Ok(Self::V7),
+            "dalvik_pseudocode-v8" => Ok(Self::V8),
+            "dalvik_pseudocode-v9" => Ok(Self::V9),
+            "dalvik_pseudocode-v10" => Ok(Self::V10),
             _ => anyhow::bail!("unsupported DEX sweep profile"),
         }
     }
@@ -82,6 +104,11 @@ impl Profile {
             Self::V3 => 3,
             Self::V4 => 4,
             Self::V5 => 5,
+            Self::V6 => 6,
+            Self::V7 => 7,
+            Self::V8 => 8,
+            Self::V9 => 9,
+            Self::V10 => 10,
         }
     }
 
@@ -93,6 +120,21 @@ impl Profile {
             Self::V4 => {
                 "Inferred instruction-level Dalvik pseudocode v4 with bounded array payloads"
             }
+            Self::V6 => {
+                "Inferred instruction-level Dalvik pseudocode v6 with checked definitions and logical DEX pools"
+            }
+            Self::V10 => {
+                "Inferred instruction-level Dalvik pseudocode v10 with checked call-site prototypes and symbolic MethodHandle calls. Runtime targets are unverified."
+            }
+            Self::V9 => {
+                "Inferred instruction-level Dalvik pseudocode v9 with shared switch tables and segmented storage"
+            }
+            Self::V8 => {
+                "Inferred instruction-level Dalvik pseudocode v8 with segmented storage and indexed control flow"
+            }
+            Self::V7 => {
+                "Inferred instruction-level Dalvik pseudocode v7 with paged operands, indexed control flow and streamed payloads"
+            }
             Self::V5 => {
                 "Inferred instruction-level Dalvik pseudocode v5 with array widths checked at use"
             }
@@ -102,15 +144,32 @@ impl Profile {
     fn width_check(self) -> ArrayWidthCheck {
         match self {
             Self::V1 | Self::V2 | Self::V3 | Self::V4 => ArrayWidthCheck::Payload,
-            Self::V5 => ArrayWidthCheck::Reference,
+            _ => ArrayWidthCheck::Reference,
         }
     }
 
     fn max_row_bytes(self) -> usize {
         match self {
             Self::V1 | Self::V2 => MAX_ROW_BYTES,
-            Self::V3 | Self::V4 | Self::V5 => 16 * 1024,
+            _ => 16 * 1024,
         }
+    }
+
+    // Only replay of a bounded format stops because its pack filled.
+    fn payload_limit(self) -> Option<u64> {
+        match self {
+            Self::V8 | Self::V9 | Self::V10 => None,
+            Self::V7 => Some(batch::MAX_DATA_BYTES - MAX_MANIFEST_BYTES),
+            _ => Some(LEGACY_MAX_LINES as u64 * (self.max_row_bytes() as u64 + 1)),
+        }
+    }
+
+    fn needs_private_writer(self, units: usize) -> bool {
+        // At most one row per code unit. For an upper bound allow even a
+        // single row its own leaf descriptor and an entire directory page.
+        self >= Self::V8
+            && (units as u64).saturating_mul(self.max_row_bytes() as u64 + 1 + directory::BYTES)
+                > segments::BYTES
     }
 }
 
@@ -136,13 +195,22 @@ pub struct DexPseudocodeMetadata {
     pub code_item: Option<DexCodeItem>,
     pub decoded_code_units: usize,
     pub line_count: usize,
+    /// Separate from line_count so code ordinals and unit offsets are stable.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub handler_page_count: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Serialize)]
-pub struct DexPseudocodePage {
+pub struct DexPseudocodePage<T = DalvikPseudocodeLine> {
     pub artifact: DexPseudocodeArtifact,
-    pub lines: Vec<DalvikPseudocodeLine>,
-    /// Zero-based ordinal in the persisted instruction listing.
+    pub lines: Vec<T>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub handler_pages: bool,
+    /// Zero-based ordinal within the selected stream (code or catch pages).
     pub offset: usize,
     pub limit: usize,
     pub next_offset: Option<usize>,
@@ -152,6 +220,12 @@ pub struct DexPseudocodePage {
 struct Manifest {
     metadata: DexPseudocodeMetadata,
     chunks: Vec<Chunk>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<Chunk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parents: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_bytes: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -163,13 +237,13 @@ struct Chunk {
     sha256: String,
 }
 
-/// Retains the last verified DEX input within the 64 MiB analysis budget.
+/// Retains one verified physical DEX, shared across all sweep workers.
 #[derive(Default)]
 pub struct DexInputCache(Mutex<Option<Arc<CachedInput>>>);
 
 struct CachedInput {
     binary_id: String,
-    bytes: Vec<u8>,
+    bytes: DexFile,
     inventory: OnceLock<Result<Vec<DexMethodLocator>, (DexStatus, DexIssue)>>,
 }
 
@@ -212,6 +286,7 @@ impl DexInputCache {
         {
             return Ok(Arc::clone(cached));
         }
+        // Do not evict a verified input if verifying the replacement fails.
         let cached = Arc::new(CachedInput {
             binary_id: binary_id.to_owned(),
             bytes: read_verified(input, size, binary_id)?,
@@ -222,20 +297,32 @@ impl DexInputCache {
     }
 }
 
+/// Share the exact bytes and sorted locators used by a sweep. Keep the
+/// cache entry alive through the callback, without holding the cache lock.
+pub(crate) fn with_snapshot_inventory<T>(
+    cache: &DexInputCache,
+    root: &Path,
+    binary_id: &str,
+    path: &Path,
+    visit: impl FnOnce(DexBytes<'_>, &[DexMethodLocator]) -> Result<T>,
+) -> Result<T> {
+    validate_binary_id(binary_id)?;
+    let directory = object_directory(root, binary_id, false)?;
+    let snapshot = load_sweep_input(cache, &directory, binary_id, path)?;
+    let result = visit(snapshot.bytes.view(), snapshot.inventory()?)?;
+    snapshot.bytes.check()?;
+    Ok(result)
+}
+
 pub(crate) fn sweep_inventory_with_snapshot(
     cache: &DexInputCache,
     root: &Path,
     binary_id: &str,
     path: &Path,
 ) -> Result<Vec<(u32, u32)>> {
-    validate_binary_id(binary_id)?;
-    let directory = object_directory(root, binary_id, false)?;
-    let snapshot = load_sweep_input(cache, &directory, binary_id, path)?;
-    Ok(snapshot
-        .inventory()?
-        .iter()
-        .map(DexMethodLocator::selector)
-        .collect())
+    with_snapshot_inventory(cache, root, binary_id, path, |_, rows| {
+        Ok(rows.iter().map(DexMethodLocator::selector).collect())
+    })
 }
 
 pub(crate) fn build_legacy_sweep_batch_with_snapshot(
@@ -266,9 +353,9 @@ pub(crate) fn build_legacy_sweep_batch_with_snapshot(
                 class_index as usize,
                 method_index,
                 profile,
-                |metadata| {
+                |metadata, emit| {
                     metadata.input_size = snapshot.bytes.len() as u64;
-                    render(&snapshot.bytes, metadata, Some(locator), profile)
+                    render_to(&snapshot.bytes, metadata, Some(locator), profile, emit)
                 },
             )
         })
@@ -435,15 +522,32 @@ pub(crate) fn stage_sweep_batch_with_snapshot(
             }
             let mut metadata = new_metadata(binary_id, selector, profile);
             metadata.input_size = snapshot.bytes.len() as u64;
-            let lines = render(
-                &snapshot.bytes,
-                &mut metadata,
-                Some(&inventory[index]),
-                profile,
-            )?;
+            let locator = &inventory[index];
+            let item = crate::dex::located_method_code(snapshot.bytes.view(), locator).code_item;
+            let units = item.as_ref().map_or(0, |item| item.instruction_code_units);
+            // Under the same method lock, give a possible multi-segment
+            // method its own durable publication. A shared pack may still
+            // accept the next small sibling; it stores no prefix of this one.
+            if profile.needs_private_writer(units)
+                || (profile >= Profile::V8
+                    && item.as_ref().is_some_and(|item| {
+                        crate::dalvik_exceptions::has_large_handlers(snapshot.bytes.view(), item)
+                    }))
+            {
+                return publish(
+                    root,
+                    &directory,
+                    &method.lookup,
+                    metadata,
+                    profile,
+                    |metadata, emit| {
+                        render_to(&snapshot.bytes, metadata, Some(locator), profile, emit)
+                    },
+                );
+            }
             if writer
                 .as_ref()
-                .is_some_and(|writer| !writer.can_append(lines.len(), profile))
+                .is_some_and(|writer| !writer.can_append(units, profile))
                 && let Some(previous) = writer.take()
             {
                 packs.push((previous, std::mem::take(&mut aliases)));
@@ -452,7 +556,10 @@ pub(crate) fn stage_sweep_batch_with_snapshot(
                 Some(writer) => writer,
                 None => writer.insert(batch::Writer::new(root)?),
             };
-            let artifact = writer.append(metadata, &lines, profile, &mut scratch)?;
+            let artifact =
+                writer.append_with(metadata, profile, &mut scratch, |metadata, emit| {
+                    render_to(&snapshot.bytes, metadata, Some(locator), profile, emit)
+                })?;
             aliases.push(artifacts.len());
             Ok(artifact)
         })();
@@ -570,12 +677,8 @@ fn load_sweep_input(
     path: &Path,
 ) -> Result<Arc<CachedInput>> {
     let (input, size) = open_input(directory, path)?;
-    if size > MAX_INPUT_BYTES {
-        return Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "DEX input exceeds the 64 MiB pseudocode budget",
-        )
-        .into());
+    if size > FORMAT_BYTES {
+        return Err(io::Error::new(ErrorKind::Unsupported, FORMAT_LIMIT).into());
     }
     cache.load(input, size, binary_id)
 }
@@ -610,10 +713,10 @@ fn build(
         class_index,
         method_index,
         profile,
-        |metadata| {
+        |metadata, emit| {
             let (input, input_size) = open_input(&directory, path)?;
             metadata.input_size = input_size;
-            if input_size > MAX_INPUT_BYTES {
+            if input_size > FORMAT_BYTES {
                 let mut reader = input.take(input_size + 1);
                 let mut hasher = Sha256::new();
                 std::io::copy(&mut reader, &mut hasher)?;
@@ -621,19 +724,18 @@ fn build(
                     reader.limit() == 1 && format!("{:x}", hasher.finalize()) == binary_id,
                     "Dalvik pseudocode snapshot digest or size mismatch"
                 );
-                metadata
-                    .diagnostics
-                    .push("DEX input exceeds the 64 MiB pseudocode budget".into());
-                Ok(Vec::new())
+                metadata.diagnostics.push(FORMAT_LIMIT.into());
+                Ok(())
             } else if let Some(cache) = cache {
                 let snapshot = cache.load(input, input_size, binary_id)?;
-                render(&snapshot.bytes, metadata, None, profile)
+                render_to(&snapshot.bytes, metadata, None, profile, emit)
             } else {
-                render(
+                render_to(
                     &read_verified(input, input_size, binary_id)?,
                     metadata,
                     None,
                     profile,
+                    emit,
                 )
             }
         },
@@ -647,7 +749,7 @@ fn build_artifact(
     class_index: usize,
     method_index: u32,
     profile: Profile,
-    render_lines: impl FnOnce(&mut DexPseudocodeMetadata) -> Result<Vec<DalvikPseudocodeLine>>,
+    render_lines: impl FnOnce(&mut DexPseudocodeMetadata, &mut Emit<'_>) -> Result<()>,
 ) -> Result<DexPseudocodeArtifact> {
     let selector = (class_index, method_index);
     let method = MethodPaths::new(directory, selector, profile);
@@ -664,9 +766,15 @@ fn build_artifact(
         sync_directory(directory)?;
         return Ok(artifact);
     }
-    let mut metadata = new_metadata(binary_id, selector, profile);
-    let lines = render_lines(&mut metadata)?;
-    publish(root, directory, &method.lookup, metadata, lines, profile)
+    let metadata = new_metadata(binary_id, selector, profile);
+    publish(
+        root,
+        directory,
+        &method.lookup,
+        metadata,
+        profile,
+        render_lines,
+    )
 }
 
 struct MethodPaths {
@@ -811,6 +919,7 @@ fn new_metadata(
         code_item: None,
         decoded_code_units: 0,
         line_count: 0,
+        handler_page_count: 0,
     }
 }
 
@@ -829,14 +938,8 @@ fn open_input(directory: &Path, path: &Path) -> Result<(File, u64)> {
     Ok((input, input_size))
 }
 
-fn read_verified(input: File, size: u64, binary_id: &str) -> Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(size as usize);
-    input.take(size + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 == size && digest(&bytes) == binary_id,
-        "Dalvik pseudocode snapshot digest or size mismatch"
-    );
-    Ok(bytes)
+fn read_verified(input: File, size: u64, binary_id: &str) -> Result<DexFile> {
+    Ok(DexFile::verified(input, size, binary_id)?)
 }
 
 fn issue_message(issue: &DexIssue) -> String {
@@ -846,29 +949,98 @@ fn issue_message(issue: &DexIssue) -> String {
     }
 }
 
-fn render(
-    bytes: &[u8],
+#[cfg(test)]
+fn render<'a>(
+    bytes: impl Into<DexBytes<'a>>,
     metadata: &mut DexPseudocodeMetadata,
     locator: Option<&DexMethodLocator>,
     profile: Profile,
 ) -> Result<Vec<DalvikPseudocodeLine>> {
-    let mut rows = Vec::new();
-    let visit = |row| {
-        rows.push(row);
-        Ok::<_, anyhow::Error>(())
-    };
-    let (result, decoded) = match locator {
-        Some(locator) => {
-            visit_located_method(bytes, locator, profile.width_check(), MAX_LINES, visit)?
+    let mut lines = Vec::new();
+    render_source(bytes.into(), metadata, locator, profile, &mut |record| {
+        if let Record::Line(line) = record {
+            lines.push(line.clone());
         }
-        None => visit_method(
-            bytes,
-            metadata.class_index,
-            metadata.method_index,
-            profile.width_check(),
-            MAX_LINES,
-            visit,
-        )?,
+        Ok(true)
+    })?;
+    Ok(lines)
+}
+
+fn render_to(
+    bytes: &DexFile,
+    metadata: &mut DexPseudocodeMetadata,
+    locator: Option<&DexMethodLocator>,
+    profile: Profile,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    render_source(bytes.view(), metadata, locator, profile, emit)?;
+    bytes.check()?;
+    Ok(())
+}
+
+fn render_source(
+    bytes: DexBytes<'_>,
+    metadata: &mut DexPseudocodeMetadata,
+    locator: Option<&DexMethodLocator>,
+    profile: Profile,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let mut rows = Vec::new();
+    let mut index = None;
+    let (result, decoded) = if profile >= Profile::V7 {
+        let raw = match locator {
+            Some(locator) => crate::dex::located_method_code(bytes, locator),
+            None => {
+                crate::dex::method_code(bytes, metadata.class_index, metadata.method_index, 0, 0)
+            }
+        };
+        let (mut result, code) = crate::dex::open_method(bytes, raw, profile.width_check());
+        let mut decoded = 0;
+        if let Some(code) = code {
+            let (indexed, issue) = crate::dalvik_flow::Index::scan(
+                code,
+                profile.payload_limit(),
+                profile >= Profile::V9,
+            );
+            if let Some((status, issue)) = issue {
+                result.status = status;
+                result.issue = Some(issue);
+            }
+            decoded = indexed.end;
+            index = Some(indexed);
+        } else if let Some(method) = &result.method
+            && result.issue.is_none()
+        {
+            result.status = DexStatus::Unsupported;
+            result.issue = Some(DexIssue {
+                offset: Some(method.encoded_method_offset),
+                message: "DEX method has no code item",
+            });
+        }
+        (result, decoded)
+    } else {
+        // Only a pinned pre-v7 sweep replays the released prefix semantics.
+        let visit = |row| {
+            rows.push(row);
+            Ok::<_, anyhow::Error>(())
+        };
+        match locator {
+            Some(locator) => visit_located_method(
+                bytes,
+                locator,
+                profile.width_check(),
+                LEGACY_MAX_LINES,
+                visit,
+            )?,
+            None => visit_method(
+                bytes,
+                metadata.class_index,
+                metadata.method_index,
+                profile.width_check(),
+                Some(LEGACY_MAX_LINES),
+                visit,
+            )?,
+        }
     };
     metadata.method = result.method;
     metadata.code_item = result.code_item;
@@ -891,41 +1063,95 @@ fn render(
             DexStatus::Failed => "failed",
         }
         .into();
-        return Ok(Vec::new());
+        return Ok(());
     };
-    let start = item.instruction_bytes_offset;
-    let code = item
-        .instruction_code_units
-        .checked_mul(2)
-        .and_then(|size| start.checked_add(size))
-        .and_then(|end| bytes.get(start..end))
-        .context("Dalvik code interval lies outside the snapshot")?;
-    let complete = result.issue.is_none() && decoded == item.instruction_code_units;
     let references = match profile {
         Profile::V1 => None,
-        Profile::V2 | Profile::V3 | Profile::V4 | Profile::V5 => {
-            Some(DalvikReferences::parse(bytes).map_err(anyhow::Error::msg)?)
-        }
+        _ => Some(
+            match locator {
+                Some(locator) => DalvikReferences::at_locator(bytes, locator),
+                None => DalvikReferences::at_header(bytes, method.method.dex_header_offset),
+            }
+            .map_err(anyhow::Error::msg)?,
+        ),
     };
-    let analysis = dalvik_pseudocode::render(
-        code,
-        item,
-        method,
-        &rows,
-        complete,
-        references.as_ref(),
-        matches!(profile, Profile::V3 | Profile::V4 | Profile::V5).then_some(bytes),
-        matches!(profile, Profile::V4 | Profile::V5),
-    );
+    let (status, diagnostics) = if let Some(index) = index {
+        let result = dalvik_pseudocode::render_indexed(
+            bytes,
+            &index,
+            item,
+            method,
+            references
+                .as_ref()
+                .context("indexed method missing its DEX pool")?,
+            profile,
+            emit,
+        )?;
+        (result.status, result.diagnostics)
+    } else if profile < Profile::V7 {
+        ensure!(
+            bytes.len() as u64 <= crate::artifact::MAX_DEX_BYTES,
+            "legacy DEX sweep exceeds the original reader budget"
+        );
+        let legacy = bytes
+            .window(0..bytes.len())
+            .map_err(|(_, issue)| anyhow::anyhow!(issue.message))?;
+        let start = item.instruction_bytes_offset;
+        let code = item
+            .instruction_code_units
+            .checked_mul(2)
+            .and_then(|size| start.checked_add(size))
+            .and_then(|end| legacy.get(start..end))
+            .context("Dalvik code interval lies outside the snapshot")?;
+        let complete = result.issue.is_none() && decoded == item.instruction_code_units;
+        let analysis = dalvik_pseudocode::render(
+            code,
+            item,
+            method,
+            &rows,
+            complete,
+            references.as_ref(),
+            (profile >= Profile::V3).then_some(&legacy),
+            profile >= Profile::V4,
+        );
+        for line in &analysis.lines {
+            if !emit(Record::Line(line))? {
+                break;
+            }
+        }
+        (analysis.status, analysis.diagnostics)
+    } else {
+        metadata.status = "failed".into();
+        return Ok(());
+    };
     metadata.status = if result.status == DexStatus::Failed {
         "failed".into()
     } else if result.status == DexStatus::Unsupported && decoded == 0 {
         "unsupported".into()
     } else {
-        analysis.status.to_string()
+        status.to_string()
     };
-    metadata.diagnostics.extend(analysis.diagnostics);
-    Ok(analysis.lines)
+    // The renderer checks the return opcode and incoming register count.
+    // Neither proves that the encoded shorty and full type list agree.
+    // Keep the decoded lines as evidence, even for an invalid prototype.
+    if profile >= Profile::V6
+        && let Some(view) = references.as_ref()
+        && let Err(reason) = view.check_definition(&method.method)
+    {
+        if reason == crate::dex::REFERENCE_BUDGET {
+            if metadata.status == "complete" {
+                metadata.status = "partial".into();
+            }
+        } else {
+            metadata.status = "failed".into();
+        }
+        metadata.diagnostics.push(format!(
+            "DEX method at file offset {:#x}: {reason}",
+            method.method.method_id_offset
+        ));
+    }
+    metadata.diagnostics.extend(diagnostics);
+    Ok(())
 }
 
 fn publish(
@@ -933,24 +1159,23 @@ fn publish(
     directory: &Path,
     lookup: &Path,
     metadata: DexPseudocodeMetadata,
-    lines: Vec<DalvikPseudocodeLine>,
     profile: Profile,
+    render_lines: impl FnOnce(&mut DexPseudocodeMetadata, &mut Emit<'_>) -> Result<()>,
 ) -> Result<DexPseudocodeArtifact> {
     let staging = Materialization::new(root)?;
     let temporary = staging.directory().join("artifact");
-    let mut output = BufWriter::new(
-        OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?,
-    );
+    let mut output = segments::Writer::new(&temporary, profile)?;
     let mut scratch = EncodeScratch::default();
-    let (metadata, payload_bytes) = encode(&mut output, metadata, &lines, profile, &mut scratch)?;
+    let (metadata, payload_bytes) =
+        encode(&mut output, metadata, profile, &mut scratch, render_lines)?;
     let artifact_id = digest(&scratch.manifest);
-    semantic_pack::append_manifest(&mut output, payload_bytes, &scratch.manifest)?;
-    output.flush()?;
-    output.get_ref().sync_all()?;
-    drop(output);
+    output.finish(
+        root,
+        directory,
+        &artifact_id,
+        payload_bytes,
+        &scratch.manifest,
+    )?;
 
     let destination = artifact_path(
         directory,
@@ -996,67 +1221,135 @@ struct EncodeScratch {
     chunk: Vec<u8>,
     chunks: Vec<Chunk>,
     manifest: Vec<u8>,
+    groups: Vec<Chunk>,
 }
 
 fn encode(
     output: &mut impl Write,
     mut metadata: DexPseudocodeMetadata,
-    lines: &[DalvikPseudocodeLine],
     profile: Profile,
     scratch: &mut EncodeScratch,
+    render_lines: impl FnOnce(&mut DexPseudocodeMetadata, &mut Emit<'_>) -> Result<()>,
 ) -> Result<(DexPseudocodeMetadata, u64)> {
     let EncodeScratch {
         chunk,
         chunks,
         manifest,
+        groups,
     } = scratch;
     chunk.clear();
     chunks.clear();
     manifest.clear();
-    let mut payload_bytes = 0;
+    groups.clear();
+    let mut payload_bytes = 0u64;
     let mut row_count = 0;
-    for line in lines {
+    let mut line_count = 0usize;
+    let mut handlers = 0usize;
+    let mut next_unit = 0usize;
+    let mut stopped = None;
+    let indexed = profile >= Profile::V7;
+    let mut parents = directory::Parents::default();
+    // A row may complete one directory group and start the next one.
+    let reserve = if indexed { 2 * directory::BYTES } else { 0 };
+    render_lines(&mut metadata, &mut |record| {
+        if stopped.is_some() {
+            return Ok(false);
+        }
         let start = chunk.len();
-        serde_json::to_writer(&mut *chunk, line)?;
-        let row_bytes = chunk.len() - start;
-        if metadata.line_count == MAX_LINES || row_bytes > profile.max_row_bytes() {
-            chunk.truncate(start);
-            if metadata.status == "complete" {
-                metadata.status = "partial".to_owned();
+        match record {
+            Record::Line(line) => serde_json::to_writer(&mut *chunk, line)?,
+            Record::Handler(page) => {
+                ensure!(
+                    profile >= Profile::V8 && line_count == handlers,
+                    "Dalvik handler pages must precede code"
+                );
+                serde_json::to_writer(&mut *chunk, page)?;
+                handlers += 1;
             }
-            metadata
-                .diagnostics
-                .insert(0, "Dalvik pseudocode persistence row budget reached".into());
-            break;
+        }
+        let row_bytes = chunk.len() - start;
+        // The streaming renderer splits variable-width data before encoding.
+        // A record outside that contract is an error. Publishing a prefix
+        // here would leave missing code spans or dangling handler ranges.
+        ensure!(
+            profile < Profile::V9 || row_bytes <= profile.max_row_bytes(),
+            "oversized Dalvik record after streaming partition"
+        );
+        let full = profile
+            .payload_limit()
+            .is_some_and(|limit| payload_bytes + chunk.len() as u64 + 1 + reserve > limit);
+        if (!indexed && line_count == LEGACY_MAX_LINES)
+            || row_bytes > profile.max_row_bytes()
+            || full
+        {
+            chunk.truncate(start);
+            stopped = Some(if full {
+                "Dalvik pseudocode persistence byte budget reached"
+            } else {
+                "Dalvik pseudocode persistence row budget reached"
+            });
+            return Ok(false);
+        }
+        if indexed && let Record::Line(line) = record {
+            ensure!(
+                line.unit_offset == next_unit
+                    && line.code_units != 0
+                    && line.bytes_hex.len() == 4 * line.code_units,
+                "noncontiguous Dalvik streaming evidence"
+            );
+            next_unit += line.code_units;
         }
         if row_count == MAX_PAGE || chunk.len() + 1 > MAX_PAGE_BYTES {
             chunks.push(write_chunk(
                 output,
                 &chunk[..start],
                 payload_bytes,
-                metadata.line_count - row_count,
+                line_count - row_count,
                 row_count,
             )?);
             payload_bytes += start as u64;
-
+            if indexed && chunks.len() == directory::GROUP {
+                directory::flush(output, chunks, groups, &mut payload_bytes)?;
+                if profile >= Profile::V8 {
+                    parents.push(output, groups, &mut payload_bytes)?;
+                }
+            }
             chunk.copy_within(start.., 0);
             chunk.truncate(row_bytes);
             row_count = 0;
         }
         chunk.push(b'\n');
         row_count += 1;
-        metadata.line_count += 1;
+        line_count += 1;
+        Ok(true)
+    })?;
+    metadata.handler_page_count = handlers;
+    metadata.line_count = line_count - handlers;
+    if let Some(message) = stopped {
+        if metadata.status == "complete" {
+            metadata.status = "partial".into();
+        }
+        metadata.diagnostics.insert(0, message.into());
+    } else if indexed {
+        ensure!(
+            next_unit == metadata.decoded_code_units,
+            "streamed Dalvik output lost instruction bytes"
+        );
     }
     if row_count != 0 {
         chunks.push(write_chunk(
             output,
             chunk,
             payload_bytes,
-            metadata.line_count - row_count,
+            line_count - row_count,
             row_count,
         )?);
         payload_bytes += chunk.len() as u64;
     }
+    if (!groups.is_empty() || parents.active()) && !chunks.is_empty() {
+        directory::flush(output, chunks, groups, &mut payload_bytes)?;
+    }
+    let depth = parents.finish(output, groups, &mut payload_bytes)?;
     if metadata.diagnostics.len() > 16 {
         metadata.diagnostics.truncate(15);
         metadata
@@ -1069,9 +1362,14 @@ fn encode(
     let encoded = Manifest {
         metadata,
         chunks: std::mem::take(chunks),
+        groups: std::mem::take(groups),
+        parents: (depth > 0).then_some(depth),
+        external_bytes: (profile >= Profile::V8 && payload_bytes > segments::BYTES)
+            .then_some(payload_bytes),
     };
     serde_json::to_writer(&mut *manifest, &encoded)?;
     *chunks = encoded.chunks;
+    *groups = encoded.groups;
     ensure!(
         manifest.len() as u64 <= MAX_MANIFEST_BYTES,
         "Dalvik pseudocode manifest exceeds its size limit"
@@ -1105,6 +1403,115 @@ pub fn page(
     offset: usize,
     limit: usize,
 ) -> Result<DexPseudocodePage> {
+    read_page(
+        root,
+        binary_id,
+        class_index,
+        method_index,
+        artifact_id,
+        offset,
+        limit,
+    )
+}
+
+/// Read catch pages without changing the offsets used by the code listing.
+/// Start at exception_region.target_pages.first_page and stop after page_count.
+pub fn handler_pages(
+    root: &Path,
+    binary_id: &str,
+    class_index: usize,
+    method_index: u32,
+    artifact_id: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<DexPseudocodePage<DalvikHandlerPage>> {
+    read_page(
+        root,
+        binary_id,
+        class_index,
+        method_index,
+        artifact_id,
+        offset,
+        limit,
+    )
+}
+
+trait ListingRecord: serde::de::DeserializeOwned {
+    const HANDLERS: bool;
+    fn verify(
+        &self,
+        profile: Profile,
+        metadata: &DexPseudocodeMetadata,
+        ordinal: usize,
+    ) -> Result<()>;
+}
+
+impl ListingRecord for DalvikPseudocodeLine {
+    const HANDLERS: bool = false;
+    fn verify(&self, profile: Profile, metadata: &DexPseudocodeMetadata, _: usize) -> Result<()> {
+        let item = metadata
+            .code_item
+            .as_ref()
+            .context("Dalvik pseudocode rows have no source interval")?;
+        ensure!(
+            self.unit_offset
+                .checked_mul(2)
+                .and_then(|offset| item.instruction_bytes_offset.checked_add(offset))
+                == Some(self.file_offset)
+                && self.code_units != 0
+                && self
+                    .unit_offset
+                    .checked_add(self.code_units)
+                    .is_some_and(|end| end <= metadata.decoded_code_units),
+            "invalid Dalvik pseudocode row coordinates"
+        );
+        ensure!(
+            (!self.handler_reachable || (profile >= Profile::V3 && item.tries_size != 0))
+                && self.exception_region.as_ref().is_none_or(|region| {
+                    profile >= Profile::V3
+                        && region.target_pages.as_ref().is_none_or(|pages| {
+                            profile >= Profile::V8 && pages.in_bounds(metadata.handler_page_count)
+                        })
+                        && region.valid_saved_region(item, metadata.input_size, self.unit_offset)
+                }),
+            "invalid Dalvik exception region evidence"
+        );
+
+        Ok(())
+    }
+}
+
+impl ListingRecord for DalvikHandlerPage {
+    const HANDLERS: bool = true;
+    fn verify(
+        &self,
+        profile: Profile,
+        metadata: &DexPseudocodeMetadata,
+        ordinal: usize,
+    ) -> Result<()> {
+        ensure!(
+            profile >= Profile::V8
+                && metadata.code_item.as_ref().is_some_and(|item| self.valid(
+                    item,
+                    metadata.input_size,
+                    ordinal,
+                    metadata.handler_page_count
+                )),
+            "invalid Dalvik handler page evidence"
+        );
+        Ok(())
+    }
+}
+
+fn read_page<T: ListingRecord>(
+    root: &Path,
+    binary_id: &str,
+    class_index: usize,
+    method_index: u32,
+    artifact_id: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<DexPseudocodePage<T>> {
     ensure!(limit != 0, "Dalvik pseudocode page limit must be positive");
     validate_binary_id(binary_id)?;
     let directory = object_directory(root, binary_id, false)?;
@@ -1119,8 +1526,19 @@ pub fn page(
             profile,
         )
     };
-    let mut profiles = [Profile::V5, Profile::V4, Profile::V3, Profile::V2].into_iter();
-    let (mut input, manifest, payload_start, profile) = loop {
+    let mut profiles = [
+        Profile::V10,
+        Profile::V9,
+        Profile::V8,
+        Profile::V7,
+        Profile::V6,
+        Profile::V5,
+        Profile::V4,
+        Profile::V3,
+        Profile::V2,
+    ]
+    .into_iter();
+    let (input, mut manifest, payload_start, profile) = loop {
         let Some(profile) = profiles.next() else {
             let (input, manifest, payload_start) = open(Profile::V1)?;
             break (input, manifest, payload_start, Profile::V1);
@@ -1134,22 +1552,36 @@ pub fn page(
         }
     };
     let limit = limit.min(MAX_PAGE);
-    let end = offset
-        .saturating_add(limit)
-        .min(manifest.metadata.line_count);
+    let handlers = manifest.metadata.handler_page_count;
+    let (base, count) = if T::HANDLERS {
+        (0, handlers)
+    } else {
+        (handlers, manifest.metadata.line_count)
+    };
+    let row_start = base + offset.min(count);
+    let end = base + offset.saturating_add(limit).min(count);
+    let mut input = segments::Reader {
+        root,
+        dir: &directory,
+        id: artifact_id,
+        file: input,
+        start: payload_start,
+        external: manifest.external_bytes,
+        active: None,
+    };
+    manifest.select(&mut input, row_start, end)?;
     let mut lines = Vec::new();
     let mut encoded_bytes = 1;
     'chunks: for chunk in manifest
         .chunks
         .iter()
-        .skip_while(|chunk| chunk.first_row + chunk.row_count <= offset)
+        .skip_while(|chunk| chunk.first_row + chunk.row_count <= row_start)
     {
-        if chunk.first_row >= end || offset >= end {
+        if chunk.first_row >= end || row_start >= end {
             break;
         }
-        input.seek(SeekFrom::Start(payload_start + chunk.offset))?;
         let mut encoded = vec![0; chunk.length as usize];
-        input.read_exact(&mut encoded)?;
+        input.read(chunk.offset, &mut encoded)?;
         ensure!(
             digest(&encoded) == chunk.sha256,
             "Dalvik pseudocode chunk digest mismatch"
@@ -1162,7 +1594,7 @@ pub fn page(
             rows.clone().count() == chunk.row_count,
             "invalid Dalvik pseudocode chunk row count"
         );
-        let start_row = offset.saturating_sub(chunk.first_row);
+        let start_row = row_start.saturating_sub(chunk.first_row);
         let take_rows = end - chunk.first_row - start_row;
         for row in rows.skip(start_row).take(take_rows) {
             ensure!(
@@ -1173,49 +1605,20 @@ pub fn page(
             if encoded_bytes > MAX_PAGE_BYTES {
                 break 'chunks;
             }
-            let line: DalvikPseudocodeLine = serde_json::from_slice(row)?;
-            let item = manifest
-                .metadata
-                .code_item
-                .as_ref()
-                .context("Dalvik pseudocode rows have no source interval")?;
-            ensure!(
-                line.unit_offset
-                    .checked_mul(2)
-                    .and_then(|offset| item.instruction_bytes_offset.checked_add(offset))
-                    == Some(line.file_offset)
-                    && line.code_units != 0
-                    && line
-                        .unit_offset
-                        .checked_add(line.code_units)
-                        .is_some_and(|end| end <= manifest.metadata.decoded_code_units),
-                "invalid Dalvik pseudocode row coordinates"
-            );
-            ensure!(
-                (!line.handler_reachable
-                    || (matches!(profile, Profile::V3 | Profile::V4 | Profile::V5)
-                        && item.tries_size != 0))
-                    && line.exception_region.as_ref().is_none_or(|region| {
-                        matches!(profile, Profile::V3 | Profile::V4 | Profile::V5)
-                            && region.valid_saved_region(
-                                item,
-                                manifest.metadata.input_size,
-                                line.unit_offset,
-                            )
-                    }),
-                "invalid Dalvik exception region evidence"
-            );
+            let line: T = serde_json::from_slice(row)?;
+            line.verify(profile, &manifest.metadata, offset + lines.len())?;
             lines.push(line);
         }
     }
     let next = offset.saturating_add(lines.len());
-    let next_offset = (next < manifest.metadata.line_count).then_some(next);
+    let next_offset = (next < count).then_some(next);
     Ok(DexPseudocodePage {
         artifact: DexPseudocodeArtifact {
             artifact_id: artifact_id.to_owned(),
             metadata: manifest.metadata,
         },
         lines,
+        handler_pages: T::HANDLERS,
         offset,
         limit,
         next_offset,
@@ -1311,18 +1714,63 @@ fn validate_manifest(
                 .diagnostics
                 .iter()
                 .all(|diagnostic| diagnostic.len() <= 512)
-            && metadata.line_count <= MAX_LINES
-            && metadata.line_count <= metadata.decoded_code_units,
+            && (profile >= Profile::V7 || metadata.line_count <= LEGACY_MAX_LINES)
+            && profile
+                .payload_limit()
+                .is_none_or(|limit| payload_bytes <= limit)
+            && metadata.line_count <= metadata.decoded_code_units
+            && (metadata.handler_page_count == 0
+                || (profile >= Profile::V8
+                    && metadata
+                        .code_item
+                        .as_ref()
+                        .is_some_and(|item| item.tries_size != 0)
+                    && metadata.handler_page_count as u64 <= metadata.input_size / 2))
+            && metadata
+                .line_count
+                .checked_add(metadata.handler_page_count)
+                .is_some(),
         "invalid Dalvik pseudocode artifact metadata"
     );
+    if profile >= Profile::V6 && metadata.status == "complete" {
+        ensure!(
+            metadata.line_count > 0
+                && metadata
+                    .code_item
+                    .as_ref()
+                    .is_some_and(|item| item.instruction_code_units == metadata.decoded_code_units),
+            "complete Dalvik pseudocode requires nonempty, fully decoded code"
+        );
+    }
     if let Some(item) = &metadata.code_item {
+        let header_size = if let Some(base) = metadata
+            .method
+            .as_ref()
+            .and_then(|definition| definition.method.compact_data_offset)
+        {
+            ensure!(
+                profile >= Profile::V6
+                    && base >= crate::dex::COMPACT_HEADER_SIZE
+                    && base % 4 == 0
+                    && item.offset > base
+                    && item.offset % 2 == 0
+                    && metadata
+                        .method
+                        .as_ref()
+                        .is_some_and(|m| m.method.dex_header_offset.is_none()),
+                "invalid Compact DEX pseudocode source base"
+            );
+            4
+        } else {
+            16
+        };
         ensure!(
             metadata
                 .method
                 .as_ref()
                 .and_then(|method| method.code_item_offset)
                 == Some(item.offset)
-                && item.offset.checked_add(16) == Some(item.instruction_bytes_offset)
+                && item.offset.checked_add(header_size) == Some(item.instruction_bytes_offset)
                 && item
                     .instruction_code_units
                     .checked_mul(2)
@@ -1337,24 +1785,20 @@ fn validate_manifest(
             "Dalvik pseudocode has decoded units without a source interval"
         );
     }
-    let mut expected_row = 0;
-    let mut expected_offset = 0;
-    for chunk in &manifest.chunks {
-        validate_binary_id(&chunk.sha256)?;
+    let logical = if let Some(size) = manifest.external_bytes {
         ensure!(
-            chunk.first_row == expected_row
-                && (1..=MAX_PAGE).contains(&chunk.row_count)
-                && chunk.offset == expected_offset
-                && (1..=MAX_PAGE_BYTES as u64).contains(&chunk.length),
-            "invalid Dalvik pseudocode chunk bounds"
+            profile >= Profile::V8 && payload_bytes == 0 && size > segments::BYTES,
+            "invalid Dalvik segment placement"
         );
-        expected_row += chunk.row_count;
-        expected_offset += chunk.length;
-    }
-    ensure!(
-        expected_row == metadata.line_count && expected_offset == payload_bytes,
-        "invalid Dalvik pseudocode payload size"
-    );
+        size
+    } else {
+        ensure!(
+            profile < Profile::V8 || payload_bytes <= segments::BYTES,
+            "unsegmented Dalvik payload too large"
+        );
+        payload_bytes
+    };
+    manifest.validate_directory(profile, logical)?;
     Ok(manifest)
 }
 
@@ -1371,6 +1815,10 @@ fn artifact_path(
     ))
 }
 
+#[cfg(test)]
+mod stream_tests;
+#[cfg(test)]
+mod typed_calls_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1393,7 +1841,7 @@ mod tests {
             assert!(Arc::ptr_eq(&loaded, &second.join().unwrap()?));
             Ok(loaded)
         })?;
-        assert_eq!(original.bytes, bytes);
+        assert_eq!(original.bytes.view().slice(), Some(bytes.as_slice()));
 
         let different = fixture(149);
         let different_id = digest(&different);
@@ -1401,9 +1849,117 @@ mod tests {
         assert!(Arc::ptr_eq(&original, &load()?));
         fs::write(&path, &different)?;
         let loaded = cache.load(File::open(&path)?, different.len() as u64, &different_id)?;
-        assert_eq!(loaded.bytes, different);
+        assert_eq!(loaded.bytes.view().slice(), Some(different.as_slice()));
         assert!(load().is_err());
-        assert_eq!(original.bytes, bytes);
+        assert_eq!(original.bytes.view().slice(), Some(bytes.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn selected_prototype_must_agree_with_the_return_and_all_parameters() -> Result<()> {
+        let mut wrong_return = fixture(1);
+        // The return type and return-void agree, but the shorty now says int.
+        wrong_return[136..140].copy_from_slice(&2u32.to_le_bytes());
+        wrong_return[210] = b'I';
+        let mut wrong_arity = fixture(1);
+        // Two shorty characters for a prototype with no parameters.
+        wrong_arity[136..140].copy_from_slice(&3u32.to_le_bytes());
+        wrong_arity[212..216].copy_from_slice(b"\x02VI\0");
+        let mut bad_owner = fixture(1);
+        bad_owner[204] = b'!';
+        for bytes in [wrong_return, wrong_arity, bad_owner] {
+            let inventory = method_inventory(&bytes).unwrap();
+            for locator in [None, Some(&inventory[0])] {
+                let mut metadata = new_metadata(&digest(&bytes), (0, 0), Profile::CURRENT);
+                let lines = render(&bytes, &mut metadata, locator, Profile::CURRENT)?;
+                assert_eq!(metadata.status, "failed", "{:?}", metadata.diagnostics);
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].file_offset, 244);
+                assert!(
+                    metadata
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.contains("descriptor"))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_dex_pin_preserves_evidence_and_aligned_exception_table() -> Result<()> {
+        let staging = Materialization::new(&crate::store::trust::tests::scratch("cdex-pin"))?;
+        let root = staging.directory();
+        let path = root.join("sample.cdex");
+        for tries in [false, true] {
+            let mut bytes = crate::dex::tests::compact_fixture();
+            if tries {
+                bytes[270] = 1;
+                bytes[274..280].copy_from_slice(&[0, 0, 0x0e, 0, 0x0e, 0]);
+                // The odd-length code starts at 274, so the try is already aligned.
+                bytes[280..291].copy_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 2]);
+            }
+            fs::write(&path, bytes)?;
+            let snapshot = snapshot_input(&path, root, default_max_input_bytes())?;
+            let id = &snapshot.binary_id;
+            let current = build_with_snapshot(root, id, 0, 0, &snapshot.path)?;
+            assert_eq!(
+                current.metadata.status, "complete",
+                "{:?}",
+                current.metadata.diagnostics
+            );
+            fs::remove_file(&snapshot.path)?;
+            let saved = page(root, id, 0, 0, &current.artifact_id, 0, 8)?;
+            let first = &saved.lines[0];
+            assert_eq!(first.file_offset, 274);
+            if tries {
+                let region = first.exception_region.as_ref().unwrap();
+                assert_eq!(region.try_item_file_offset, 280);
+                assert_eq!(region.handler_file_offset, 289);
+                assert!(saved.lines[2].handler_reachable);
+            } else {
+                assert!(first.text.contains("LWidget;"), "{}", first.text);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_complete_v5_definition_is_rebuilt_and_its_pin_still_reads() -> Result<()> {
+        let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-prototype"))?;
+        let root = staging.directory();
+        let path = root.join("sample.dex");
+        let mut bytes = fixture(1);
+        bytes[136..140].copy_from_slice(&2u32.to_le_bytes());
+        bytes[210] = b'I';
+        fs::write(&path, bytes)?;
+        let snapshot = snapshot_input(&path, root, default_max_input_bytes())?;
+        let id = &snapshot.binary_id;
+        let old = build_sweep_batch_with_snapshot(
+            &DexInputCache::default(),
+            root,
+            id,
+            &[(0, 0)],
+            &snapshot.path,
+            Profile::V5,
+            None,
+        )?
+        .pop()
+        .unwrap()?;
+        assert_eq!(old.metadata.status, "complete");
+        let current = build_with_snapshot(root, id, 0, 0, &snapshot.path)?;
+        assert_eq!(
+            current.metadata.schema_version,
+            Profile::CURRENT.schema_version()
+        );
+        assert_eq!(current.metadata.status, "failed");
+        assert_ne!(old.artifact_id, current.artifact_id);
+        fs::remove_file(&snapshot.path)?;
+        for pin in [&old, &current] {
+            let saved = page(root, id, 0, 0, &pin.artifact_id, 0, 1)?;
+            assert_eq!(saved.artifact.metadata.status, pin.metadata.status);
+            assert_eq!(saved.lines[0].text, "return;");
+        }
         Ok(())
     }
 
@@ -1443,8 +1999,13 @@ mod tests {
                 Profile::V3,
                 Profile::V4,
                 Profile::V5,
+                Profile::V6,
+                Profile::V7,
+                Profile::V8,
+                Profile::V9,
+                Profile::V10,
             ] {
-                let expected = if profile == Profile::V5 {
+                let expected = if profile >= Profile::V5 {
                     current_error
                 } else {
                     old_error
@@ -1454,7 +2015,7 @@ mod tests {
                     let lines = render(&bytes, &mut metadata, locator, profile)?;
                     assert_eq!(metadata.status, "failed");
                     assert_eq!(metadata.diagnostics[0], expected);
-                    let error_at_use = profile == Profile::V5 && payload.get(1) == Some(&3);
+                    let error_at_use = profile >= Profile::V5 && payload.get(1) == Some(&3);
                     assert_eq!(
                         metadata.decoded_code_units,
                         if error_at_use { 0 } else { 4 }
@@ -1531,7 +2092,10 @@ mod tests {
 
         let current = build_with_snapshot(root, binary_id, 0, 0, &snapshot.path)?;
         check_v4_array_pin(root, &snapshot.path, &current)?;
-        assert_eq!(current.metadata.schema_version, 5);
+        assert_eq!(
+            current.metadata.schema_version,
+            Profile::CURRENT.schema_version()
+        );
         assert_eq!(current.metadata.status, "complete");
         assert_ne!(old.artifact_id, current.artifact_id);
         fs::remove_file(&snapshot.path)?;
@@ -1540,7 +2104,10 @@ mod tests {
         let current_page = page(root, binary_id, 0, 0, &current.artifact_id, 0, 64)?;
         assert_eq!(old_page.artifact.metadata.schema_version, 3);
         assert_eq!(old_page.lines[0].text, "opaque fill-array-data;");
-        assert_eq!(current_page.artifact.metadata.schema_version, 5);
+        assert_eq!(
+            current_page.artifact.metadata.schema_version,
+            Profile::CURRENT.schema_version()
+        );
         assert_eq!(current_page.lines.len(), 3);
         assert_eq!(current_page.next_offset, None);
         assert!(
@@ -1575,7 +2142,10 @@ mod tests {
         let snapshot = snapshot_input(&path, root, default_max_input_bytes())?;
         let artifact = build_with_snapshot(root, &snapshot.binary_id, 0, 0, &snapshot.path)?;
         check_v4_array_pin(root, &snapshot.path, &artifact)?;
-        assert_eq!(artifact.metadata.schema_version, 5);
+        assert_eq!(
+            artifact.metadata.schema_version,
+            Profile::CURRENT.schema_version()
+        );
         assert_eq!(artifact.metadata.status, "complete");
         let page = page(
             root,
@@ -1618,9 +2188,41 @@ mod tests {
             }
             fs::write(&path, bytes)?;
             let snapshot = snapshot_input(&path, root, default_max_input_bytes())?;
-            let artifact = build_with_snapshot(root, &snapshot.binary_id, 0, 0, &snapshot.path)?;
+            let artifact = build_sweep_batch_with_snapshot(
+                &DexInputCache::default(),
+                root,
+                &snapshot.binary_id,
+                &[(0, 0)],
+                &snapshot.path,
+                Profile::V5,
+                None,
+            )?
+            .pop()
+            .context("missing v5 method")??;
             check_v4_array_pin(root, &snapshot.path, &artifact)?;
             assert_eq!(artifact.metadata.schema_version, 5);
+            let current = build_with_snapshot(root, &snapshot.binary_id, 0, 0, &snapshot.path)?;
+            assert_eq!(
+                current.metadata.status, "complete",
+                "{:?}",
+                current.metadata.diagnostics
+            );
+            assert_ne!(current.artifact_id, artifact.artifact_id);
+            let streamed = page(root, &snapshot.binary_id, 0, 0, &current.artifact_id, 0, 64)?;
+            assert!(streamed.lines[0].text.contains(&format!("count={count}")));
+            let bytes: String = streamed
+                .lines
+                .iter()
+                .map(|line| line.bytes_hex.as_str())
+                .collect();
+            let expected: String = units
+                .iter()
+                .flat_map(|u| u.to_le_bytes())
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(bytes, expected);
+            assert_eq!(streamed.next_offset, None);
+            assert!(!streamed.lines.last().unwrap().text.contains("0x00,"));
             assert_eq!(artifact.metadata.status, "partial");
             assert!(artifact.metadata.diagnostics.iter().any(|note| {
                 note.contains("array payload exceeds the bounded pseudocode representation")
@@ -1881,7 +2483,7 @@ mod tests {
             vec![shared, object.clone()]
         };
         crate::store::SYNCED_DIRECTORIES.with(|recorded| *recorded.borrow_mut() = Some(Vec::new()));
-        let targeted = build_artifact(root, &object, binary_id, 0, 0, profile, |_| {
+        let targeted = build_artifact(root, &object, binary_id, 0, 0, profile, |_, _| {
             bail!("targeted request did not reuse the existing pack")
         })?;
         assert_eq!(targeted.artifact_id, pins[0]);

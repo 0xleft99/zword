@@ -22,7 +22,9 @@
 //! instructions after the `and` but the `and` itself
 //! (`analysis::verified_dispatch`). Its evidence then names the `and` as
 //! the guard and assumes nothing of the rows. A jump whose
-//! selector no mask bounds stays unresolved.
+//! selector no mask bounds can also have a small set of constant choices.
+//! See [`selected`] for that proof. Keep the physical row numbers in both
+//! forms and never infer a destination for a hole between choices.
 
 use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register};
 
@@ -30,6 +32,11 @@ use super::general::Facts;
 use super::{Dispatch, JumpTableEntry, JumpTableEvidence, PeSwitchProfile, decode_any};
 use crate::analysis::{Block, FunctionGraph, InstructionRecord};
 use crate::image::Image;
+
+#[path = "jump_table_pe_prefix.rs"]
+pub(super) mod pe_prefix;
+#[path = "jump_table_selected.rs"]
+pub(super) mod selected;
 
 /// Most rows a table without a guard is read for.
 const MAX_ROWS: usize = 512;
@@ -46,15 +53,22 @@ enum Step {
     Lea,
 }
 
-/// The mask-bounded table that ends at the indirect jump of `block`, if
-/// any. `facts` holds the register facts of the whole function, computed on
-/// the first table whose base the jump's block does not set.
-pub(super) fn infer(
-    image: &Image,
-    graph: &FunctionGraph,
+struct Setup {
+    jump: Instruction,
+    selector: Register,
+    base: Register,
+    load_at: usize,
+    table: Option<u64>,
+    lea_at: Option<usize>,
+}
+
+/// Both proofs, including replay from a stored graph, decode the same
+/// setup. An older sweep retains its original handling of segments.
+fn decode_setup(
     block: &Block,
-    facts: &mut Option<Facts>,
-) -> Option<Dispatch> {
+    info: &mut InstructionInfoFactory,
+    checked_segments: bool,
+) -> Option<Setup> {
     let [setup @ .., before_jump, jump_record] = block.instructions.as_slice() else {
         return None;
     };
@@ -66,12 +80,12 @@ pub(super) fn infer(
         return None;
     }
     let destination = jump.op0_register().full_register();
-    let mut info = InstructionInfoFactory::new();
     let mut step = Step::Add;
     let mut base = Register::None;
     let mut selector = Register::None;
     let mut load = None;
     let mut table = None;
+    let mut lea_at = None;
     let window = setup.len().saturating_sub(MAX_SETUP - 1);
     let walk = std::iter::once((setup.len(), before_jump)).chain(
         setup[window..]
@@ -89,6 +103,14 @@ pub(super) fn infer(
                 continue;
             }
             Step::Load if is_row_load(&instruction, destination, base) => {
+                // In 64-bit mode FS and GS can add a thread-specific
+                // base. No bytes at the unadjusted RVA prove that load.
+                // Retain the old decision only on historical plans.
+                if checked_segments
+                    && matches!(instruction.segment_prefix(), Register::FS | Register::GS)
+                {
+                    return None;
+                }
                 selector = instruction.memory_index().full_register();
                 load = Some(at);
                 step = Step::Lea;
@@ -99,7 +121,8 @@ pub(super) fn infer(
                     && instruction.op0_register().full_register() == base
                     && instruction.memory_base() == Register::RIP =>
             {
-                table = Some((instruction.memory_displacement64(), false));
+                table = Some(instruction.memory_displacement64());
+                lea_at = Some(at);
                 break;
             }
             _ => {}
@@ -110,14 +133,51 @@ pub(super) fn infer(
             Step::Load => &[destination, base],
             Step::Lea => &[base],
         };
-        if writes_any(&mut info, &instruction, traced) {
+        if writes_any(info, &instruction, traced) {
             return None;
         }
     }
-    let load_at = load?;
-    // Checked first: it is the bound, and a jump without one needs nothing
-    // else read.
-    let (rows, mask_address) = masked_selector_rows(setup.get(..load_at)?, selector, &mut info)?;
+    Some(Setup {
+        jump,
+        selector,
+        base,
+        load_at: load?,
+        table,
+        lea_at,
+    })
+}
+
+/// Prefer the earlier mask proof. The second reader also needs an
+/// uninterrupted local table base and all definitions of its index.
+pub(super) fn infer(
+    image: &Image,
+    graph: &FunctionGraph,
+    block: &Block,
+    facts: &mut Option<Facts>,
+    selected: Option<&mut selected::Prover<'_>>,
+) -> Option<Dispatch> {
+    let mut info = InstructionInfoFactory::new();
+    let setup = decode_setup(block, &mut info, selected.is_some())?;
+    let Setup {
+        jump,
+        selector,
+        base,
+        load_at,
+        table,
+        ..
+    } = setup;
+    let before = block.instructions.get(..load_at)?;
+    let (rows, guard_address, selection) =
+        if let Some((rows, mask)) = masked_selector_rows(before, selector, &mut info) {
+            (rows, mask, None)
+        } else {
+            let selection = selected?.prove(block, &setup, &mut info)?;
+            (
+                selection.extent()?,
+                *selection.definitions.last()?,
+                Some(selection),
+            )
+        };
     let extent = function_extent(image, graph.entry)?;
     if !extent.contains(&jump.ip()) {
         return None;
@@ -125,7 +185,7 @@ pub(super) fn infer(
     // A base the block does not set: the address the function's register
     // facts give it at the row load, set up before a call or another block.
     let (table, base_assumed) = match table {
-        Some(table) => table,
+        Some(table) => (table, false),
         None => facts
             .get_or_insert_with(|| Facts::compute(image, graph, false, PeSwitchProfile::Original))
             .address_at(&image.info.format, block, load_at, base)?,
@@ -135,8 +195,14 @@ pub(super) fn infer(
     let table_range = table..table.saturating_add((rows * 4) as u64);
     let mut entries = Vec::with_capacity(rows);
     for (index, row) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        if selection
+            .as_ref()
+            .is_some_and(|proof| !proof.contains(index))
+        {
+            continue;
+        }
         let target_address = table.checked_add_signed(i64::from(i32::from_le_bytes(*row)))?;
-        // Every row the mask admits must lead to a case.
+        // Every row the selector admits must lead to a case.
         if (!extent.contains(&target_address) && !in_function_part(image, graph, target_address))
             || jump_range.contains(&target_address)
             || table_range.contains(&target_address)
@@ -153,7 +219,7 @@ pub(super) fn infer(
             target_address,
         });
     }
-    if entries.len() != rows {
+    if entries.len() != selection.as_ref().map_or(rows, |s| s.values.len()) {
         return None;
     }
     let assumptions = if base_assumed {
@@ -166,16 +232,14 @@ pub(super) fn infer(
     };
     Some(Dispatch {
         jump_address: jump.ip(),
-        // Nothing may enter the instructions after the mask but the mask
-        // itself (`analysis::verified_dispatch`): an edge into them, a row
-        // of this table included, would reach the load with a selector no
-        // mask bounds.
-        protected_start: mask_address.checked_add(1)?,
-        compare_address: mask_address,
+        // Additional edges into a sparse setup are checked again by
+        // replaying all reaching definitions in the final graph.
+        protected_start: guard_address.checked_add(1)?,
+        compare_address: guard_address,
         evidence: JumpTableEvidence {
             encoding: "x86_64_rip_relative_i32".to_owned(),
             selector: format!("{selector:?}").to_ascii_lowercase(),
-            guard_address: mask_address,
+            guard_address,
             alternate_guard_address: None,
             reentry_guards: Vec::new(),
             default_address: None,
@@ -183,7 +247,7 @@ pub(super) fn infer(
             table_file_offset,
             target_base: None,
             index_remap: None,
-            selector_proof: None,
+            selector_proof: selection.map(selected::Selection::proof),
             entries,
             assumptions,
         },
@@ -505,6 +569,33 @@ pub(super) mod tests {
         build_elf(&code, code.len() as u64, &rows_to(&cases))
     }
 
+    pub(crate) fn segmented_fixture(prefix: u8) -> Vec<u8> {
+        let mut code = masked_code([0x83, 0xe0, 0x03]);
+        code.insert(12, prefix);
+        let rows = rows_to(&CASES.map(|pc| pc + 1));
+        build_elf(&code, code.len() as u64, &rows)
+    }
+
+    #[test]
+    fn a_thread_base_is_not_a_static_table_address() -> anyhow::Result<()> {
+        for prefix in [0x64, 0x65] {
+            let image = segmented_fixture(prefix);
+            let (graph, table) = analyzed(&image, TEXT + 20, AnalysisProfile::Current, "seg")?;
+            assert!(table.is_none(), "segment {prefix:x}: {table:?}");
+            assert_eq!(graph.status, crate::analysis::AnalysisStatus::Partial);
+            assert_eq!(graph.blocks.len(), 1);
+            assert!(graph.blocks[0].successors.is_empty());
+            let (_, original) = analyzed(
+                &image,
+                TEXT + 20,
+                AnalysisProfile::PreSelectedX64,
+                "old-seg",
+            )?;
+            assert_eq!(targets(&original.unwrap()), CASES.map(|pc| pc + 1));
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_selector_masked_with_and_bounds_its_table_without_assumption() -> anyhow::Result<()> {
         let image = elf_fixture();
@@ -725,6 +816,238 @@ pub(super) mod tests {
         let image = build_elf(&code, code.len() as u64, &rows);
         let (_, table) = analyzed(&image, 0x40_1013, AnalysisProfile::Current, "reenter")?;
         assert!(table.is_none(), "{table:?}");
+        Ok(())
+    }
+
+    // An assembly control. The branch produces zero, or the conditional
+    // move selects one or twice the result of SETAE plus two. The unused
+    // slot is deliberately not code. Keep the row numbers physical.
+    const SPARSE: [u64; 5] = [TEXT + 48, TEXT + 54, TEXT + 60, 0, TEXT + 68];
+
+    fn choice_code() -> Vec<u8> {
+        #[rustfmt::skip]
+        let code = vec![
+            0x31, 0xc0,                         // +00 xor eax, eax
+            0x83, 0xff, 10,                     // +02 cmp edi, 10
+            0x72, 0x17,                         // +05 jb join
+            0x31, 0xc0,                         // +07 xor eax, eax
+            0x83, 0xff, 33,                     // +09 cmp edi, 33
+            0x0f, 0x93, 0xc0,                   // +12 setae al
+            0x8d, 0x4c, 0x00, 0x02,             // +15 lea ecx, [rax+rax+2]
+            0xb8, 1, 0, 0, 0,                   // +19 mov eax, 1
+            0x83, 0xff, 20,                     // +24 cmp edi, 20
+            0x0f, 0x43, 0xc1,                   // +27 cmovae eax, ecx
+            0x89, 0xc0,                         // +30 join: mov eax, eax
+            0x48, 0x8d, 0x0d, 0xd9, 0x0f, 0, 0, // +32 lea rcx, [rip + table]
+            0x48, 0x63, 0x04, 0x81,             // +39 movsxd rax, [rcx + rax*4]
+            0x48, 0x01, 0xc8,                   // +43 add rax, rcx
+            0xff, 0xe0,                         // +46 jmp rax
+            0xb8, 51, 0, 0, 0, 0xc3,            // +48 case 0
+            0xb8, 91, 0, 0, 0, 0xc3,            // +54 case 1
+            0xb8, 99, 0, 0, 0, 0xc3,            // +60 case 2
+            0x0f, 0x0b,                         // +66 ud2
+            0xb8, 177, 0, 0, 0, 0xc3,           // +68 case 4
+        ];
+        code
+    }
+
+    pub(crate) fn choice_fixture() -> Vec<u8> {
+        let code = choice_code();
+        build_elf(&code, code.len() as u64, &rows_to(&SPARSE))
+    }
+
+    /// A store in every selected arm, leaving the dispatch address in
+    /// RAX. The missing value on one incoming path defeats the proof.
+    pub(crate) fn choice_stores_fixture(known: bool) -> Vec<u8> {
+        let mut code = choice_code();
+        if !known {
+            code[..2].copy_from_slice(&[0x89, 0xf8]); // mov eax, edi
+        }
+        for offset in [48, 54, 60, 68] {
+            code[offset..offset + 6].copy_from_slice(&[
+                0xc6,
+                0x46,
+                1,
+                offset as u8, // mov byte [rsi+1], immediate
+                0x90,
+                0xc3, // nop; ret
+            ]);
+        }
+        build_elf(&code, code.len() as u64, &rows_to(&SPARSE))
+    }
+
+    #[test]
+    fn all_arms_of_a_join_bound_the_rows_without_filling_holes() -> anyhow::Result<()> {
+        use crate::analysis::AnalysisStatus;
+        use crate::jump_table::SelectorProof;
+        let image = choice_fixture();
+        let (before, original) = analyzed(
+            &image,
+            TEXT + 46,
+            AnalysisProfile::PreSelectedX64,
+            "join-before",
+        )?;
+        assert!(original.is_none());
+        assert_eq!(before.status, AnalysisStatus::Partial);
+        let (graph, table) = analyzed(&image, TEXT + 46, AnalysisProfile::Current, "join")?;
+        let table = table.expect("four alternatives");
+        assert_eq!(graph.status, AnalysisStatus::Complete);
+        assert_eq!(
+            targets(&table),
+            [SPARSE[0], SPARSE[1], SPARSE[2], SPARSE[4]]
+        );
+        assert_eq!(table.entries[3].entry_address, RODATA + 16);
+        assert!(table.assumptions.is_empty());
+        let Some(SelectorProof::ConditionalSelection {
+            values,
+            definition_addresses,
+        }) = table.selector_proof
+        else {
+            panic!("missing finite selector")
+        };
+        assert_eq!(values, [0, 1, 2, 4]);
+        assert_eq!(
+            definition_addresses,
+            [0, 7, 12, 15, 19, 27, 30].map(|delta| TEXT + delta)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_choices_and_new_predecessors_leave_the_branch_unresolved() -> anyhow::Result<()> {
+        for (at, replacement) in [
+            (0, &[0x89, 0xf8][..]),          // mov eax, edi on the direct edge
+            (7, &[0x89, 0xf8]),              // SETAE with unknown high bits
+            (12, &[0x0f, 0x93, 0xc4]),       // setae ah
+            (17, &[0x38]),                   // [rax+rdi+2]
+            (18, &[62]),                     // 62 and 64, second outside the set budget
+            (20, &[64]),                     // unknown arm of CMOV
+            (29, &[0xc7]),                   // cmovae eax, edi
+            (30, &[0x89, 0xf8]),             // overwrite eax
+            (30, &[0xb0, 1]),                // partial overwrite
+            (35, &[0xd6]),                   // misdirect table
+            (42, &[0xb9]),                   // index by unbounded rdi
+            (45, &[0xd0]),                   // add rax, rdx
+            (48, &[0x89, 0xf8, 0xeb, 0xea]), // new edge from case 0 to join
+        ] {
+            let mut code = choice_code();
+            code[at..at + replacement.len()].copy_from_slice(replacement);
+            let image = build_elf(&code, code.len() as u64, &rows_to(&SPARSE));
+            let (graph, table) = analyzed(&image, TEXT + 46, AnalysisProfile::Current, "missing")?;
+            assert!(table.is_none(), "mutation {at}: {table:?}");
+            assert_eq!(graph.status, crate::analysis::AnalysisStatus::Partial);
+        }
+        for prefix in [0x64, 0x65] {
+            let mut code = choice_code();
+            code.insert(39, prefix);
+            let image = build_elf(&code, code.len() as u64, &rows_to(&SPARSE.map(|pc| pc + 1)));
+            let (_, table) = analyzed(&image, TEXT + 47, AnalysisProfile::Current, "thread")?;
+            assert!(table.is_none());
+        }
+        let code = choice_code();
+        for invalid in [TEXT + 33, TEXT + 39, TEXT + 46, RODATA, 0x50_0000] {
+            let mut rows = SPARSE;
+            rows[4] = invalid;
+            let image = build_elf(&code, code.len() as u64, &rows_to(&rows));
+            let (_, table) = analyzed(&image, TEXT + 46, AnalysisProfile::Current, "row")?;
+            assert!(table.is_none(), "row target {invalid:x}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_sparse_switch_replays_each_physical_row_in_the_lifted_expression() -> anyhow::Result<()> {
+        use crate::decompile::{DecompilationStatus, eval, pipeline};
+
+        let (graph, _) = analyzed(
+            &choice_fixture(),
+            TEXT + 46,
+            AnalysisProfile::Current,
+            "switch",
+        )?;
+        let out = pipeline::run(&graph, &pipeline::Context::current());
+        let text = out.decompilation.text();
+        assert!(text.contains("switch ("), "{text}");
+        assert_eq!(
+            out.decompilation.status,
+            DecompilationStatus::Complete,
+            "{text}"
+        );
+        for i in [0, 1, 2, 4] {
+            assert!(text.contains(&format!("case {i}:")), "{text}");
+        }
+        for invalid in ["case 3:", "default:", "__jump_indirect"] {
+            assert!(!text.contains(invalid), "{text}");
+        }
+        let emitted = out.emitted.as_ref().expect("tree");
+        let function = out.ssa.hir().expect("native HIR");
+        for seed in 1..=32 {
+            let ir = eval::run_ir_with_image(&out.ir, seed, 64, &emitted.tree.image).unwrap();
+            let tree = eval::run_tree(function, &emitted.tree, &emitted.calls, seed, 1024).unwrap();
+            eval::check_refines_tree(&ir, &tree)
+                .unwrap_or_else(|e| panic!("seed {seed}: {e}\n{text}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_altered_x64_selection_cannot_supply_a_switch_to_the_api() -> anyhow::Result<()> {
+        use crate::decompile::{DecompilationStatus, pipeline};
+        use crate::jump_table::SelectorProof;
+        let (original, _) = analyzed(
+            &choice_fixture(),
+            TEXT + 46,
+            AnalysisProfile::Current,
+            "mutate",
+        )?;
+        let mutations: &[fn(&mut JumpTableEvidence)] = &[
+            |e| e.entries[0].bytes = "01000000".into(),
+            |e| e.entries[1].entry_address += 1,
+            |e| e.entries[2].file_offset += 1,
+            |e| e.entries[3].target_address -= 2,
+            |e| e.entries[3].index = 3,
+            |e| e.selector = "rdi".into(),
+            |e| e.table_address += 4,
+            |e| e.target_base = Some(e.table_address),
+            |e| e.default_address = Some(TEXT),
+            |e| e.guard_address += 1,
+            |e| e.encoding = "aarch64_pc_relative_i32".into(),
+            |e| {
+                if let Some(SelectorProof::ConditionalSelection { values, .. }) =
+                    &mut e.selector_proof
+                {
+                    values[3] = 3;
+                }
+            },
+            |e| {
+                if let Some(SelectorProof::ConditionalSelection {
+                    definition_addresses,
+                    ..
+                }) = &mut e.selector_proof
+                {
+                    definition_addresses[0] += 1;
+                }
+            },
+        ];
+        for (i, change) in mutations.iter().enumerate() {
+            let mut graph = original.clone();
+            change(
+                graph
+                    .blocks
+                    .iter_mut()
+                    .flat_map(|b| &mut b.instructions)
+                    .find_map(|op| op.jump_table.as_deref_mut())
+                    .expect("table"),
+            );
+            let out = pipeline::run(&graph, &pipeline::Context::current());
+            let text = out.decompilation.text();
+            assert!(!text.contains("switch ("), "mutation {i}: {text}");
+            assert_ne!(
+                out.decompilation.status,
+                DecompilationStatus::Complete,
+                "mutation {i}: {text}"
+            );
+        }
         Ok(())
     }
 }

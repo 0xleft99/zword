@@ -160,8 +160,26 @@ pub fn x86_recipe(rule: FlagRule, cc: X86Cc) -> Option<Form> {
             O | No | B | Ae => return None,
             _ => Undefined,
         },
+        FlagRule::X86Adcx => match cc {
+            B | Ae | Be | A => return None,
+            _ => Previous,
+        },
+        FlagRule::X86Adox => match cc {
+            O | No | L | Ge | Le | G => return None,
+            _ => Previous,
+        },
         FlagRule::X86Rotate => match cc {
             E | Ne | S | Ns | P | Np => Previous,
+            _ => return None,
+        },
+        FlagRule::X86StringIndex => match cc {
+            P => Constant(false),
+            Np => Constant(true),
+            _ => return None,
+        },
+        FlagRule::X86PackedTest => match cc {
+            O | S | P | L => Constant(false),
+            No | Ns | Np | Ge => Constant(true),
             _ => return None,
         },
         FlagRule::X86StoreAh => match cc {
@@ -432,7 +450,19 @@ pub fn flag_recipe(rule: FlagRule, which: Flag) -> Option<Form> {
             Undefined
         }
         (FlagRule::X86Rotate, Flag::Zero | Flag::Sign | Flag::Parity | Flag::Adjust) => Previous,
+        (FlagRule::X86StringIndex, Flag::Adjust | Flag::Parity) => Constant(false),
+        (FlagRule::X86PackedTest, Flag::Overflow | Flag::Sign | Flag::Adjust | Flag::Parity) => {
+            Constant(false)
+        }
         (FlagRule::X86StoreAh, Flag::Overflow) => Previous,
+        (
+            FlagRule::X86Adcx,
+            Flag::Overflow | Flag::Zero | Flag::Sign | Flag::Parity | Flag::Adjust,
+        )
+        | (
+            FlagRule::X86Adox,
+            Flag::Carry | Flag::Zero | Flag::Sign | Flag::Parity | Flag::Adjust,
+        ) => Previous,
         (
             FlagRule::X86Andn
             | FlagRule::X86Blsi

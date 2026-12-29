@@ -37,6 +37,9 @@ use std::{cell::Cell, collections::BTreeMap, io::Read as _, ops::Range};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 
+#[cfg(feature = "full")]
+pub(crate) mod bundle;
+
 /// Fixup rows kept for one image. More leave the table partial.
 pub const MAX_FIXUPS: usize = 1 << 20;
 /// Import rows read for one image. 2^19 rows of `FixupImport` stay under a
@@ -422,6 +425,10 @@ pub struct FixupTable {
     /// The sections the load commands declare, to name where a slot lies.
     #[serde(skip)]
     pub sections: Vec<FixupSection>,
+    /// Indexed like sections. The owning segment, rather than the
+    /// section's own name, must prove the post-fixup protection.
+    #[serde(skip)]
+    read_only_after_fixups: Vec<bool>,
     /// Bytes of names kept so far (see [`MAX_KEPT_NAME_BYTES`]).
     #[serde(skip)]
     name_bytes: u64,
@@ -457,9 +464,32 @@ impl FixupTable {
             fixups: Vec::new(),
             warnings: Vec::new(),
             sections: Vec::new(),
+            read_only_after_fixups: Vec::new(),
             name_bytes: 0,
             walks: 0,
         }
+    }
+
+    /// Fully backed regular sections of a non-executable SG_READ_ONLY
+    /// segment. Trust neither just the section name nor just the flags.
+    pub(crate) fn immutable_data_ranges<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = Range<u64>> + 'a {
+        self.sections
+            .iter()
+            .zip(&self.read_only_after_fixups)
+            .filter_map(move |(section, &ro)| {
+                if !ro
+                    || section.segment != "__DATA_CONST"
+                    || section.name != name
+                    || section.flags & (SECTION_INSTRUCTIONS | 0xff) != 0
+                    || section.size == 0
+                {
+                    return None;
+                }
+                Some(section.address..section.address.checked_add(section.size)?)
+            })
     }
 
     /// Charge `bytes` of kept names to the name budget. `false` (with a
@@ -623,6 +653,7 @@ struct SectionCommand {
     size: u64,
     offset: u32,
     flags: u32,
+    read_only_after_fixups: bool,
 }
 
 struct FilesetMember {
@@ -648,6 +679,7 @@ impl FilesetMember {
 /// What the load commands say about fixups.
 #[derive(Default)]
 struct Commands {
+    protection: crate::image::MachoProtection,
     is_64: bool,
     file_type: u32,
     command_bytes: u64,
@@ -665,13 +697,26 @@ struct Commands {
 
 /// Reads of the Mach-O file, relative to its header, within a budget.
 struct Source<'a> {
+    protection: crate::image::MachoProtection,
+    protected_read: Cell<bool>,
     read: &'a dyn Fn(u64, &mut [u8]) -> Result<()>,
     len: u64,
     spent: Cell<u64>,
     max_read_bytes: u64,
 }
 
-impl Source<'_> {
+impl<'a> Source<'a> {
+    fn new(read: &'a dyn Fn(u64, &mut [u8]) -> Result<()>, len: u64, budget: u64) -> Self {
+        Self {
+            protection: Default::default(),
+            protected_read: Cell::new(false),
+            read,
+            len,
+            spent: Cell::new(0),
+            max_read_bytes: budget.min(MAX_READ_BYTES),
+        }
+    }
+
     fn bytes(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
         let end = offset.checked_add(len).context("read range overflows")?;
         ensure!(
@@ -682,6 +727,10 @@ impl Source<'_> {
         let spent = self.spent.get().saturating_add(len);
         ensure!(spent <= self.max_read_bytes, "fixup read budget exhausted");
         self.spent.set(spent);
+        if self.protection.overlaps(offset, len) {
+            self.protected_read.set(true);
+            bail!("fixup data at {offset:#x}..{end:#x} overlaps encrypted Mach-O bytes");
+        }
         let mut bytes = vec![0; usize::try_from(len).context("read length")?];
         (self.read)(offset, &mut bytes)?;
         Ok(bytes)
@@ -724,6 +773,23 @@ fn c_name(bytes: &[u8], at: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&tail[..end]).into_owned())
 }
 
+/// Probe only the header and its bounded command area. Older names,
+/// pointer evidence and starts can differ for these inputs. No slot or
+/// fixup payload is read while choosing a cache identity.
+pub(crate) fn uses_runtime_evidence(
+    read: &dyn Fn(u64, &mut [u8]) -> Result<()>,
+    len: u64,
+) -> Result<bool> {
+    let source = Source::new(read, len, MAX_LOAD_COMMAND_BYTES + 64);
+    let commands = read_commands(&source, 0, MAX_LOAD_COMMAND_BYTES)?;
+    Ok(commands.protection.range().is_some()
+        || (commands.is_64
+            && commands
+                .sections
+                .iter()
+                .any(|s| crate::macho_meta::runtime_section(&s.name))))
+}
+
 /// Decode the fixups of the little-endian Mach-O image whose header is at
 /// offset 0 of `read`, which reads `len` bytes in all.
 pub fn decode(read: &dyn Fn(u64, &mut [u8]) -> Result<()>, len: u64) -> FixupTable {
@@ -735,19 +801,28 @@ pub(crate) fn decode_with_read_budget(
     len: u64,
     max_read_bytes: u64,
 ) -> FixupTable {
-    let source = Source {
-        read,
-        len,
-        spent: Cell::new(0),
-        max_read_bytes: max_read_bytes.min(MAX_READ_BYTES),
-    };
+    let mut source = Source::new(read, len, max_read_bytes);
     let commands = match read_commands(&source, 0, MAX_LOAD_COMMAND_BYTES) {
         Ok(commands) => commands,
         Err(error) => return FixupTable::failed(format!("Mach-O load commands: {error:#}")),
     };
+    source.protection = commands.protection;
+    if source.protection.overlaps(
+        0,
+        commands.command_bytes + if commands.is_64 { 32 } else { 28 },
+    ) {
+        let mut table = FixupTable::empty(FixupStatus::Unsupported);
+        table.warn("Mach-O load commands overlap encrypted bytes");
+        return table;
+    }
     let mut table = FixupTable::empty(FixupStatus::Complete);
     table.libraries = commands.libraries.clone();
     table.regular_library_loads = commands.regular_library_loads.clone();
+    table.read_only_after_fixups = commands
+        .sections
+        .iter()
+        .map(|section| section.read_only_after_fixups)
+        .collect();
     table.sections = commands
         .sections
         .iter()
@@ -801,6 +876,16 @@ pub(crate) fn decode_with_read_budget(
         }
     } else {
         table.status = FixupStatus::Absent;
+    }
+    if source.protected_read.get() {
+        // A protected page may be skipped by a bounded walk or be the
+        // payload of the entire table. Keep usable independent rows.
+        table.status = if table.fixups.is_empty() {
+            FixupStatus::Unsupported
+        } else {
+            FixupStatus::Partial
+        };
+        table.warn("Some loader fixups overlap encrypted Mach-O bytes and were not read");
     }
     // One row per slot. A bind sorts before a rebase of the same slot and
     // is kept: an `LC_DYLD_INFO` image rebases every lazy pointer (to its
@@ -859,7 +944,7 @@ pub fn decode_bytes(bytes: &[u8]) -> FixupTable {
         &|offset, buffer: &mut [u8]| {
             let start = usize::try_from(offset).context("offset")?;
             let source = bytes
-                .get(start..start + buffer.len())
+                .get(start..start.checked_add(buffer.len()).context("read end")?)
                 .ok_or_else(|| anyhow!("read beyond the image"))?;
             buffer.copy_from_slice(source);
             Ok(())
@@ -1039,6 +1124,21 @@ fn image_base(segments: &[SegmentCommand]) -> u64 {
 }
 
 fn read_commands(source: &Source<'_>, offset: u64, budget: u64) -> Result<Commands> {
+    read_commands_with(
+        source,
+        offset,
+        budget,
+        #[cfg(feature = "full")]
+        None,
+    )
+}
+
+fn read_commands_with(
+    source: &Source<'_>,
+    offset: u64,
+    budget: u64,
+    #[cfg(feature = "full")] mut bundle: Option<&mut bundle::Header>,
+) -> Result<Commands> {
     let header = source.bytes(offset, 28.min(source.len.saturating_sub(offset)))?;
     let magic = u32_at(&header, 0).context("truncated Mach-O header")?;
     let is_64 = match magic {
@@ -1056,6 +1156,10 @@ fn read_commands(source: &Source<'_>, offset: u64, budget: u64) -> Result<Comman
         sizeofcmds <= MAX_LOAD_COMMAND_BYTES,
         "load commands exceed {MAX_LOAD_COMMAND_BYTES} bytes"
     );
+    #[cfg(feature = "full")]
+    if let Some(bundle) = bundle.as_deref_mut() {
+        bundle.start(&header, ncmds)?;
+    }
     if offset != 0 {
         ensure!(
             is_64
@@ -1089,6 +1193,20 @@ fn read_commands(source: &Source<'_>, offset: u64, budget: u64) -> Result<Comman
             "load command {index} has an invalid size {size}"
         );
         let body = &bytes[at..at + size];
+        commands
+            .protection
+            .observe(
+                object::LittleEndian,
+                object::macho::LoadCommandType(cmd),
+                body,
+            )
+            .context("truncated Mach-O encryption command")?;
+        if offset != 0 {
+            ensure!(
+                commands.protection.range().is_none(),
+                "encrypted fileset member"
+            );
+        }
         if (offset != 0 || intel)
             && (size % 4 != 0
                 || cmd == LC_SEGMENT
@@ -1097,6 +1215,10 @@ fn read_commands(source: &Source<'_>, offset: u64, budget: u64) -> Result<Comman
         {
             commands.intel_members = None;
             ensure!(offset == 0, "invalid member load command");
+        }
+        #[cfg(feature = "full")]
+        if let Some(bundle) = bundle.as_deref_mut() {
+            bundle.observe(cmd, body)?;
         }
         match cmd {
             LC_FILESET_ENTRY if intel => {
@@ -1144,6 +1266,22 @@ fn read_commands(source: &Source<'_>, offset: u64, budget: u64) -> Result<Comman
                     commands.segments.len() < MAX_SEGMENTS,
                     "more than {MAX_SEGMENTS} segments"
                 );
+                let init = u32_at(body, fields - 12).unwrap_or(0);
+                let flags = u32_at(body, fields - 4).unwrap_or(0);
+                let const_segment = wide
+                    && segment.name == "__DATA_CONST"
+                    && flags & object::macho::SG_READ_ONLY.0 != 0
+                    && flags
+                        & (object::macho::SG_HIGHVM.0
+                            | object::macho::SG_FVMLIB.0
+                            | object::macho::SG_PROTECTED_VERSION_1.0)
+                        == 0
+                    && init & object::macho::VM_PROT_READ.0 != 0
+                    && init & object::macho::VM_PROT_EXECUTE.0 == 0
+                    && segment
+                        .fileoff
+                        .checked_add(segment.filesize)
+                        .is_some_and(|end| end <= source.len);
                 for row in 0..nsects {
                     let start = fields + row * section_size;
                     let section = &body[start..start + section_size];
@@ -1155,6 +1293,16 @@ fn read_commands(source: &Source<'_>, offset: u64, budget: u64) -> Result<Comman
                         }
                     };
                     ensure!(commands.sections.len() < MAX_SECTIONS, "too many sections");
+                    // Never trust the segment spelling in a section header
+                    // on its own. Check ownership, permissions and backing.
+                    let read_only_after_fixups = const_segment
+                        && field(32).checked_sub(segment.vmaddr).is_some_and(|delta| {
+                            delta
+                                .checked_add(field(32 + step))
+                                .is_some_and(|end| end <= segment.vmsize && end <= segment.filesize)
+                                && segment.fileoff.checked_add(delta)
+                                    == u32_at(section, 32 + 2 * step).map(u64::from)
+                        });
                     commands.sections.push(SectionCommand {
                         name: fixed_name(&section[0..16]),
                         segment: fixed_name(&section[16..32]),
@@ -1162,6 +1310,7 @@ fn read_commands(source: &Source<'_>, offset: u64, budget: u64) -> Result<Comman
                         size: field(32 + step),
                         offset: u32_at(section, 32 + 2 * step).unwrap_or(0),
                         flags: u32_at(section, 48 + 2 * step).unwrap_or(0),
+                        read_only_after_fixups,
                     });
                 }
                 commands.segments.push(segment);
@@ -1211,6 +1360,8 @@ fn read_commands(source: &Source<'_>, offset: u64, budget: u64) -> Result<Comman
     }
     if at != bytes.len() {
         commands.intel_members = None;
+        #[cfg(feature = "full")]
+        ensure!(bundle.is_none(), "trailing load command bytes");
         ensure!(offset == 0, "trailing member load command bytes");
         ensure!(
             fileset_tail_format.is_none(),

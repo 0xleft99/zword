@@ -16,6 +16,7 @@ use crate::{
 
 use super::{Dispatch, JumpTableEntry, JumpTableEvidence, SelectorProof, decode, decode_any};
 
+pub(crate) const ENCODING: &str = "x86_64_pe_rounded_rva_u32";
 const ROW_BYTES: u64 = 4;
 const MAX_INPUTS: u64 = 512;
 
@@ -27,6 +28,7 @@ pub(super) fn infer<'a>(
     guard_block: &Block,
     maps: &mut Option<Option<Maps<'a>>>,
     pe_unwind: crate::image::PeUnwindRule,
+    allow_shared: bool,
 ) -> Option<Dispatch> {
     if image.info.format != "pe" || image.info.architecture != "x86_64" {
         return None;
@@ -39,6 +41,7 @@ pub(super) fn infer<'a>(
         maps,
         &setup,
         owner,
+        allow_shared,
         |address, length| image.read_static_dispatch_table(address, length).ok(),
         |address| image.is_executable_address(address),
     )
@@ -175,6 +178,7 @@ fn finish(
     maps: &Maps<'_>,
     setup: &Setup<'_>,
     owner: Range<u64>,
+    allow_shared: bool,
     read_table: impl Fn(u64, usize) -> Option<(u64, Vec<u8>)>,
     executable: impl Fn(u64) -> bool,
 ) -> Option<Dispatch> {
@@ -189,13 +193,39 @@ fn finish(
     {
         return None;
     }
-    check_protected(maps, setup, &protected)?;
+    let mut shortcuts = Vec::new();
+    if allow_shared {
+        let incoming = maps.incoming.get(&setup.setup.start)?;
+        if !incoming.contains(&setup.guard.ip()) || incoming.len() > 8 {
+            return None;
+        }
+        for &address in incoming {
+            if address != setup.guard.ip() {
+                shortcuts.push(alternate_guard(graph, maps, setup, &owner, address)?);
+            }
+        }
+        shortcuts.sort_unstable_by_key(|entry| entry.guard_address);
+    }
+    let alternate = shortcuts.first().map(|entry| entry.guard_address);
+    check_protected(maps, setup, &protected, &shortcuts)?;
     let (records, incoming) = (&maps.records, &maps.incoming);
-    let base = prove_base(maps, &owner, graph.entry, setup.compare.ip(), setup.base)?;
+    // For a shared setup, walk back from its first instruction, so the
+    // table base is proved on both the loop edge and the short input path.
+    let start = if alternate.is_some() {
+        setup.setup.start
+    } else {
+        setup.compare.ip()
+    };
+    let base = prove_base(maps, &owner, graph.entry, start, setup.base)?;
     let table_address = base.checked_add_signed(setup.table_displacement as i64)?;
-    // The fallthrough proves an unsigned value below limit. Addition cannot
-    // wrap, so the rounded and shifted value stays in this exact row range.
-    let last_row = ((setup.limit - 1).checked_add(setup.addend)? & setup.mask) >> setup.shift;
+    // The loop exits below the limit. A separate JBE admits equality
+    // as well. Compute the union before deriving the physical row count.
+    let high = if alternate.is_some() {
+        setup.limit
+    } else {
+        setup.limit - 1
+    };
+    let last_row = (high.checked_add(setup.addend)? & setup.mask) >> setup.shift;
     let count = last_row.checked_add(1)?;
     let length = count.checked_mul(ROW_BYTES)?;
     let table_end = table_address.checked_add(length)?;
@@ -268,11 +298,11 @@ fn finish(
         protected_start: protected.start,
         jump_address: setup.jump.ip(),
         evidence: JumpTableEvidence {
-            encoding: "x86_64_pe_rounded_rva_u32".to_owned(),
+            encoding: ENCODING.to_owned(),
             selector: register_name(setup.index),
             guard_address: setup.guard.ip(),
-            alternate_guard_address: None,
-            reentry_guards: Vec::new(),
+            alternate_guard_address: alternate,
+            reentry_guards: shortcuts.into_iter().skip(1).collect(),
             default_address: Some(setup.guard.near_branch_target()),
             table_address,
             table_file_offset: file_offset,
@@ -281,7 +311,7 @@ fn finish(
             selector_proof: Some(SelectorProof::RoundedUnsigned {
                 compare_address: setup.compare.ip(),
                 source: register_name(setup.compare.op0_register()),
-                input_upper_bound: setup.limit - 1,
+                input_upper_bound: high,
                 addend: setup.addend,
                 mask: setup.mask,
                 shift: setup.shift,
@@ -378,9 +408,113 @@ impl<'a> Maps<'a> {
     }
 }
 
+/// Permit only an earlier unsigned skip of a loop, comparing the very
+/// same register and immediate. A branch directly into the second Jcc,
+/// or a call to any byte inside that comparison, invalidates its flags.
+fn alternate_guard(
+    graph: &FunctionGraph,
+    maps: &Maps<'_>,
+    setup: &Setup<'_>,
+    owner: &Range<u64>,
+    address: u64,
+) -> Option<super::ReentryGuardEvidence> {
+    if setup.limit >= MAX_INPUTS {
+        return None;
+    }
+    let block = graph
+        .blocks
+        .iter()
+        .find(|b| b.instructions.last().is_some_and(|r| r.address == address))?;
+    let [.., cmp, branch] = block.instructions.as_slice() else {
+        return None;
+    };
+    let compare = decode(cmp)?;
+    let guard = decode(branch)?;
+    let interior = compare.ip().checked_add(1)?..guard.next_ip();
+    if branch.flow != "conditional_branch"
+        || !matches!(guard.code(), Code::Jbe_rel8_64 | Code::Jbe_rel32_64)
+        || cmp.bytes != maps.records.get(&setup.compare.ip())?.bytes
+        || !owner.contains(&compare.ip())
+        || guard.next_ip() > setup.compare.ip()
+        || compare.next_ip() != address
+        || cmp.successors.as_slice() != [address]
+        || guard.near_branch_target() != setup.setup.start
+        || !exact_guard_edges(&block.successors, &guard)
+        || !maps.block_starts.contains(&guard.next_ip())
+        || interior.contains(&graph.entry)
+        || maps.call_targets.range(interior.clone()).next().is_some()
+        || maps.block_starts.range(interior.clone()).next().is_some()
+        || maps
+            .overlapping(interior.clone())
+            .any(|at| at != compare.ip() && at != address)
+        || maps
+            .incoming
+            .range(interior)
+            .any(|(&at, src)| at != address || src.as_slice() != [compare.ip()])
+    {
+        return None;
+    }
+    Some(super::ReentryGuardEvidence {
+        compare_address: compare.ip(),
+        guard_address: address,
+        // A direct edge has no bridge instructions.
+        bridge_start: setup.setup.start,
+        reentry_address: setup.setup.start,
+    })
+}
+
+/// Recheck raw API graphs before accepting a shared rounded selector.
+/// Rebuild the proof from the instructions and compare every row byte.
+pub(crate) fn check_shared(
+    graph: &FunctionGraph,
+    block: &Block,
+    jump: &InstructionRecord,
+    evidence: &JumpTableEvidence,
+) -> Option<()> {
+    let primary = graph.blocks.iter().find(|b| {
+        b.instructions
+            .last()
+            .is_some_and(|r| r.address == evidence.guard_address)
+    })?;
+    let setup = guarded_setup(graph, primary)?;
+    if setup.setup.start != block.start
+        || jump.address != setup.jump.ip()
+        || evidence.entries.len() > MAX_INPUTS as usize
+    {
+        return None;
+    }
+    let maps = Maps::new(graph)?;
+    let proof = finish(
+        graph,
+        &maps,
+        &setup,
+        0..u64::MAX,
+        true,
+        |at, size| {
+            if at != evidence.table_address || size != evidence.entries.len() * ROW_BYTES as usize {
+                return None;
+            }
+            let mut data = Vec::with_capacity(size);
+            for entry in &evidence.entries {
+                let row =
+                    u32::try_from(entry.target_address.checked_sub(evidence.target_base?)?).ok()?;
+                data.extend_from_slice(&row.to_le_bytes());
+            }
+            Some((evidence.table_file_offset, data))
+        },
+        |at| maps.block_starts.contains(&at),
+    )?;
+    (proof.evidence == *evidence).then_some(())
+}
+
 /// No alternate transfer may enter the guard branch or table setup, even
 /// at a byte between recorded instruction starts.
-fn check_protected(maps: &Maps<'_>, setup: &Setup<'_>, protected: &Range<u64>) -> Option<()> {
+fn check_protected(
+    maps: &Maps<'_>,
+    setup: &Setup<'_>,
+    protected: &Range<u64>,
+    shortcuts: &[super::ReentryGuardEvidence],
+) -> Option<()> {
     let allowed: BTreeSet<_> = setup
         .setup
         .instructions
@@ -404,6 +538,11 @@ fn check_protected(maps: &Maps<'_>, setup: &Setup<'_>, protected: &Range<u64>) -
         for &source in sources {
             #[cfg(test)]
             WORK.with(|work| work.set(work.get() + 1));
+            if target == setup.setup.start
+                && shortcuts.iter().any(|entry| entry.guard_address == source)
+            {
+                continue;
+            }
             let end = Maps::end(maps.records.get(&source)?);
             if !allowed.contains(&target)
                 || !permitted(source)
@@ -618,7 +757,8 @@ mod tests {
             graph,
             maps,
             &setup,
-            ENTRY..0x2100,
+            graph.entry..0x2100,
+            true,
             |address, length| {
                 (address == TABLE).then(|| {
                     (
@@ -629,6 +769,118 @@ mod tests {
             },
             |address| address == CASE,
         )
+    }
+
+    fn shortcut() -> FunctionGraph {
+        let mut graph = fixture();
+        let start = ENTRY - 16;
+        let mut skip = record(ENTRY - 2, &[0x76, (SETUP - ENTRY) as u8], &[ENTRY, SETUP]);
+        skip.flow = "conditional_branch".into();
+        graph.entry = start;
+        graph.blocks.push(block(vec![
+            next(start, &[0x4c, 0x8d, 0x15, 0x09, 0xf0, 0xff, 0xff]),
+            next(ENTRY - 9, &[0x49, 0x81, 0xf8, 0, 1, 0, 0]),
+            skip,
+        ]));
+        graph.instruction_count += 3;
+        graph
+    }
+
+    #[test]
+    fn inclusive_shortcut_and_strict_loop_admit_their_union() {
+        let mut graph = shortcut();
+        let table = prove(&graph).unwrap();
+        assert_eq!(table.evidence.alternate_guard_address, Some(ENTRY - 2));
+        assert_eq!(table.evidence.entries.len(), 9);
+        assert!(matches!(
+            table.evidence.selector_proof,
+            Some(SelectorProof::RoundedUnsigned {
+                input_upper_bound: 256,
+                ..
+            })
+        ));
+        let block = &graph.blocks[2];
+        let jump = block.instructions.last().unwrap();
+        assert!(check_shared(&graph, block, jump, &table.evidence).is_some());
+        let mut changed = table.evidence;
+        changed.entries[0].bytes = "00000000".into();
+        assert!(check_shared(&graph, block, jump, &changed).is_none());
+        // The inclusive edge alone can reach a new last physical row.
+        for block in [1, 4] {
+            graph.blocks[block].instructions[1].bytes =
+                crate::analysis::RecordBytes::from_hex("4981f821000000").unwrap();
+        }
+        assert_eq!(prove(&graph).unwrap().evidence.entries.len(), 3);
+        let setup = guarded_setup(&graph, &graph.blocks[1]).unwrap();
+        assert!(
+            finish(
+                &graph,
+                &Maps::new(&graph).unwrap(),
+                &setup,
+                graph.entry..0x2100,
+                false,
+                |_, _| panic!("old profile read a shared table"),
+                |_| true
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn every_inclusive_shortcut_is_rechecked_in_the_expanded_graph() {
+        let mut graph = shortcut();
+        let start = ENTRY - 32;
+        let mut skip = record(
+            ENTRY - 18,
+            &[0x76, (SETUP - ENTRY + 16) as u8],
+            &[ENTRY - 16, SETUP],
+        );
+        skip.flow = "conditional_branch".into();
+        graph.entry = start;
+        graph.blocks.push(block(vec![
+            next(start, &[0x4c, 0x8d, 0x15, 0x19, 0xf0, 0xff, 0xff]),
+            next(ENTRY - 25, &[0x49, 0x81, 0xf8, 0, 1, 0, 0]),
+            skip,
+        ]));
+        graph.instruction_count += 3;
+        let mut evidence = prove(&graph).unwrap().evidence;
+        assert_eq!(evidence.alternate_guard_address, Some(ENTRY - 18));
+        assert_eq!(evidence.reentry_guards.len(), 1);
+        assert_eq!(evidence.reentry_guards[0].guard_address, ENTRY - 2);
+        let block = &graph.blocks[2];
+        let jump = block.instructions.last().unwrap();
+        assert!(check_shared(&graph, block, jump, &evidence).is_some());
+        evidence.reentry_guards.clear();
+        assert!(check_shared(&graph, block, jump, &evidence).is_none());
+        graph.blocks[4].instructions[1].bytes =
+            crate::analysis::RecordBytes::from_hex("4981f801010000").unwrap();
+        assert!(prove(&graph).is_none());
+    }
+
+    #[test]
+    fn shortcut_rejects_conflicting_registers_limits_bases_and_extra_edges() {
+        for (idx, bytes) in [
+            (0, "4c8d150af0ffff"),
+            (1, "4981f900010000"),
+            (1, "4981f801010000"),
+            (2, "7e13"),
+            (2, "7614"),
+        ] {
+            let mut graph = shortcut();
+            graph.blocks[4].instructions[idx].bytes =
+                crate::analysis::RecordBytes::from_hex(bytes).unwrap();
+            assert!(prove(&graph).is_none(), "{idx} {bytes}");
+        }
+        for at in [ENTRY - 8, ENTRY - 2, ENTRY - 1, SETUP, SETUP + 1] {
+            let mut graph = shortcut();
+            graph.call_targets.push(at);
+            assert!(prove(&graph).is_none());
+            let mut graph = shortcut();
+            graph
+                .blocks
+                .push(block(vec![record(0x2080, &[0x90], &[at])]));
+            assert!(prove(&graph).is_none());
+        }
     }
 
     #[test]
@@ -717,6 +969,7 @@ mod tests {
                 &Maps::new(&graph).unwrap(),
                 &setup,
                 ENTRY..0x2100,
+                true,
                 |_, length| { Some((0, ((CASE - BASE) as u32).to_le_bytes().repeat(length / 4))) },
                 |_| false
             )

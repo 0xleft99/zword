@@ -5,8 +5,22 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     emit_build_commit();
     emit_platform_cfgs();
-    embed_windows_resources();
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    println!("cargo:rustc-check-cfg=cfg(zword_analyzer)");
+    if cfg!(any(
+        feature = "native",
+        feature = "wasm",
+        feature = "dex",
+        feature = "jvm",
+        feature = "cil"
+    )) {
+        println!("cargo:rustc-cfg=zword_analyzer");
+    }
+    println!("cargo:rustc-check-cfg=cfg(zword_commands)");
+    if cfg!(any(feature = "cli", feature = "mcp")) {
+        println!("cargo:rustc-cfg=zword_commands");
+        embed_windows_resources();
+    }
+    if !cfg!(feature = "cli") || std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
@@ -211,6 +225,11 @@ fn embed_windows_resources() {
         );
         let mut outputs = Vec::new();
         for (name, title) in BINARIES {
+            if (name == "zword" && !cfg!(feature = "cli"))
+                || (name == "zword-mcp" && !cfg!(feature = "mcp"))
+            {
+                continue;
+            }
             let script = format!(
                 "#pragma code_page(65001)\n\
                  1 ICON \"zword.ico\"\n\

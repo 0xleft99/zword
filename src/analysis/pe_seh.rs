@@ -20,6 +20,8 @@ use super::{
     push_warning,
 };
 
+mod tables;
+
 struct ExceptionSource<'a> {
     image: &'a Image,
     owner: Range<u64>,
@@ -111,6 +113,7 @@ pub(super) fn append(
                     bytes: hex(&row.bytes),
                 })
                 .collect(),
+            fh3_unresolved_catches: Vec::new(),
             fh4: table.fh4.as_ref().map(|fh4| {
                 let record = |piece: &crate::image::PeScopeByteEvidence| PeExceptionScopeWitness {
                     address: piece.address,
@@ -408,34 +411,39 @@ pub(super) fn append_by_kind(
     profile: AnalysisProfile,
     prove_rethrows: bool,
     unwind_in_code: PeUnwindRule,
+    local_fh3: bool,
 ) {
     use crate::image::PeOwnerEvidence;
-    let table =
-        match image.pe_x64_exception_scopes_by_kind(graph.entry, prove_rethrows, unwind_in_code) {
-            Ok(PeOwnerEvidence::Absent) => return,
-            Ok(PeOwnerEvidence::Note(note)) => {
-                push_warning(
-                    &mut graph.warnings,
-                    bounded(format!("{HANDLER_PROVENANCE_PREFIX}{note}")),
-                );
-                return;
-            }
-            Ok(PeOwnerEvidence::Table { table, provenance }) => {
-                push_warning(
-                    &mut graph.warnings,
-                    bounded(format!("{HANDLER_PROVENANCE_PREFIX}{provenance}")),
-                );
-                table
-            }
-            Err(reason) => {
-                graph.status = AnalysisStatus::Partial;
-                push_warning(
-                    &mut graph.warnings,
-                    bounded(format!("Windows exception metadata: {reason}")),
-                );
-                return;
-            }
-        };
+    let owner = if local_fh3 && unwind_in_code == PeUnwindRule::ANY_SIZE {
+        image.pe_x64_scopes_with_local_fh3(graph.entry, prove_rethrows)
+    } else {
+        image.pe_x64_exception_scopes_by_kind(graph.entry, prove_rethrows, unwind_in_code)
+    };
+    let table = match owner {
+        Ok(PeOwnerEvidence::Absent) => return,
+        Ok(PeOwnerEvidence::Note(note)) => {
+            push_warning(
+                &mut graph.warnings,
+                bounded(format!("{HANDLER_PROVENANCE_PREFIX}{note}")),
+            );
+            return;
+        }
+        Ok(PeOwnerEvidence::Table { table, provenance }) => {
+            push_warning(
+                &mut graph.warnings,
+                bounded(format!("{HANDLER_PROVENANCE_PREFIX}{provenance}")),
+            );
+            table
+        }
+        Err(reason) => {
+            graph.status = AnalysisStatus::Partial;
+            push_warning(
+                &mut graph.warnings,
+                bounded(format!("Windows exception metadata: {reason}")),
+            );
+            return;
+        }
+    };
     if let Some(fh4) = table.fh4.as_ref() {
         let imported = fh4.rethrow_catches.len() - fh4.static_rethrow_catches.len();
         if let Some(first) = fh4
@@ -491,6 +499,22 @@ pub(super) fn append_by_kind(
                     bytes: hex(&row.bytes),
                 })
                 .collect(),
+            fh3_unresolved_catches: table
+                .fh3
+                .as_deref()
+                .filter(|fh3| {
+                    !fh3.continuations_decoded
+                        && crate::decompile::callee_reads::revision_1_graphs()
+                })
+                .map(|fh3| {
+                    fh3.catch_functions
+                        .iter()
+                        .copied()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect()
+                })
+                .unwrap_or_default(),
             fh4: table.fh4.as_ref().map(|fh4| PeFh4Evidence {
                 function_info_address: fh4.function_info_address,
                 unwind_actions: fh4
@@ -540,6 +564,22 @@ pub(super) fn append_by_kind(
         call_targets: Vec::new(),
     };
 
+    // A catch can return an address to the runtime. Keep its original
+    // bytes and the target instruction together. Only the owner, never a
+    // sibling catch, gets the resulting detached continuation.
+    let inferred = if local_fh3 && unwind_in_code == PeUnwindRule::ANY_SIZE {
+        super::pe_fh3::attach(image, graph, &mut evidence)
+    } else {
+        BTreeSet::new()
+    };
+    let retained_exits = local_fh3
+        && table
+            .fh3
+            .as_ref()
+            .is_some_and(|fh| !fh.catch_functions.is_empty())
+        && evidence
+            .pe_fh3()
+            .is_some_and(|fh| !fh.catch_exits.is_empty());
     // Continuations inside the owner.
     let mut blocks = Vec::new();
     let continuations: BTreeSet<u64> = table
@@ -552,6 +592,7 @@ pub(super) fn append_by_kind(
                 .iter()
                 .flat_map(|fh4| fh4.catch_continuations.iter().map(|row| row.target)),
         )
+        .chain(inferred)
         .collect();
     if !continuations.is_empty() {
         graph.status = AnalysisStatus::Partial;
@@ -613,6 +654,18 @@ pub(super) fn append_by_kind(
                         } else {
                             decode(&stops).unwrap_or(initial)
                         };
+                        // Reaching definitions start at one root. Do not
+                        // attribute its register state to a second seed.
+                        if local_fh3 && extra.is_empty() {
+                            detached = tables::recover(
+                                &source,
+                                detached,
+                                budget,
+                                profile,
+                                unwind_in_code,
+                                &stops,
+                            );
+                        }
                         annotate_pe_imports(image, &mut detached, InstructionSet::X86);
                         if detached.status == AnalysisStatus::Partial {
                             evidence.status = AnalysisStatus::Partial;
@@ -667,10 +720,22 @@ pub(super) fn append_by_kind(
         .is_some_and(|fh3| !fh3.continuations_decoded && !fh3.catch_functions.is_empty())
     {
         graph.status = AnalysisStatus::Partial;
-        push_warning(
-            &mut graph.warnings,
-            "Windows FH3 catch continuations are not decoded".to_owned(),
-        );
+        let catches = evidence
+            .pe_scope_table
+            .as_ref()
+            .map_or(&[][..], |scope| scope.fh3_unresolved_catches.as_slice());
+        let warning = match catches.first() {
+            Some(first) if retained_exits => format!(
+                "Windows FH3 catch at 0x{first:x} has unmodeled runtime dispatch and restored state (routine count {})",
+                catches.len()
+            ),
+            Some(first) => format!(
+                "Windows FH3 catch at 0x{first:x} has no decoded continuation (routine count {})",
+                catches.len()
+            ),
+            None => "Windows FH3 catch continuations are not decoded".to_owned(),
+        };
+        push_warning(&mut graph.warnings, warning);
     }
 
     // Callbacks outside the owner. A funclet with an unwind row of its own is
@@ -753,6 +818,19 @@ pub(super) fn append_by_kind(
                 unaccounted.insert(catch);
             }
         }
+        // A funclet can carry its parent's entire FuncInfo. Never expand
+        // that table recursively from the catch or an unwind action.
+        if !fh3.catch_functions.contains(&graph.entry) && !fh3.unwind_actions.contains(&graph.entry)
+        {
+            decode_fh3_catches(
+                image,
+                graph,
+                &mut evidence,
+                &mut blocks,
+                profile,
+                unwind_in_code,
+            );
+        }
     }
     if let Some(first) = within.first() {
         graph.status = AnalysisStatus::Partial;
@@ -802,6 +880,119 @@ pub(super) fn append_by_kind(
     }
     blocks.sort_by_key(|block| block.start);
     graph.exception_cleanup = Some(Box::new(ExceptionCleanup { evidence, blocks }));
+}
+
+/// An FH3 HandlerType supplies the callback address even if the IP map
+/// or the address the callback hands back to the runtime is unknown. A
+/// separate runtime row can bound a small straight-line catch. Decode
+/// it once in isolation, never as a successor of the protected code.
+fn decode_fh3_catches(
+    image: &Image,
+    graph: &mut FunctionGraph,
+    evidence: &mut ExceptionCleanupEvidence,
+    blocks: &mut Vec<super::Block>,
+    profile: AnalysisProfile,
+    rule: PeUnwindRule,
+) {
+    let Some(scope) = &evidence.pe_scope_table else {
+        return;
+    };
+    let owner = graph.entry..evidence.code_end;
+    for &entry in scope.fh3_unresolved_catches.iter().take(8) {
+        let budget = Limits {
+            max_blocks: 1,
+            max_instructions: graph
+                .limits
+                .max_instructions
+                .saturating_sub(graph.instruction_count)
+                .min(96),
+        };
+        if budget.max_instructions == 0
+            || graph.blocks.len() + blocks.len() >= graph.limits.max_blocks
+        {
+            break;
+        }
+        let Some(end) = image.pe_x64_unwind_row_end(entry, rule) else {
+            continue;
+        };
+        if !(1..=1024).contains(&end.saturating_sub(entry))
+            || (entry < owner.end && owner.start < end)
+            || image.pe_x64_handler_owner(entry, rule) != Some(entry)
+            || graph.blocks.iter().chain(blocks.iter()).any(|block| {
+                block.instructions.iter().any(|row| {
+                    row.address < end && row.address.saturating_add(u64::from(row.size)) > entry
+                })
+            })
+        {
+            continue;
+        }
+        let source = ExceptionSource {
+            image,
+            owner: entry..end,
+            ordinary: BTreeMap::new(),
+        };
+        let Ok(mut detached) = analyze_seeded(
+            &source,
+            entry,
+            &[],
+            budget,
+            InstructionSet::X86,
+            &[],
+            &BTreeMap::new(),
+            None,
+            profile,
+        ) else {
+            continue;
+        };
+        let [block] = detached.blocks.as_slice() else {
+            continue;
+        };
+        let Some(last) = block.instructions.last() else {
+            continue;
+        };
+        let after = last.address.saturating_add(u64::from(last.size));
+        if !block.successors.is_empty()
+            || last.flow != "return"
+            || last.bytes != "c3"
+            || after > end
+            || end - after > 15
+            || (after < end
+                && !image
+                    .read_code(after, (end - after) as usize)
+                    .is_ok_and(|bytes| {
+                        bytes.len() == (end - after) as usize
+                            && bytes.iter().all(|byte| matches!(byte, 0x90 | 0xcc))
+                    }))
+        {
+            continue;
+        }
+        annotate_pe_imports(image, &mut detached, InstructionSet::X86);
+        // A virtual method is a common operation inside a typed catch.
+        // Its target may be unknown even though every instruction of
+        // the callback, including the return, was decoded.
+        if (detached.status != AnalysisStatus::Complete && detached.warnings.is_empty())
+            || detached
+                .warnings
+                .iter()
+                .any(|warning| !warning.starts_with("unresolved indirect call at 0x"))
+            || evidence.call_targets.len() + detached.call_targets.len()
+                > crate::store::MAX_CALL_TARGETS
+        {
+            continue;
+        }
+        for warning in detached.warnings {
+            evidence.status = AnalysisStatus::Partial;
+            push_warning(
+                &mut graph.warnings,
+                format!("Windows FH3 catch at 0x{entry:x}: {warning}"),
+            );
+        }
+        evidence.call_targets.extend(detached.call_targets);
+        evidence.call_targets.sort_unstable();
+        evidence.call_targets.dedup();
+        graph.instruction_count += detached.instruction_count;
+        blocks.extend(detached.blocks);
+    }
 }
 
 /// Decode the frameless cleanup veneers among `entries` into detached blocks

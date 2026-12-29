@@ -33,6 +33,9 @@ use super::hir::{BlockId, Function, ValueId};
 use super::limits::Budget;
 use super::pipeline::Output;
 
+mod routines;
+pub use routines::{Routines, run_with_routines};
+
 /// Work given to the reprint of a function for the check.
 const CHECK_BUDGET: u64 = 1 << 40;
 /// Deepest nesting of conditions or constructs the parser follows.
@@ -73,10 +76,13 @@ enum Step {
     Goto(String),
     Switch {
         sel: ValueId,
+        block: BlockId,
+        residual: bool,
         table: Vec<(u64, usize)>,
         default: usize,
     },
     Exit(BlockId),
+    CaseReturn(BlockId, ValueId),
 }
 
 const PATCH: usize = usize::MAX;
@@ -622,7 +628,7 @@ impl Parser<'_> {
         let text = text.trim();
         let exit = pieces
             .iter()
-            .position(|piece| matches!(piece, Piece::Exit { .. }));
+            .position(|piece| matches!(piece, Piece::Exit { .. } | Piece::CaseReturn { .. }));
         let jump = text == "break;" || text == "continue;" || text.starts_with("goto ");
         if jump {
             if pieces
@@ -691,11 +697,17 @@ impl Parser<'_> {
                 if index + 1 != pieces.len() {
                     return err(line, "a statement follows an exit on its line");
                 }
-                let Piece::Exit { block } = pieces[index] else {
-                    unreachable!("an exit position holds an exit");
+                let step = match pieces[index] {
+                    Piece::Exit { block } => Step::Exit(block),
+                    Piece::CaseReturn { block, value }
+                        if text.starts_with("return ") && text.ends_with(';') =>
+                    {
+                        Step::CaseReturn(block, value)
+                    }
+                    _ => return err(line, "missing case return expression"),
                 };
                 self.pieces(pieces[..index].to_vec());
-                self.push(Step::Exit(block));
+                self.push(step);
             }
             None => self.pieces(pieces),
         }
@@ -770,10 +782,12 @@ impl Parser<'_> {
                 value,
                 start: at,
                 end,
-            } if *at as usize == start => Some((*value, *end as usize)),
+                residual,
+                block,
+            } if *at as usize == start => Some((*value, *end as usize, *residual, *block)),
             _ => None,
         });
-        let Some((sel, end)) = sel else {
+        let Some((sel, end, residual, block)) = sel else {
             return err(line, "a switch without its selector");
         };
         if text[end..].trim() != ") {" {
@@ -781,6 +795,8 @@ impl Parser<'_> {
         }
         let test = self.push(Step::Switch {
             sel,
+            block,
+            residual,
             table: Vec::new(),
             default: PATCH,
         });
@@ -837,6 +853,9 @@ impl Parser<'_> {
             *other = default.unwrap_or(PATCH);
         }
         if default.is_none() {
+            if residual {
+                return err(line, "an open switch lost its indirect default");
+            }
             self.patch(test);
         }
         self.close();
@@ -978,9 +997,13 @@ fn run(
     program: &Program,
     seed: u64,
     max_steps: usize,
+    entry: Option<&eval::Machine>,
 ) -> Result<TreeTrace, String> {
     let emitted = output.emitted.as_ref().ok_or("nothing was emitted")?;
     let mut driver = TreeDriver::new(function, &emitted.tree, &emitted.calls, seed);
+    if let Some(initial) = entry {
+        driver.use_entry_state(initial);
+    }
     let label = |name: &str| {
         program
             .labels
@@ -1022,8 +1045,11 @@ fn run(
                 sel,
                 table,
                 default,
+                block,
+                residual,
             } => match driver.int(*sel).map_err(|error| format!("{error:?}"))? {
-                None => break Exit::Stop(StopReason::PoisonBranch),
+                None if *residual => pc = *default,
+                None => break eval::unknown_switch_exit(function, *block),
                 Some(value) => {
                     pc = table
                         .iter()
@@ -1031,6 +1057,11 @@ fn run(
                         .map_or(*default, |&(_, at)| at);
                 }
             },
+            Step::CaseReturn(block, value) => {
+                break driver
+                    .case_return(*block, *value)
+                    .map_err(|err| format!("{err:?}"))?;
+            }
             Step::Exit(block) => match driver.exit(*block).map_err(|error| format!("{error:?}"))? {
                 ExitStep::Leave(exit) => break exit,
                 ExitStep::Next(next) => {
@@ -1080,9 +1111,76 @@ pub fn dump(output: &Output) -> String {
 
 /// Check the text of one function's output against its IR on `seeds`.
 pub fn check(ir: &FunctionIr, output: &Output, seeds: std::ops::Range<u64>) -> TextCheck {
+    check_results(ir, output, seeds, false, 0)
+}
+
+/// Check observable scalar widths in the printed signature. This covers
+/// x86 byte/word returns, scalar XMM0 returns at a consistent width and
+/// declared Microsoft x64 scalar XMM arguments. It cannot establish the
+/// signature itself. Use [check] for the strict whole-register comparison.
+pub fn check_abi(ir: &FunctionIr, output: &Output, seeds: std::ops::Range<u64>) -> TextCheck {
+    check_results(ir, output, seeds, true, 0)
+}
+
+/// Check the strict result on explicit entry register values. This is
+/// useful for boundary cases such as a bounded repeat count. Inputs are
+/// whole register roots present in the HIR (e.g. "rcx", not "cl"). Other
+/// inputs, flags and memory still vary by seed. The same values reach the
+/// IR and text evaluators. Their iteration and step limits are unchanged.
+pub fn check_with_registers(
+    ir: &FunctionIr,
+    output: &Output,
+    seeds: std::ops::Range<u64>,
+    inputs: &[(&str, u128)],
+) -> TextCheck {
+    check_inputs(ir, output, seeds, false, 0, inputs)
+}
+
+fn check_results(
+    ir: &FunctionIr,
+    output: &Output,
+    seeds: std::ops::Range<u64>,
+    abi: bool,
+    suffix: usize,
+) -> TextCheck {
+    check_inputs(ir, output, seeds, abi, suffix, &[])
+}
+
+fn check_inputs(
+    ir: &FunctionIr,
+    output: &Output,
+    seeds: std::ops::Range<u64>,
+    abi: bool,
+    suffix: usize,
+    inputs: &[(&str, u128)],
+) -> TextCheck {
     let (Some(emitted), Some(function)) = (output.emitted.as_ref(), output.ssa.hir()) else {
         return TextCheck::Skipped("the emitter did not run".to_owned());
     };
+    if !inputs.is_empty() {
+        if inputs.len() > function.vars.len() {
+            return TextCheck::Failed("too many register inputs".into());
+        }
+        let roots: std::collections::BTreeSet<_> = function
+            .vars
+            .iter()
+            .filter_map(|var| match &var.variable {
+                crate::ssa::Variable::Register { root } => Some(root.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for &(root, value) in inputs {
+            if !roots.contains(root)
+                || !seen.insert(root)
+                || value & !eval::mask(eval::root_bits(root)) != 0
+            {
+                return TextCheck::Failed(
+                    "unknown, repeated or out-of-range register input".into(),
+                );
+            }
+        }
+    }
     if output.decompilation.coverage.output_limited {
         return TextCheck::Skipped("the output limit was reached".to_owned());
     }
@@ -1109,6 +1207,38 @@ pub fn check(ir: &FunctionIr, output: &Output, seeds: std::ops::Range<u64>) -> T
         .iter()
         .map(|line| line.text.as_str())
         .collect();
+    // The caller has matched these lines against the child routines
+    // and their exact explanatory notes. A plain check independently
+    // verifies any value-flow notes below.
+    printed.truncate(printed.len() - suffix);
+    // The emitter records the body before the unwind layer describes a
+    // split function. Account only for its leading standalone notes. A
+    // routine, changed body, or non-comment in their place must still
+    // make this check fail.
+    if output.before_unwind_parts.is_some()
+        && printed
+            .first()
+            .is_some_and(|l| l.starts_with(super::unwind_parts::PART_NOTE))
+    {
+        let notes = output
+            .decompilation
+            .lines
+            .iter()
+            .enumerate()
+            .take_while(|(i, l)| {
+                l.source.is_none()
+                    && l.call_sites.is_empty()
+                    && l.stack_accesses.is_empty()
+                    && l.tokens.is_empty()
+                    && !l.text.contains(['\n', '\r'])
+                    && !l.text.trim_end().ends_with('\\')
+                    && (*i == 0
+                        || l.text.starts_with("// observed: ")
+                        || l.text.starts_with("// inferred: "))
+            })
+            .count();
+        printed.drain(..notes);
+    }
     // The structures the struct-types layer defines above the function, and
     // the library types the named-objects layer defines in it.
     printed.drain(..emit_text::type_definition_lines(&printed));
@@ -1118,6 +1248,25 @@ pub fn check(ir: &FunctionIr, output: &Output, seeds: std::ops::Range<u64>) -> T
         .iter()
         .map(|line| line.text.as_str())
         .collect();
+    if suffix == 0
+        && output.profile.has_revision_5()
+        && printed.len() > reprinted.len()
+        && let Some(doc) = &output.provenance
+    {
+        // These lines have no machine effects. Do not accept arbitrary
+        // comments, omitted guards, trailing code or a changed witness.
+        let notes = doc.flow_notes(&output.decompilation.lines);
+        if notes
+            .iter()
+            .all(|s| s.starts_with("// ") && !s.contains(['\n', '\r', '\\']))
+            && printed[reprinted.len()..]
+                .iter()
+                .copied()
+                .eq(notes.iter().map(String::as_str))
+        {
+            printed.truncate(reprinted.len());
+        }
+    }
     if printed != reprinted {
         return TextCheck::Failed("the reprint differs from the text".to_owned());
     }
@@ -1131,13 +1280,17 @@ pub fn check(ir: &FunctionIr, output: &Output, seeds: std::ops::Range<u64>) -> T
         Ok(program) => program,
         Err(error) => return TextCheck::Failed(format!("parse: {error}")),
     };
+    let widths = abi.then(|| eval::AbiWidths::of(function, &emitted.calls));
     let mut compared = 0;
     for seed in seeds {
-        let expected = match eval::run_ir_with_image(ir, seed, 16, &emitted.tree.image) {
+        let mut initial = eval::Machine::new(seed);
+        initial.set_entry_registers(inputs);
+        let entry = (!inputs.is_empty()).then(|| initial.clone());
+        let expected = match eval::run_ir_machine(ir, initial.with_image(&emitted.tree.image), 16) {
             Ok(trace) => trace,
             Err(eval::Unmodeled(_)) => continue,
         };
-        let actual = match run(function, output, &program, seed, 100_000) {
+        let actual = match run(function, output, &program, seed, 100_000, entry.as_ref()) {
             Ok(trace) => trace,
             Err(error) if error.starts_with("Unmodeled") => continue,
             // A memory join on no line leaves its memory state unset; a run
@@ -1150,7 +1303,7 @@ pub fn check(ir: &FunctionIr, output: &Output, seeds: std::ops::Range<u64>) -> T
             }
             Err(error) => return TextCheck::Failed(format!("seed {seed}: {error}")),
         };
-        if let Err(error) = eval::check_refines_tree(&expected, &actual) {
+        if let Err(error) = eval::check_tree_outputs(&expected, &actual, widths.as_ref()) {
             return TextCheck::Failed(format!("seed {seed}: {error}"));
         }
         compared += 1;

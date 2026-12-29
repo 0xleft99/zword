@@ -101,6 +101,11 @@ pub struct BuildOptions {
     /// loaded in the same way, and the result is stored to the same
     /// address. Without it the text shows no operand at all.
     pub x86_memory_operands: bool,
+    /// Revision 1: keep checked R5900 scalar transfers and the low word
+    /// explicitly written to v0, without picking an ABI for calls.
+    pub r5900_outputs: bool,
+    /// Base PCS and a proven store of the loaded lane, per d0..d3.
+    pub arm32_copied: u8,
 }
 
 /// An x86 effect whose explicit memory operand is a value of its own.
@@ -163,7 +168,8 @@ fn loaded_operand(bits: u16) -> Option<Location> {
 /// [`memory_operand`] of an operand that is only read. Only for an address
 /// made of the registers of 32-bit code: the text of 64-bit code shows it.
 fn read_memory_operand(effect: &Effect) -> Option<MemoryOperand> {
-    let (Effect::X86Divide {
+    let (Effect::X86WordArithmetic { operand, .. }
+    | Effect::X86Divide {
         divisor: operand, ..
     }
     | Effect::X86WideMultiply {
@@ -185,7 +191,12 @@ fn read_memory_operand(effect: &Effect) -> Option<MemoryOperand> {
     let Location::Memory { address, bits } = location.as_ref() else {
         return None;
     };
-    let wide = |slice: &RegisterSlice| root_bits(&slice.root) != 32;
+    let expected = if matches!(effect, Effect::X86WordArithmetic { .. }) {
+        16
+    } else {
+        32
+    };
+    let wide = |slice: &RegisterSlice| root_bits(&slice.root) != expected;
     if address.address_bits == 64
         || address.base.as_ref().is_some_and(wide)
         || address.index.as_ref().is_some_and(wide)
@@ -198,6 +209,7 @@ fn read_memory_operand(effect: &Effect) -> Option<MemoryOperand> {
     let (address, bits) = (address.clone(), *bits);
     let mut effect = effect.clone();
     match &mut effect {
+        Effect::X86WordArithmetic { operand, .. } => *operand = loaded,
         Effect::X86Divide { divisor, .. } => *divisor = loaded,
         Effect::X86WideMultiply { multiplier, .. } => *multiplier = loaded,
         Effect::X86BitCount { source, .. } | Effect::X86Float { source, .. } => *source = loaded,
@@ -224,6 +236,8 @@ impl Default for BuildOptions {
             memory_order: None,
             late_float_results: false,
             x86_memory_operands: false,
+            r5900_outputs: false,
+            arm32_copied: 0,
         }
     }
 }
@@ -321,6 +335,7 @@ pub(super) fn build_with_call_contracts(
         keeps_darwin_stack_check_x12,
         callee_overwrites_preserved,
         &NO_FLOAT_SITES,
+        MAX_BLOCKS,
     )
 }
 
@@ -356,6 +371,7 @@ const ARM32_VFP_RESULTS: [&str; 4] = ["arm_d0", "arm_d1", "arm_d2", "arm_d3"];
 /// values of `float_sites` (semantic row 74, `xmm_results`): the listed
 /// XMM registers are candidate arguments of a Microsoft x64 call there,
 /// and XMM0 is observed at the listed returns.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_with_float_sites(
     ir: &FunctionIr,
     options: &BuildOptions,
@@ -364,9 +380,10 @@ pub(super) fn build_with_float_sites(
     keeps_darwin_stack_check_x12: bool,
     callee_overwrites_preserved: &[(u64, Vec<String>)],
     float_sites: &FloatSites,
+    max_blocks: usize,
 ) -> Result<Build, BuildError> {
     build_outlined(
-        Outline::of(ir, options)?,
+        Outline::with_block_limit(ir, options, max_blocks)?,
         options,
         objc_arc_calls,
         darwin_stack_checks,
@@ -386,11 +403,19 @@ pub(crate) struct Outline<'a> {
 
 impl<'a> Outline<'a> {
     pub(crate) fn of(ir: &'a FunctionIr, options: &BuildOptions) -> Result<Self, BuildError> {
+        Self::with_block_limit(ir, options, MAX_BLOCKS)
+    }
+
+    fn with_block_limit(
+        ir: &'a FunctionIr,
+        options: &BuildOptions,
+        max_blocks: usize,
+    ) -> Result<Self, BuildError> {
         if !supports_schema(ir.schema_version) {
             return Err(BuildError::UnsupportedSchema);
         }
         let mut budget = Budget::new(options.work_budget);
-        let cfg = Cfg::build(ir, &mut budget).map_err(stop_error)?;
+        let cfg = Cfg::build(ir, &mut budget, max_blocks).map_err(stop_error)?;
         Ok(Self { ir, cfg, budget })
     }
 
@@ -513,6 +538,28 @@ enum Unknowns {
     All,
 }
 
+fn after_delay(convention: CallConvention) -> bool {
+    matches!(
+        convention,
+        CallConvention::MipsO32 | CallConvention::R5900Scalar
+    )
+}
+
+// The scalar part shared by MIPS EABI64 and N32. Saving a doubleword
+// does not promise to save the high half of a 128-bit EE register.
+const EE_SAVED_LOW: &[&str] = &[
+    "r5900_r16",
+    "r5900_r17",
+    "r5900_r18",
+    "r5900_r19",
+    "r5900_r20",
+    "r5900_r21",
+    "r5900_r22",
+    "r5900_r23",
+    "r5900_r29",
+    "r5900_r30",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Control {
     None,
@@ -551,6 +598,9 @@ fn control_of(instruction: &InstructionIr) -> Control {
             | Effect::RegisterReturn { .. }
             | Effect::Arm32Return { .. }
             | Effect::MipsReturn { .. } => Control::Return,
+            Effect::X86System {
+                op: X86SystemOp::DosInterrupt(int),
+            } if int.terminates() => Control::Trap,
             Effect::X86System {
                 op: X86SystemOp::UndefinedOpcode | X86SystemOp::FastFail,
             }
@@ -608,7 +658,7 @@ fn unknowns_of(instruction: &InstructionIr, schema_version: u32) -> Unknowns {
         };
     }
     if let [Effect::AbiCall { convention, .. }] = effects {
-        return if *convention == CallConvention::MipsO32 {
+        return if after_delay(*convention) {
             Unknowns::All
         } else {
             Unknowns::Call(*convention)
@@ -621,7 +671,7 @@ fn unknowns_of(instruction: &InstructionIr, schema_version: u32) -> Unknowns {
     }
     // An authenticated call (IR schema 33): the target check writes nothing.
     if let [checks @ .., Effect::AbiCall { convention, .. }] = effects
-        && *convention != CallConvention::MipsO32
+        && !after_delay(*convention)
         && checks.iter().all(|effect| {
             matches!(
                 effect,
@@ -641,6 +691,8 @@ fn unknowns_of(instruction: &InstructionIr, schema_version: u32) -> Unknowns {
         return Unknowns::Bounded;
     }
     if instruction.status != LiftStatus::Exact
+        && !crate::dos::modeled_system(instruction)
+        && !crate::retro::lift::guarded_arithmetic(instruction)
         && !crate::ir::mips_divide_partial(instruction)
         && !crate::ir::r5900_float_memory_partial(instruction)
         && !crate::ir::power_defined_domain_partial(instruction)
@@ -782,9 +834,9 @@ struct Cfg {
 }
 
 impl Cfg {
-    fn build(ir: &FunctionIr, budget: &mut Budget) -> Result<Self, Stop> {
+    fn build(ir: &FunctionIr, budget: &mut Budget, max_blocks: usize) -> Result<Self, Stop> {
         budget.enter(Stage::Cfg);
-        if ir.blocks.len() > MAX_BLOCKS {
+        if ir.blocks.len() > max_blocks {
             return Err(budget.limit().into());
         }
         // Block addresses come from the input: a randomly seeded hasher.
@@ -831,7 +883,7 @@ impl Cfg {
             // The first segment of a block answers to the block's address.
             let head = starts[&block.start] as usize;
             segments[head].start = block.start;
-            if segments.len() > MAX_BLOCKS {
+            if segments.len() > max_blocks {
                 return Err(budget.limit().into());
             }
         }
@@ -989,7 +1041,7 @@ impl Cfg {
                 exit,
                 successors,
             });
-            if nodes.len() + stubs.len() + 1 > MAX_BLOCKS {
+            if nodes.len() + stubs.len() + 1 > max_blocks {
                 return Err(budget.limit().into());
             }
         }
@@ -1229,6 +1281,7 @@ fn direct_value_bits(value: &Value) -> Option<u16> {
         Value::Read { location } => match location.as_ref() {
             Location::Register { slice } => Some(u16::from(slice.bits)),
             Location::Memory { bits, .. } => Some(*bits),
+            Location::ComputedByte { .. } => Some(8),
         },
         _ => None,
     }
@@ -1701,6 +1754,18 @@ impl<S: Sink> Lower<'_, S> {
                 sum.ok_or(Stop::Internal("empty address"))?
             }
         };
+        if let Some(root) = crate::dos::segment_register(address) {
+            let var = self.sink.register(root)?;
+            let word = self.sink.read(var)?;
+            if word.bits != 16 {
+                return Err(Stop::Malformed);
+            }
+            let word = self.fit(word, 32)?;
+            let shift = self.sink.constant(4, 32)?;
+            let base = self.binary(BinaryOp::ShiftLeft, word, shift)?;
+            let offset = self.fit(offset, 32)?;
+            return self.binary(BinaryOp::Add, base, offset);
+        }
         let Some(segment) = &address.segment else {
             return Ok(offset);
         };
@@ -1852,6 +1917,13 @@ impl<S: Sink> Lower<'_, S> {
             Value::Read { location } => match location.as_ref() {
                 Location::Register { slice } => self.read_slice(slice),
                 Location::Memory { address, bits } => self.load(address, *bits),
+                Location::ComputedByte { address } => {
+                    let at = self.value(address, depth)?;
+                    if at.class != Class::Int || !matches!(at.bits, 16 | 32) {
+                        return Err(Stop::Malformed);
+                    }
+                    self.load_at(at, 8)
+                }
             },
             Value::Constant { value, bits } => {
                 if !(1..=128).contains(bits) {
@@ -1989,7 +2061,7 @@ impl<S: Sink> Lower<'_, S> {
                 signed,
                 remainder,
             } => {
-                if direct_value_bits(left) != Some(32) || direct_value_bits(right) != Some(32) {
+                if !crate::ir::division_words(left, right) {
                     return Err(Stop::Malformed);
                 }
                 let left = self.value(left, depth)?;
@@ -2060,9 +2132,29 @@ impl<S: Sink> Lower<'_, S> {
                 let ge = self.fit(ge, 32)?;
                 self.value_op(ValueOp::Arm32Select8, &[left, right, ge], 32)
             }
+            Value::R5900Packed { op, operands } => {
+                if !op.valid_operands(operands) {
+                    return Err(Stop::Malformed);
+                }
+                let mut args = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    args.push(self.value(operand, depth)?);
+                }
+                self.value_op(ValueOp::R5900Packed { op: *op }, &args, op.result_bits())
+            }
+            Value::R5900Vector { op, operands } => {
+                if !op.valid_operands(operands) {
+                    return Err(Stop::Malformed);
+                }
+                let mut args = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    args.push(self.value(operand, depth)?);
+                }
+                self.value_op(ValueOp::R5900Vector { op: *op }, &args, op.result_bits())
+            }
             Value::Aarch64Intrinsic { op, operands } => {
                 let widths = op.operand_bits();
-                if !op.valid() || operands.len() != widths.len() {
+                if !op.valid_inputs(operands, &widths) {
                     return Err(Stop::Malformed);
                 }
                 let mut args = Vec::with_capacity(operands.len());
@@ -2268,7 +2360,7 @@ impl<S: Sink> Lower<'_, S> {
             (Some(convention), _) => self.sink.call_args(convention, through)?,
             (None, _) => Vec::new(),
         };
-        let memory = if convention == Some(CallConvention::MipsO32) {
+        let memory = if convention.is_some_and(after_delay) {
             self.sink.flush_stores()?;
             let var = self.sink.var(&Variable::Memory)?;
             self.sink.read_after_slot(var)?
@@ -2536,8 +2628,7 @@ impl<S: Sink> Lower<'_, S> {
                 zero_flag,
                 ..
             } => {
-                if counter.root != "rcx" || counter.low_bit != 0 || !matches!(counter.bits, 32 | 64)
-                {
+                if !crate::ir::valid_x86_counter(counter) {
                     return Err(Stop::Malformed);
                 }
                 let count = self.read_slice(counter)?;
@@ -2593,6 +2684,26 @@ impl<S: Sink> Lower<'_, S> {
 
     /// Apply one IR effect to tracked state as an exact intrinsic.
     fn intrinsic_effect(&mut self, effect: &Effect) -> Result<(), Stop> {
+        if let Effect::MosArithmetic {
+            operand,
+            cmos,
+            subtract,
+        } = effect
+        {
+            // A single byte value, even for an indirect zero-page load.
+            // Feeding just the address registers loses both the pointer
+            // reads and the immediate in ADC #imm.
+            let source = self.value(operand, 0)?;
+            if source.bits != 8 || source.class != Class::Int {
+                return Err(Stop::Malformed);
+            }
+            let modeled = Effect::MosArithmetic {
+                operand: crate::retro::lift::operand_register(),
+                cmos: *cmos,
+                subtract: *subtract,
+            };
+            return self.intrinsic_effect_with(&modeled, None, Some(source));
+        }
         let operand = if self.x86_memory_operands {
             memory_operand(effect)
         } else {
@@ -2601,9 +2712,9 @@ impl<S: Sink> Lower<'_, S> {
         match operand {
             Some(operand) => {
                 let loaded = self.load_operand(&operand)?;
-                self.intrinsic_effect_with(&operand.effect, Some(loaded))
+                self.intrinsic_effect_with(&operand.effect, Some(loaded), None)
             }
-            None => self.intrinsic_effect_with(effect, None),
+            None => self.intrinsic_effect_with(effect, None, None),
         }
     }
 
@@ -2622,6 +2733,7 @@ impl<S: Sink> Lower<'_, S> {
         &mut self,
         effect: &Effect,
         loaded: Option<(Val, Val)>,
+        mos_source: Option<Val>,
     ) -> Result<(), Stop> {
         let is_operand = |variable: &Variable| *variable == register(X86_MEMORY_OPERAND);
         let (mut reads, writes) = effect_access(effect)?;
@@ -2640,6 +2752,11 @@ impl<S: Sink> Lower<'_, S> {
             let var = self.sink.var(variable)?;
             let arg = match loaded {
                 Some((_, value)) if is_operand(variable) => value.id,
+                _ if mos_source.is_some()
+                    && *variable == register(crate::retro::lift::MOS_OPERAND) =>
+                {
+                    mos_source.ok_or(Stop::Malformed)?.id
+                }
                 _ => self.sink.read(var)?.id,
             };
             if S::KEEPS_INTRINSICS {
@@ -2658,11 +2775,14 @@ impl<S: Sink> Lower<'_, S> {
             effect,
             Effect::X86System {
                 op: X86SystemOp::Syscall
+                    | X86SystemOp::DosInterrupt(_)
+                    | X86SystemOp::DosMachine(_)
                     | X86SystemOp::WindowsSystemCall
                     | X86SystemOp::LinuxSystemCall
                     | X86SystemOp::Breakpoint
                     | X86SystemOp::Halt
             } | Effect::Aarch64System { .. }
+                | Effect::R5900Merge { .. }
                 | Effect::Aarch64LoadTag { .. }
                 | Effect::Arm32System { .. }
         );
@@ -2745,8 +2865,9 @@ impl<S: Sink> Lower<'_, S> {
             None => None,
         };
         let test = operand.as_ref().map_or(&test, |operand| &operand.effect);
-        self.intrinsic_effect_with(test, loaded)?;
+        self.intrinsic_effect_with(test, loaded, None)?;
         let old = match target {
+            Location::ComputedByte { .. } => return Err(Stop::Malformed),
             Location::Memory { bits: width, .. } if *width != bits => {
                 return Err(Stop::Malformed);
             }
@@ -2778,6 +2899,7 @@ impl<S: Sink> Lower<'_, S> {
             X86BitUpdate::Complement => self.binary(BinaryOp::Xor, old, mask)?,
         };
         match target {
+            Location::ComputedByte { .. } => Err(Stop::Malformed),
             Location::Register { slice } => self.write_slice(slice, new, bits == 32),
             Location::Memory { address, .. } => {
                 let address = match loaded {
@@ -2805,6 +2927,30 @@ impl<S: Sink> Lower<'_, S> {
             | Effect::Aarch64Bti { .. }
             | Effect::X86Lock
             | Effect::MipsDelaySlot { .. } => Ok(()),
+            Effect::R5900Sync { pipeline } => {
+                if schema_version < crate::ir::R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION {
+                    return Err(Stop::Malformed);
+                }
+                // Use the same HIR barrier that prevents moving loads across
+                // an x86 fence. SYNC.P also keeps reads on their original
+                // side, without claiming a cache flush or full memory order.
+                let fence = if *pipeline {
+                    Fence::R5900SyncP
+                } else {
+                    Fence::R5900SyncL
+                };
+                let name = self.sink.intrinsic(|| IntrinsicDef::Fence { fence });
+                self.sink.emit(
+                    Op::Intrinsic {
+                        name,
+                        args: Box::default(),
+                    },
+                    0,
+                    Class::Tuple,
+                    Basis::Derived,
+                )?;
+                Ok(())
+            }
             Effect::Write {
                 destination,
                 value,
@@ -2836,6 +2982,14 @@ impl<S: Sink> Lower<'_, S> {
                     }
                     Location::Register { slice } => {
                         self.write_slice(slice, value, *zero_extend_upper)
+                    }
+                    Location::ComputedByte { address } => {
+                        let at = self.value(address, 0)?;
+                        if at.class != Class::Int || !matches!(at.bits, 16 | 32) {
+                            return Err(Stop::Malformed);
+                        }
+                        let byte = self.fit(value, 8)?;
+                        self.store(at, byte)
                     }
                     Location::Memory { address, bits } => {
                         if *bits == 0 || *bits % 8 != 0 || *bits > 128 {
@@ -2926,7 +3080,28 @@ impl<S: Sink> Lower<'_, S> {
                 left,
                 right,
                 bits,
-            } => self.flag_rule(*op, *rule, left, right, *bits, None),
+            } => {
+                if matches!(rule, FlagRule::X86PackedTest | FlagRule::X86StringIndex)
+                    && (schema_version < crate::ir::X86_PACKED_IR_SCHEMA_VERSION
+                        || *bits
+                            != (if *rule == FlagRule::X86StringIndex {
+                                64
+                            } else {
+                                8
+                            })
+                        || *op != BinaryOp::Or)
+                {
+                    return Err(Stop::Malformed);
+                }
+                if matches!(rule, FlagRule::X86Adcx | FlagRule::X86Adox)
+                    && (schema_version < crate::ir::X86_PACKED_IR_SCHEMA_VERSION
+                        || *op != BinaryOp::Add
+                        || !matches!(bits, 32 | 64))
+                {
+                    return Err(Stop::Malformed);
+                }
+                self.flag_rule(*op, *rule, left, right, *bits, None)
+            }
             Effect::Arm32GuardedFlags {
                 condition,
                 op,
@@ -3079,10 +3254,67 @@ impl<S: Sink> Lower<'_, S> {
         &mut self,
         instruction: &InstructionIr,
         schema_version: u32,
+        shape: Unknowns,
     ) -> Result<ControlValues, Stop> {
         let mut values = ControlValues::default();
+        if schema_version >= crate::ir::X86_PACKED_IR_SCHEMA_VERSION
+            && let Some((destinations, source)) =
+                crate::ir::x86_broadcast_read(&instruction.effects)
+        {
+            self.nodes = 0;
+            self.effect_index = 0;
+            let value = self.value(source, 0)?;
+            for (index, destination) in destinations.into_iter().enumerate() {
+                let Location::Register { slice } = destination else {
+                    return Err(Stop::Malformed);
+                };
+                self.effect_index = index;
+                self.write_slice(slice, value, false)?;
+            }
+            self.sink.flush_stores()?;
+            return Ok(values);
+        }
+        if schema_version >= crate::ir::X86_PACKED_IR_SCHEMA_VERSION
+            && let Some((Location::Register { slice }, source)) =
+                crate::ir::x86_string_read(&instruction.effects)
+        {
+            self.nodes = 0;
+            self.effect_index = 0;
+            let summary = self.value(source, 0)?;
+            self.write_slice(slice, summary, true)?;
+            self.effect_index = 1;
+            let summary = self.fit(summary, 64)?;
+            let zero = self.sink.constant(0, 64)?;
+            let flags = self.sink.emit(
+                Op::Flags {
+                    rule: FlagRule::X86StringIndex,
+                    op: BinaryOp::Or,
+                    a: summary.id,
+                    b: zero.id,
+                    prev: None,
+                },
+                64,
+                Class::Flags,
+                Basis::Derived,
+            )?;
+            let var = self.sink.var(&Variable::Flags)?;
+            self.sink.write(var, flags)?;
+            self.sink.flush_stores()?;
+            return Ok(values);
+        }
         for (index, effect) in instruction.effects.iter().enumerate() {
             self.effect_index = index;
+            if shape == Unknowns::Call(CallConvention::R5900Scalar)
+                && let Effect::Call { target } = effect
+            {
+                self.call(
+                    target,
+                    Some(CallConvention::R5900Scalar),
+                    Some(instruction.address + 4),
+                    false,
+                )?;
+                continue;
+            }
             self.effect(effect, &mut values, schema_version)?;
         }
         self.sink.flush_stores()?;
@@ -3104,7 +3336,7 @@ impl<S: Sink> Lower<'_, S> {
                 Effect::Call { target } => self.call(target, None, None, false)?,
                 Effect::AbiCall {
                     target,
-                    convention: CallConvention::MipsO32,
+                    convention: CallConvention::MipsO32 | CallConvention::R5900Scalar,
                     ..
                 } => {
                     self.call(target, None, None, false)?;
@@ -3151,7 +3383,9 @@ impl<S: Sink> Lower<'_, S> {
 }
 
 fn address_reads(address: &EffectiveAddress, reads: &mut BTreeSet<Variable>) {
-    if let Some(segment) = &address.segment {
+    if let Some(root) = crate::dos::segment_register(address) {
+        reads.insert(register(root));
+    } else if let Some(segment) = &address.segment {
         reads.insert(Variable::SegmentBase {
             segment: segment.clone(),
         });
@@ -3163,6 +3397,7 @@ fn address_reads(address: &EffectiveAddress, reads: &mut BTreeSet<Variable>) {
 
 fn location_variable(location: &Location, reads: &mut BTreeSet<Variable>) -> Variable {
     match location {
+        Location::ComputedByte { .. } => Variable::Memory,
         Location::Register { slice } => register(&slice.root),
         Location::Memory { address, .. } => {
             address_reads(address, reads);
@@ -3185,6 +3420,9 @@ fn value_reads<'a>(
         }
         match value {
             Value::Read { location } => {
+                if let Location::ComputedByte { address } = location.as_ref() {
+                    pending.push(address);
+                }
                 let variable = location_variable(location, reads);
                 reads.insert(variable);
             }
@@ -3214,7 +3452,7 @@ fn value_reads<'a>(
                 pending.extend([left.as_ref(), right.as_ref()]);
             }
             Value::MipsDivide { left, right, .. } => {
-                if direct_value_bits(left) != Some(32) || direct_value_bits(right) != Some(32) {
+                if !crate::ir::division_words(left, right) {
                     return Err(Stop::Malformed);
                 }
                 pending.extend([left.as_ref(), right.as_ref()]);
@@ -3251,8 +3489,20 @@ fn value_reads<'a>(
             Value::Arm32Select8 { left, right, ge } => {
                 pending.extend([left.as_ref(), right.as_ref(), ge.as_ref()]);
             }
+            Value::R5900Packed { op, operands } => {
+                if !op.valid_operands(operands) {
+                    return Err(Stop::Malformed);
+                }
+                pending.extend(operands.iter());
+            }
+            Value::R5900Vector { op, operands } => {
+                if !op.valid_operands(operands) {
+                    return Err(Stop::Malformed);
+                }
+                pending.extend(operands.iter());
+            }
             Value::Aarch64Intrinsic { op, operands } => {
-                if !op.valid() || operands.len() != op.operand_bits().len() {
+                if !op.valid_inputs(operands, &op.operand_bits()) {
                     return Err(Stop::Malformed);
                 }
                 pending.extend(operands.iter());
@@ -3379,7 +3629,7 @@ fn valid_implicit_width(bits: u16, ia32: bool) -> bool {
 
 /// The variables an effect reads and writes; `None` for one that violates
 /// the IR's invariants.
-pub(super) fn registers_of(effect: &Effect) -> Option<(BTreeSet<Variable>, Vec<Variable>)> {
+pub(crate) fn registers_of(effect: &Effect) -> Option<(BTreeSet<Variable>, Vec<Variable>)> {
     effect_access(effect).ok()
 }
 
@@ -3387,6 +3637,7 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
     let mut reads = BTreeSet::new();
     let mut writes = Vec::new();
     let width_matches = |location: &Location, bits: u16| match location {
+        Location::ComputedByte { .. } => false,
         Location::Register { slice } => u16::from(slice.bits) == bits,
         Location::Memory { bits: width, .. } => *width == bits,
     };
@@ -3418,6 +3669,45 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             value_reads(values, &mut reads)?;
             reads.insert(Variable::Memory);
             writes.push(Variable::Memory);
+        }
+        Effect::R5900Merge {
+            op, base, register, ..
+        } => {
+            writes = op
+                .access(*base, *register, &mut reads)
+                .ok_or(Stop::Malformed)?;
+        }
+        Effect::R5900Accumulator {
+            op,
+            operands,
+            destination,
+        } => {
+            writes = op
+                .access(operands, *destination, &mut reads)
+                .ok_or(Stop::Malformed)?;
+        }
+        Effect::R5900VuMath { math } => {
+            writes = math.access(&mut reads).ok_or(Stop::Malformed)?;
+        }
+        Effect::R5900Float {
+            op,
+            operands,
+            destination,
+        } => {
+            writes = op
+                .access(operands, destination.as_ref(), &mut reads)
+                .ok_or(Stop::Malformed)?;
+        }
+        Effect::MosArithmetic { operand, .. } => {
+            value_reads([operand], &mut reads)?;
+            writes =
+                crate::ssa::mos_arithmetic_access(operand, &mut reads).ok_or(Stop::Malformed)?;
+        }
+        Effect::X86WordArithmetic { .. } | Effect::X86WordString { .. } => {
+            if let Effect::X86WordArithmetic { operand, .. } = effect {
+                value_reads([operand], &mut reads)?;
+            }
+            writes = crate::ssa::x86_word_access(effect, &mut reads).ok_or(Stop::Malformed)?;
         }
         Effect::X86Divide {
             divisor,
@@ -3478,7 +3768,7 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             value_reads([source], &mut reads)?;
             let root = register(&slice.root);
-            if !op.to_integer() && !op.is_packed() {
+            if op.reads_xmm() {
                 reads.insert(root.clone());
             }
             reads.insert(register("mxcsr"));
@@ -3531,13 +3821,14 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             if !valid_width
                 || operands.len() != op.operand_count()
                 || destination.is_none() != op.is_comparison()
-                || destination.is_some() != merge_from.is_some()
+                || (destination.is_some() && *op != Aarch64FloatOp::PairAdd) != merge_from.is_some()
                 || !destination.as_ref().is_none_or(full_vector)
                 || !merge_from.as_ref().is_none_or(full_vector)
             {
                 return Err(Stop::Malformed);
             }
             let input_bits = match (*op, *bits) {
+                (Aarch64FloatOp::PairAdd, width) => width * 2,
                 (Aarch64FloatOp::Convert, 32) => 64,
                 (Aarch64FloatOp::Convert, 64) => 32,
                 _ => *bits,
@@ -3546,7 +3837,12 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 let valid = match operand {
                     Value::Read { location } => matches!(
                         location.as_ref(),
-                        Location::Register { slice } if aarch64_fp_register(slice, input_bits)
+                        Location::Register { slice } if
+                         if index==1 && op.indexed() {
+                             crate::ir::valid_aarch64_element(slice,input_bits)
+                         } else {
+                             aarch64_fp_register(slice, input_bits)
+                         }
                     ),
                     Value::Constant { value: 0, bits } => {
                         index == 1 && op.is_comparison() && *bits == input_bits
@@ -3582,26 +3878,8 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             operands,
             destination,
         } => {
-            let (input_bits, preserve_low, valid_width) = match op {
-                Aarch64VectorFloatOp::NarrowConvert { upper } => {
-                    let result_bits = if *upper { 128 } else { 64 };
-                    (128, *upper, *bits == result_bits && *lane_bits == 32)
-                }
-                _ => (
-                    *bits,
-                    false,
-                    matches!((bits, lane_bits), (64, 32) | (128, 32 | 64)),
-                ),
-            };
-            if !valid_width
-                || !aarch64_fp_register(destination, 128)
-                || operands.len() != op.operand_count()
-                || operands
-                    .iter()
-                    .any(|operand| !aarch64_fp_register(operand, input_bits))
-                || (*op == Aarch64VectorFloatOp::FusedMultiplyAdd
-                    && operands[0].root != destination.root)
-            {
+            let preserve_low = matches!(op, Aarch64VectorFloatOp::NarrowConvert { upper: true });
+            if !op.valid_operands(*bits, *lane_bits, operands, destination) {
                 return Err(Stop::Malformed);
             }
             reads.extend(operands.iter().map(|slice| register(&slice.root)));
@@ -3829,6 +4107,17 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
         }
         Effect::X86System { op } => match op {
+            X86SystemOp::DosMachine(op) => {
+                let (input, output) = op.access();
+                reads.extend(input);
+                writes.extend(output);
+            }
+            X86SystemOp::DosInterrupt(int) => {
+                reads.extend(int.inputs().iter().copied().map(register));
+                reads.insert(Variable::Memory);
+                writes.extend(crate::dos::CLOBBERS.iter().copied().map(register));
+                writes.extend([Variable::Flags, Variable::Memory]);
+            }
             X86SystemOp::Cpuid => {
                 reads.insert(register("rax"));
                 reads.insert(register("rcx"));
@@ -4519,7 +4808,7 @@ impl Sink for Recorder<'_> {
         } else {
             for root in convention.input_registers() {
                 let var = self.register(root)?;
-                if convention == CallConvention::MipsO32 {
+                if after_delay(convention) {
                     self.read_after_slot(var)?;
                 } else {
                     self.read(var)?;
@@ -4531,9 +4820,7 @@ impl Sink for Recorder<'_> {
                 let var = self.register(root)?;
                 // The value the return register holds at the call is
                 // recorded with the call, so it is live there.
-                if convention != CallConvention::MipsO32
-                    && !convention.input_registers().contains(&root)
-                {
+                if !after_delay(convention) && !convention.input_registers().contains(&root) {
                     self.read(var)?;
                 }
             }
@@ -4586,6 +4873,11 @@ struct Builder<'a> {
     vars: Vars,
     /// Per HIR instruction index.
     plans: Vec<Plan>,
+    /// Explicit accumulator or EE F0 writes reaching every path to an exit.
+    exit_registers: Vec<Option<VarId>>,
+    ee_writes_v0: bool,
+    /// Exits reached only by scalar writes to the low doubleword of V0.
+    ee_scalar_exits: Vec<Option<VarId>>,
     /// First instruction index of each block.
     block_first: Vec<InsnIx>,
     insns: Vec<Insn>,
@@ -4656,6 +4948,9 @@ impl<'a> Builder<'a> {
             budget,
             vars: Vars::default(),
             plans: Vec::new(),
+            exit_registers: Vec::new(),
+            ee_writes_v0: false,
+            ee_scalar_exits: Vec::new(),
             block_first: Vec::with_capacity(blocks),
             insns: Vec::new(),
             go_calls: Vec::new(),
@@ -4686,6 +4981,7 @@ impl<'a> Builder<'a> {
                 function_ends: Vec::new(),
                 memory_orders: Vec::new(),
                 explicit_returns: false,
+                copied_unknown_returns: false,
                 upper_part_dropped: false,
                 explicit_entry_returns: false,
                 shared_result: false,
@@ -4695,6 +4991,8 @@ impl<'a> Builder<'a> {
                 result_declared: false,
                 integer_left: None,
                 float_result_jump: None,
+                aapcs64_integer_use: None,
+                aapcs64_loop_v0: None,
                 float_result_left: None,
                 narrow_result: None,
                 late_float_results: options.late_float_results,
@@ -4703,6 +5001,7 @@ impl<'a> Builder<'a> {
                 float_result_calls: None,
                 result_of_pointer: None,
                 pair_high_first: false,
+                observed_rdx: None,
                 float_leftover: None,
                 integer_beside: false,
                 result_in_d0: None,
@@ -4710,8 +5009,11 @@ impl<'a> Builder<'a> {
                 float_tails: Vec::new(),
                 float_handed: Vec::new(),
                 joined_lanes: false,
+                packed_v0_return: false,
+                packed_xmm0_return: false,
                 void_leftovers: Vec::new(),
                 device_memory: false,
+                mcs51_memory: false,
                 leftovers: None,
                 made_room: Vec::new(),
             },
@@ -4886,7 +5188,23 @@ impl<'a> Builder<'a> {
             for (offset, instruction) in self.instructions(block).iter().enumerate() {
                 let index = self.insns.len() as InsnIx;
                 let mut plan = Plan::default();
-                let shape = unknowns_of(instruction, self.ir.schema_version);
+                let shape = if self.options.r5900_outputs
+                    && self.options.call_results
+                    && offset > 0
+                    && matches!(instruction.effects.last(), Some(Effect::Call { .. }))
+                    && crate::ir::r5900_ir::scalar_delay_call(
+                        &self.instructions(block)[offset - 1],
+                        instruction,
+                        self.ir.schema_version,
+                    ) {
+                    Unknowns::Call(CallConvention::R5900Scalar)
+                } else if self.options.r5900_outputs
+                    && crate::ir::r5900_ir::defined_domain_partial(instruction)
+                {
+                    Unknowns::None
+                } else {
+                    unknowns_of(instruction, self.ir.schema_version)
+                };
                 if shape == Unknowns::Call(CallConvention::Aapcs64) {
                     plan.darwin_stack_check =
                         self.darwin_stack_checks.get(&instruction.address).copied();
@@ -4935,7 +5253,7 @@ impl<'a> Builder<'a> {
                         x86_memory_operands: self.options.x86_memory_operands,
                         part_reads: self.options.arm32_part_reads,
                     }
-                    .full(instruction, self.ir.schema_version);
+                    .full(instruction, self.ir.schema_version, shape);
                     match result {
                         Ok(_) if recorder.conflict => {
                             plan.downgraded = Some("conflicting writes");
@@ -5018,6 +5336,7 @@ impl<'a> Builder<'a> {
             self.vars.intern_register(root, &self.budget)?;
         }
         self.resolve_late_reads()?;
+        self.collect_exit_registers()?;
         self.block_sets()
     }
 
@@ -5104,9 +5423,15 @@ impl<'a> Builder<'a> {
                                     .filter(|_| convention.preserves_register(root))
                             }));
                         }
-                        for root in ["v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15"] {
-                            if convention == CallConvention::Aapcs64
-                                && let Some(var) = self.vars.lookup_register(root)
+                        let preserved_low: &[&str] = match convention {
+                            CallConvention::Aapcs64 => {
+                                &["v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15"]
+                            }
+                            CallConvention::R5900Scalar => EE_SAVED_LOW,
+                            _ => &[],
+                        };
+                        for root in preserved_low {
+                            if let Some(var) = self.vars.lookup_register(root)
                                 && !plan.uses.contains(&var)
                             {
                                 plan.uses.push(var);
@@ -5221,6 +5546,162 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Observe a result register only if all paths to the return have a
+    /// whole-register definition. A return often starts its own block
+    /// (especially on the EE, with JR and a separate delay slot).
+    ///
+    /// Propagate absence of a definition from the entry and clobbers.
+    /// A block with a final known write stops the propagation. Each
+    /// block goes on the worklist at most once, also in a loop.
+    fn collect_exit_registers(&mut self) -> Result<(), Stop> {
+        let (root, bits, var) = if self.options.r5900_outputs {
+            if let Some(v0) = self.vars.lookup_register("r5900_r2") {
+                self.ee_writes_v0 = self.plans.iter().any(|p| {
+                    p.defs.contains(&v0)
+                        || p.unknowns == Some(Unknowns::Call(CallConvention::R5900Scalar))
+                });
+                if self.ee_writes_v0 {
+                    self.ee_scalar_exits = self.reaching_writes("r5900_r2", 64, v0, None)?;
+                }
+            }
+            let Some(id) = self.vars.lookup_register("r5900_f0") else {
+                return Ok(());
+            };
+            ("r5900_f0", 32, id)
+        } else {
+            let Some(observed) = [
+                ("AX", 16),
+                (crate::retro::lift::MOS_A, 8),
+                (crate::retro::lift::M51_A, 8),
+            ]
+            .into_iter()
+            .find_map(|(name, width)| self.vars.lookup_register(name).map(|v| (name, width, v))) else {
+                return Ok(());
+            };
+            observed
+        };
+        if root == "AX" {
+            // The two bytes need independent reaching definitions. A write to
+            // AH preserves AL. Requiring the last writer to be a word loses a
+            // result built one byte at a time, while accepting a single AL
+            // write would expose an unrelated entry byte as a return value.
+            let mut lo = self.reaching_writes(root, bits, var, Some(0))?;
+            let hi = self.reaching_writes(root, bits, var, Some(8))?;
+            for (low, high) in lo.iter_mut().zip(hi) {
+                *low = low.and(high);
+            }
+            self.exit_registers = lo;
+        } else {
+            self.exit_registers = self.reaching_writes(root, bits, var, None)?;
+        }
+        Ok(())
+    }
+
+    fn reaching_writes(
+        &mut self,
+        root: &str,
+        bits: u8,
+        var: VarId,
+        ax_byte: Option<u8>,
+    ) -> Result<Vec<Option<VarId>>, Stop> {
+        let blocks = self.cfg.nodes.len();
+        let mut missing = Vec::new();
+        let mut passthrough = vec![false; blocks];
+        let mut exits = vec![Some(var); blocks];
+        for (block, through) in passthrough.iter_mut().enumerate() {
+            let start = self.block_first[block] as usize;
+            let end = self.block_first[block + 1] as usize;
+            self.budget.spend((end - start) as u64 + 1)?;
+            let write = self.plans[start..end]
+                .iter()
+                .zip(self.instructions(block))
+                .rev()
+                .find_map(|(plan, insn)| {
+                    if plan.unknowns == Some(Unknowns::Call(CallConvention::R5900Scalar)) {
+                        return Some(root == "r5900_r2" && bits == 64);
+                    }
+                    if plan.unknowns != Some(Unknowns::None) || plan.downgraded.is_some() {
+                        return Some(false);
+                    }
+                    if !plan.defs.contains(&var) {
+                        return None;
+                    }
+                    if let Some(byte) = ax_byte {
+                        let mut other_half = false;
+                        for effect in &insn.effects {
+                            let slice = match effect {
+                                Effect::Write {
+                                    destination: Location::Register { slice },
+                                    ..
+                                }
+                                | Effect::X86RotateCarry {
+                                    destination: Location::Register { slice },
+                                    ..
+                                } if slice.root == "AX" => slice,
+                                Effect::X86WordArithmetic { .. } => return Some(true),
+                                Effect::X86WordString {
+                                    op: crate::ir::X86StringOp::Load,
+                                    element_bits,
+                                    repeat,
+                                    ..
+                                } => {
+                                    // A zero CX can suppress the entire load.
+                                    // LODSB always leaves AH as received.
+                                    if *repeat != crate::ir::X86Repeat::None
+                                        || u16::from(byte) >= *element_bits
+                                    {
+                                        return None;
+                                    }
+                                    return Some(true);
+                                }
+                                _ => continue,
+                            };
+                            match (slice.low_bit, slice.bits) {
+                                (0, 16) => return Some(true),
+                                (at @ (0 | 8), 8) if at == byte => return Some(true),
+                                (0 | 8, 8) => other_half = true,
+                                _ => return Some(false),
+                            }
+                        }
+                        // A known write solely to the other half passes this
+                        // one through. Any unrecognized AX definition kills it.
+                        return (!other_half).then_some(false);
+                    }
+                    Some(insn.effects.iter().any(|effect| match effect {
+                        Effect::R5900Float {
+                            destination: Some(slice),
+                            ..
+                        }
+                        | Effect::Write {
+                            destination: Location::Register { slice },
+                            ..
+                        } => slice.root == root && slice.bits == bits && slice.low_bit == 0,
+                        Effect::R5900Merge {
+                            op, register: 2, ..
+                        } => root == "r5900_r2" && !op.store(),
+                        Effect::MosArithmetic { .. } => root == crate::retro::lift::MOS_A,
+                        _ => false,
+                    }))
+                });
+            *through = write.is_none();
+            if !write.unwrap_or(block != 0) {
+                exits[block] = None;
+                missing.push(block);
+            }
+        }
+        while let Some(from) = missing.pop() {
+            let edges = &self.cfg.successors[from];
+            self.budget.spend(edges.len() as u64)?;
+            for &to in edges {
+                let to = to as usize;
+                if passthrough[to] && exits[to].take().is_some() {
+                    missing.push(to);
+                }
+            }
+        }
+        Ok(exits)
+    }
+
     /// The state an exit at the end of this block observes, by role.
     fn exit_observations(&self, block: usize) -> Vec<(RetLoc, VarId)> {
         let node = &self.cfg.nodes[block];
@@ -5248,9 +5729,22 @@ impl<'a> Builder<'a> {
                     .last()
                     .and_then(return_kind)
                     .unwrap_or(ReturnKind::X86);
+                let observed = self.exit_registers.get(block).copied().flatten();
+                let ee_float =
+                    observed.filter(|_| kind == ReturnKind::Mips && self.options.r5900_outputs);
                 let integer = match kind {
-                    ReturnKind::X86 => lookup("rax").or_else(|| lookup("eax")),
-                    ReturnKind::Mips => lookup("mips_r2"),
+                    ReturnKind::X86 => lookup("rax").or_else(|| lookup("eax")).or(observed),
+                    ReturnKind::Mips => lookup("mips_r2").or_else(|| {
+                        if !self.options.r5900_outputs {
+                            return None;
+                        }
+                        let v0 = lookup("r5900_r2");
+                        if ee_float.is_some() && !self.ee_writes_v0 {
+                            ee_float
+                        } else {
+                            v0.or(ee_float)
+                        }
+                    }),
                     ReturnKind::Register | ReturnKind::Arm32 => lookup("x0")
                         .or_else(|| lookup("arm_r0"))
                         .or_else(|| lookup("a0"))
@@ -5262,7 +5756,15 @@ impl<'a> Builder<'a> {
                         .or_else(|| lookup("xt_a2"))
                         .or_else(|| lookup("mips32_r2"))
                         .or_else(|| lookup("mips64_r2"))
-                        .or_else(|| lookup("m68k_d0")),
+                        .or_else(|| lookup("m68k_d0"))
+                        .or_else(|| {
+                            // A plain RTS or RET may leave a byte result.
+                            // An interrupt return has no such interpretation.
+                            let last = self.instructions(block).last()?;
+                            matches!(last.bytes.as_str(), "60" | "22")
+                                .then_some(observed)
+                                .flatten()
+                        }),
                 };
                 // Where the code leaves the result in the floating-point
                 // register alone, the integer ones hold leftovers
@@ -5273,6 +5775,9 @@ impl<'a> Builder<'a> {
                     .is_some_and(|last| self.float_sites.float_alone.alone.contains(&last.address));
                 if let Some(var) = integer.filter(|_| !float_alone) {
                     result.push((RetLoc::Integer(var), var));
+                }
+                if let Some(f0) = ee_float.filter(|&id| integer != Some(id)) {
+                    result.push((RetLoc::Left(f0), f0));
                 }
                 // The second integer return register at a return of a
                 // function that leaves a value it wrote there (the
@@ -5648,6 +6153,7 @@ impl<'a> Builder<'a> {
         }
         self.budget.spend(changed.len() as u64)?;
         let vector_low_halves = unknowns == Unknowns::Call(CallConvention::Aapcs64);
+        let ee = unknowns == Unknowns::Call(CallConvention::R5900Scalar);
         // What the callee returns is a result of the call, not an unknown.
         let results = match (unknowns, self.last_call) {
             (Unknowns::Call(convention), Some(call)) if self.options.call_results && !restarts => {
@@ -5713,6 +6219,25 @@ impl<'a> Builder<'a> {
                 } else {
                     RetLoc::Memory(id)
                 };
+                if ee && Some(id) == integer {
+                    // The call supplies only the scalar half. A later
+                    // quadword read must still see an unknown high half.
+                    let low = self.emit(Op::CallResult { call, loc }, 64, class, Basis::Assumed)?;
+                    let into = self.unknown_value(self.current, id)?;
+                    self.stats.unknowns += 1;
+                    let merged = self.emit(
+                        Op::Insert {
+                            lo: 0,
+                            into,
+                            v: low.id,
+                        },
+                        bits,
+                        class,
+                        Basis::Assumed,
+                    )?;
+                    self.push_definition(id, Reach::Value(merged.id));
+                    continue;
+                }
                 let result =
                     self.emit(Op::CallResult { call, loc }, bits, class, Basis::Assumed)?;
                 self.push_definition(id, Reach::Value(result.id));
@@ -5740,11 +6265,11 @@ impl<'a> Builder<'a> {
                 self.push_definition(id, Reach::Value(clear));
                 continue;
             }
-            let low_half = vector_low_halves
-                && matches!(&self.var_list()[var].variable, Variable::Register { root }
-                    if matches!(aarch64_vector_index(root), Some(8..=15)));
+            let low_half = matches!(&self.var_list()[var].variable, Variable::Register { root }
+                if vector_low_halves && matches!(aarch64_vector_index(root), Some(8..=15))
+                  || ee && EE_SAVED_LOW.contains(&root.as_str()));
             if low_half {
-                // The callee preserves the low 64 bits of v8-v15.
+                // AArch64 v8-v15 or EE saved integer registers.
                 let previous = self.materialize(id)?;
                 self.record_read(id, Reach::Value(previous));
                 let origin = self.origin;
@@ -5840,7 +6365,10 @@ impl<'a> Builder<'a> {
                 continue;
             };
             let name = self.function.var_name(var);
-            if !ARM32_VFP_RESULTS.contains(&name.as_str()) {
+            let Some(index) = ARM32_VFP_RESULTS.iter().position(|&r| r == name) else {
+                continue;
+            };
+            if !named && self.options.arm32_copied & (1 << index) != 0 {
                 continue;
             }
             let written = match self.function.values[value as usize].op {
@@ -5903,6 +6431,32 @@ impl<'a> Builder<'a> {
                     .exit_reads
                     .push((self.current, var, Reach::Value(value)));
             }
+            // The EE writes a scalar to bits 63..0 of a 128-bit GPR.
+            // Observing the whole insertion here would invent an input
+            // from the old high half. Keep full-width values for MMI.
+            let value = if self.options.r5900_outputs
+                && matches!(loc, RetLoc::Integer(_))
+                && self.function.var_is(var, "r5900_r2")
+                && self.ee_scalar_exits.get(block) == Some(&Some(var))
+            {
+                match self.function.value(value).op {
+                    Op::Insert { lo: 0, v, .. } if self.function.value(v).bits == 64 => v,
+                    // A phi or an unaligned load has a full GPR as its SSA
+                    // result. Keep that full definition for further reads.
+                    _ if self.function.value(value).bits == 128 => {
+                        self.emit(
+                            Op::Extract { lo: 0, v: value },
+                            64,
+                            Class::Int,
+                            Basis::Assumed,
+                        )?
+                        .id
+                    }
+                    _ => value,
+                }
+            } else {
+                value
+            };
             values.push((loc, value));
         }
         Ok(values)
@@ -5965,7 +6519,7 @@ impl<'a> Builder<'a> {
                     x86_memory_operands,
                     part_reads,
                 }
-                .full(instruction, schema_version)
+                .full(instruction, schema_version, unknowns)
             } else if failed {
                 Lower {
                     sink: self,
@@ -6059,7 +6613,7 @@ impl<'a> Builder<'a> {
             let keeps_writes = matches!(unknowns, Unknowns::None | Unknowns::Bounded)
                 || exact_link
                 || crate::callee_effects::kept_call(&instruction.effects).is_some();
-            if unknowns == Unknowns::Call(CallConvention::MipsO32) {
+            if matches!(unknowns, Unknowns::Call(conv) if after_delay(conv)) {
                 let writes = std::mem::take(&mut self.pending);
                 self.publish_writes(&writes);
             }
@@ -6933,6 +7487,7 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         // convention preserves no argument register.
         CallConvention::Aapcs64 | CallConvention::GoInternalArm64 => Some("x0"),
         CallConvention::MipsO32 => Some("mips_r2"),
+        CallConvention::R5900Scalar => Some("r5900_r2"),
         CallConvention::RiscvLp64 => Some("a0"),
         CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 => Some("ppc_r3"),
         CallConvention::Ppc32Sysv => Some("ppc32_r3"),
@@ -7106,7 +7661,7 @@ impl Sink for Builder<'_> {
         // candidate, so call recovery can show it instead of losing it.
         let carried = integer_return_register(convention).filter(|root| {
             self.options.call_results
-                && convention != CallConvention::MipsO32
+                && !after_delay(convention)
                 && !convention.input_registers().contains(root)
         });
         // The XMM registers that hold a floating-point argument nothing
@@ -7123,6 +7678,7 @@ impl Sink for Builder<'_> {
             }
             _ => u16::from(self.float_sites.read_by_callee(site)),
         };
+        let body_reads = self.float_sites.pe_reads.get(&site).copied().unwrap_or(0);
         let (float_arguments, float_spare) = match self.insns.get(self.current as usize) {
             Some(insn) if !float_registers.is_empty() => (
                 self.float_sites.listed(insn.address),
@@ -7159,9 +7715,35 @@ impl Sink for Builder<'_> {
             let Some(var) = self.vars.lookup_register(root) else {
                 continue;
             };
-            if convention == CallConvention::MipsO32
-                && self.pending.iter().any(|(written, _)| *written == var)
-            {
+            if convention == CallConvention::R5900Scalar {
+                let pending = self.pending.iter().any(|(written, _)| *written == var);
+                let value = if pending {
+                    Some(self.read_after_slot(var)?)
+                } else {
+                    self.peek(var)?
+                };
+                if let Some(value) = value {
+                    let written = pending || self.stacks[usize::from(var)].last()
+                        .is_some_and(|reach| matches!(reach, Reach::Value(id)
+                            if !matches!(self.function.values[*id as usize].op, Op::Phi {..} | Op::Unknown {..})));
+                    let low = self.emit(
+                        Op::Extract { lo: 0, v: value.id },
+                        64,
+                        Class::Int,
+                        Basis::Assumed,
+                    )?;
+                    args.push(Arg {
+                        declared: Declared::No,
+                        loc: ArgLoc::Register(var),
+                        value: low.id,
+                        written,
+                        spare: false,
+                        pointer: false,
+                    });
+                }
+                continue;
+            }
+            if after_delay(convention) && self.pending.iter().any(|(written, _)| *written == var) {
                 let value = self.read_after_slot(var)?;
                 args.push(Arg {
                     declared: Declared::No,
@@ -7188,6 +7770,12 @@ impl Sink for Builder<'_> {
                     .position(|name| name == root)
                     .is_some_and(|index| float_spare & (1 << index) != 0);
             let declared = match declared {
+                0 if body_reads != 0
+                    && convention == CallConvention::MicrosoftX64
+                    && super::pe_calls::reads(body_reads, root) =>
+                {
+                    Declared::Body
+                }
                 0 => Declared::No,
                 _ => self.float_sites.declared_as(site, root),
             };

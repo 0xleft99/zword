@@ -79,7 +79,7 @@ fn cssc_windows_distinguish_parent_and_sibling_without_changing_metadata() -> Re
         };
         assert_eq!(fs::read(&view.path)?, expected);
         if !mixed {
-            let key = SnapshotCpu::Other.rendering_key(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
+            let key = SnapshotCpu::Other.plan_key(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
             let limits = DiscoveryLimits::default();
             let plan = prepare_sweep(root, &view.binary_id, limits)?;
             assert_eq!(plan.sweep_id, profile_id_for(limits, &key)?);
@@ -223,7 +223,7 @@ fn cssc_sweeps_keep_the_released_view_and_pins_in_either_order() -> Result<()> {
                 ImageSource::resolve_in_store(root, &legacy.path).map(SweepPlanImage::Stored)
             })?;
         let earlier = prepare_sweep(root, old, limits)?;
-        let shared = SnapshotCpu::Other.rendering_key(&base.name);
+        let shared = SnapshotCpu::Other.plan_key(&base.name);
         assert_eq!(earlier.sweep_id, profile_id_for(limits, &shared)?);
         let latest = prepare_sweep(root, new, limits)?;
         let (_, manifest) = open_plan(root, new, &latest.sweep_id)?;
@@ -235,7 +235,7 @@ fn cssc_sweeps_keep_the_released_view_and_pins_in_either_order() -> Result<()> {
                 .unwrap()
                 .ends_with("+image-sweep-v200")
         );
-        assert_eq!(key, SnapshotCpu::FilesetX1.rendering_key(&key.name));
+        assert_eq!(key, SnapshotCpu::FilesetX1.plan_key(&key.name));
         assert!(semantic_profile_of(Some(&key)).has_arm64e_x1());
         assert_ne!(latest.sweep_id, earlier.sweep_id);
         let detached = |id: &str| {

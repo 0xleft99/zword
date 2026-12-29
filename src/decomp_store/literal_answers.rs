@@ -34,6 +34,30 @@ pub(super) fn version(
     if format == "macho" && aarch64 {
         return Some(LiteralVersion::MachoAarch64);
     }
+    // The body determines whether the reader will ask for any actual
+    // words. An empty answer set retains the previous log bytes.
+    if format == "elf"
+        && architecture == "arm"
+        && calls == crate::decompile::profile::ARM32_CALL_ARGUMENTS_PROFILE_OFFSET
+        && crate::decompile::profile::profile(profile).is_some_and(|p| {
+            p.has_revision_1() && p.renders_constant_literals() && p.has_use_types()
+        })
+    {
+        return Some(LiteralVersion::ElfArm32);
+    }
+    if format == "macho"
+        && architecture == "x86_64"
+        && calls == 0
+        && profile & SCALAR_FLOATS_PROFILE_OFFSET == 0
+        && crate::decompile::profile::profile(profile).is_some_and(|p| {
+            p.has_revision_1()
+                && p.renders_constant_literals()
+                && p.has_use_types()
+                && p.renders_objc_messages()
+        })
+    {
+        return Some(LiteralVersion::MachoX64Body);
+    }
     if profile & SSA_PROVENANCE_PROFILE_OFFSET == 0 {
         return None;
     }
@@ -83,6 +107,9 @@ pub(super) struct LiteralAnswers {
     pub(super) functions: BTreeMap<u64, (String, bool)>,
     pub(super) kinds: BTreeMap<u64, FunctionValue>,
     pub(super) addresses: BTreeMap<u64, AddressName>,
+    /// The immutable slot and its rebase target. The characters are kept
+    /// once at the target, in the ordinary address-name table.
+    pub(super) cf_slots: BTreeMap<u64, u64>,
     /// Address, layered lookup, requested size. A successful read that
     /// parses as no string still charges its whole length to the budget.
     pub(super) windows: BTreeMap<(u64, bool, u16), WindowAnswer>,
@@ -133,6 +160,10 @@ impl LiteralAnswers {
 }
 
 impl LiteralSource for LiteralAnswers {
+    fn cf_string_pointer(&self, slot: u64) -> Option<u64> {
+        self.cf_slots.get(&slot).copied()
+    }
+
     fn function_value(&self, address: u64) -> FunctionValue {
         self.kinds
             .get(&address)
@@ -270,6 +301,24 @@ fn text_bytes(text: &str) -> usize {
 }
 
 impl LiteralSource for LiteralRecorder<'_> {
+    fn cf_string_pointer(&self, slot: u64) -> Option<u64> {
+        let target = self.inner.cf_string_pointer(slot)?;
+        self.keep(|a| &mut a.cf_slots, slot, &target, 0);
+        Some(target)
+    }
+
+    fn thumb_displacement(&self, slot: u64) -> Option<u32> {
+        let word = self.inner.thumb_displacement(slot)?;
+        self.keep(|a| &mut a.reads, (slot, 32), &u64::from(word), 0);
+        Some(word)
+    }
+
+    fn thumb_string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+        let answer = WindowAnswer::Bytes(self.inner.thumb_string_window(address, max)?);
+        self.keep_window(address, true, max, &answer);
+        answer.into_bytes()
+    }
+
     fn function_value(&self, address: u64) -> FunctionValue {
         let answer = self.inner.function_value(address);
         if answer != FunctionValue::Exact {
@@ -469,6 +518,8 @@ mod tests {
             selected.id ^ old.id,
             SSA_PROVENANCE_PROFILE_OFFSET
                 | profile::OUTPUTS_025_PROFILE_OFFSET
+                | profile::OUTPUT_REVISION_3
+                | profile::ITANIUM_NAMES_PROFILE_OFFSET
                 | profile::OUTPUTS_026_PROFILE_OFFSET
         );
 

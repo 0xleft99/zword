@@ -38,10 +38,15 @@ use super::stack_arguments::StackWidths;
 
 #[path = "calls_arm.rs"]
 pub(crate) mod arm;
+#[path = "calls_formats.rs"]
+mod formats;
 #[path = "calls_i386.rs"]
 pub(super) mod i386;
+#[path = "calls_msvc.rs"]
+pub(super) mod msvc;
 #[path = "calls_x64.rs"]
 pub(crate) mod x64;
+use formats::{CallFormat, FormatPointers};
 
 /// Most stack arguments one call shows.
 pub const MAX_STACK_ARGUMENTS: usize = 12;
@@ -303,10 +308,37 @@ pub struct UsedReads {
 /// nothing, so a function decompiled without any index gets the same
 /// output wherever it is decompiled.
 pub trait CalleeSource {
+    /// A PE import thunk with a checked runtime DLL and exact throw symbol.
+    fn pe_throw_stub(&self, _address: u64) -> bool {
+        false
+    }
+    /// Win64 XMM1..3 copied into nonvolatile XMM registers at callee entry.
+    fn pe_saved_vectors(&self, _entry: u64) -> u8 {
+        0
+    }
+    /// Complete ordered descriptor addresses for one PE32+ ThrowInfo.
+    fn pe_throw_types(&self, _address: u64) -> Option<Vec<u64>> {
+        None
+    }
+    /// File spelling at a PE x64 handler's TypeDescriptor, if fully verified.
+    fn pe_catch_type(&self, _descriptor: u64) -> Option<String> {
+        None
+    }
+    /// On-disk PE x64 pointer to file-backed executable bytes. Not a dynamic observation.
+    fn pe_code_pointer(&self, _slot: u64) -> Option<u64> {
+        None
+    }
+
     /// The image is a linked ARM ELF that declares the hard-float AAPCS32
     /// (`Image::arm32_vfp_arguments`): its ARM32 functions pass and return
     /// floating-point values in VFP registers (semantic row 85 only).
     fn arm32_vfp_arguments(&self) -> bool {
+        false
+    }
+
+    /// A non-Go linked EABI5 ARM ELF conforming to the base procedure
+    /// call standard. Unknown layouts supply no such evidence.
+    fn arm32_base_pcs(&self) -> bool {
         false
     }
 
@@ -401,7 +433,9 @@ pub trait CalleeSource {
     /// `entry_argument`, or `libid:<rule>` for a routine identified from
     /// its code. Bit 103 additionally asks for evidence of an observed,
     /// unaliased ELF export or its PLT slot (callees::EXACT_ELF_EXPORT
-    /// and callees::plt_slot_evidence).
+    /// and callees::plt_slot_evidence). A current x86-64 Mach-O request
+    /// can also ask for a uniquely defined Swift value witness's raw name
+    /// (swift_witness::PREFIX), independently of the displayed identifier.
     fn name_evidence(&self, _address: u64) -> Option<String> {
         None
     }
@@ -696,6 +730,19 @@ pub trait CalleeSource {
     /// Microsoft x64 function that stores XMM6-XMM15 in its frame.
     fn saved_vector_registers(&self, _entry: u64) -> Option<u16> {
         None
+    }
+
+    /// PE x64 argument registers defined on every normal return, in ABI
+    /// order. A bit says nothing about a source-level return type. Zero
+    /// also covers an unavailable body or a path with an unknown clobber.
+    fn pe_register_outputs(&self, _entry: u64) -> u8 {
+        0
+    }
+
+    /// A local prefix followed only by self-zeroed integer inputs. Zero
+    /// denotes no proof, including any unaccounted path out of the body.
+    fn pe_zeroed_prefix(&self, _entry: u64) -> u8 {
+        0
     }
 
     /// What the AArch64 function at `address` does with the X8 its caller sets
@@ -1008,6 +1055,13 @@ pub trait CalleeSource {
     /// image facts it needs (`resource_calls`; `query` packs kind and IDs).
     fn resource_note(&self, _query: u64) -> Option<String> {
         None
+    }
+
+    /// Bit n allows an n-word prefix under a nested Itanium symbol, after
+    /// checking that every explicit parameter takes one integer word.
+    /// Zero means no usable evidence. Only revision 1 consults this.
+    fn itanium_register_counts(&self, _address: u64) -> u8 {
+        0
     }
 
     /// Semantic row 98 only (`itanium_names`). `shown` is the name this
@@ -1966,6 +2020,7 @@ pub fn argument_registers(convention: CallConvention) -> &'static [&'static str]
         CallConvention::MicrosoftX64 => &["rcx", "rdx", "r8", "r9"],
         CallConvention::Aapcs64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
         CallConvention::MipsO32 => MIPS_O32.int_args,
+        CallConvention::R5900Scalar => convention.input_registers(),
         CallConvention::RiscvLp64 => super::abi::RISCV_LP64D.int_args,
         CallConvention::Ppc64ElfV2 => super::abi::PPC64_ELFV2.int_args,
         CallConvention::Ppc64ElfV1 => super::abi::PPC64_ELFV1.int_args,
@@ -2022,6 +2077,7 @@ pub fn stack_pointer(convention: CallConvention) -> Option<&'static str> {
         | CallConvention::GoInternalAmd64 => Some("rsp"),
         CallConvention::Aapcs64 | CallConvention::GoInternalArm64 => Some("sp"),
         CallConvention::MipsO32 => Some(MIPS_O32.stack_pointer),
+        CallConvention::R5900Scalar => None,
         CallConvention::RiscvLp64 => Some("sp"),
         CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 => Some("ppc_r1"),
         CallConvention::Ppc32Sysv => Some("ppc32_r1"),
@@ -2859,6 +2915,29 @@ pub struct RecoveredCall {
 }
 
 impl RecoveredCall {
+    /// Prefer the declared import, then the indirect slot, then the direct
+    /// address. Use the same prototype identity for names, types and strings.
+    pub(super) fn declared_row(
+        &self,
+        function: &Function,
+        callees: &dyn CalleeSource,
+    ) -> Option<super::protos::Prototype> {
+        let callee = if let Some(import) = self.import {
+            let transfer = function.imports.get(import as usize)?;
+            Callee::Import {
+                library: &transfer.target.library.text,
+                name: transfer.target.name.as_ref().map(|name| name.text.as_str()),
+                ordinal: transfer.target.ordinal,
+            }
+        } else if let Some(slot) = self.slot {
+            Callee::Slot(slot)
+        } else {
+            Callee::Address(self.target?)
+        };
+        let prototype = callees.prototype(&callee)?;
+        super::protos::by_row_id(super::protos::RowId(prototype.row))
+    }
+
     /// The address the callee writes its result to (`result_addresses`). It
     /// is no positional argument, and is carried beside them.
     pub(super) fn result_address(&self) -> Option<RecoveredArg> {
@@ -2910,11 +2989,14 @@ impl RecoveredCall {
 #[derive(Debug, Clone, Default)]
 pub struct CallTable {
     pub calls: Vec<RecoveredCall>,
+    pub(super) format_pointers: FormatPointers,
     /// Graph architecture evidence shared by the printer and its recorded
     /// reprint. Several architectures lift division to the same effect.
     pub(super) aarch64: bool,
     /// The graph is ARM32: its SDIV and UDIV are that same effect.
     pub(super) arm32: bool,
+    /// PC-relative data addresses by the Thumb instruction forming them.
+    pub(super) thumb_targets: std::collections::BTreeMap<u64, u64>,
     /// Layout evidence in addition to the hard-float argument convention.
     pub(super) arm32_output_layout: bool,
     /// The data symbols at constant addresses of the function, when the
@@ -4272,6 +4354,16 @@ fn held_or_moved(function: &Function, arg: &Arg, moved: bool) -> Held {
         match &function.value(id).op {
             op if super::void_callees::is_leftover(function, var, op) => left = true,
             Op::Unknown { .. } => return Held::Unknown,
+            // The EE call observes only the low doubleword. This projection
+            // of an untouched register is not argument preparation.
+            Op::Extract { lo: 0, v }
+                if function.value(id).bits == 64
+                    && function.value(*v).bits == 128
+                    && matches!(&function.vars[usize::from(var)].variable,
+                    crate::ssa::Variable::Register {root} if root.starts_with("r5900_r")) =>
+            {
+                work.push((*v, depth))
+            }
             Op::LiveIn(same) if *same == var => {
                 if depth == 0 && arg.written {
                     result = Held::Set;
@@ -5460,6 +5552,22 @@ fn arguments(
             (held != Held::Unknown).then_some((arg, held))
         })
         .collect();
+    // An EE delay slot often prepares one argument while other registers
+    // pass straight through. For a bounded scalar leaf we know which
+    // integer lanes it observes, including in its own return slot.
+    if convention == CallConvention::R5900Scalar
+        && prototype.is_none()
+        && let Target::Direct { address } = site.target
+        && let Some(mask) = callees.argument_reads(address, convention)
+    {
+        if mask == 0 {
+            return (Vec::new(), Source::Summary);
+        }
+        if let Some(args) = read_registers(function, &state, site, convention, mask, calls_at, None)
+        {
+            return (args, Source::Summary);
+        }
+    }
     // The registers the function left unknown, not those a rule below takes out.
     let lost = (state.iter().enumerate())
         .filter(|(_, entry)| pairs && entry.is_none())
@@ -6082,6 +6190,7 @@ fn push_stack_arguments(
 /// answer follows the code of the callee again.
 #[derive(Default)]
 struct ClosedReads {
+    itanium: std::cell::RefCell<super::id_hash::InputMap<u64, u8>>,
     known: std::cell::RefCell<super::id_hash::InputMap<u64, (CallConvention, Option<u32>)>>,
     /// What `CalleeSource::used_reads` says of them.
     used: std::cell::RefCell<super::id_hash::InputMap<u64, (CallConvention, UsedReads)>>,
@@ -6089,6 +6198,20 @@ struct ClosedReads {
 }
 
 impl ClosedReads {
+    /// Bound work on untrusted names independently of the number of calls.
+    fn itanium_counts(&self, callees: &dyn CalleeSource, address: u64) -> u8 {
+        let mut counts = self.itanium.borrow_mut();
+        if let Some(&allowed) = counts.get(&address) {
+            return allowed;
+        }
+        if counts.len() >= 64 {
+            return 0;
+        }
+        let allowed = callees.itanium_register_counts(address);
+        counts.insert(address, allowed);
+        allowed
+    }
+
     /// Whether the function calls one of the two run-time helpers of 32-bit ARM
     /// code that leave a result of 8 bytes in R2 and R3, the remainder.
     fn divides(&self, function: &Function, callees: &dyn CalleeSource) -> bool {
@@ -6891,6 +7014,82 @@ pub(crate) const SYSV_VECTOR_ARGUMENTS: [&str; 8] = [
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
 ];
 
+fn closed_register_prefix(
+    function: &Function,
+    args: &[RecoveredArg],
+    address: u64,
+    callees: &dyn CalleeSource,
+    closed: &ClosedReads,
+    abi: CallConvention,
+) -> Option<usize> {
+    let regs = argument_registers(abi);
+    if args.len() > regs.len()
+        || args.iter().zip(regs).any(|(arg, reg)| {
+            arg.unknown
+                || arg.float.is_some()
+                || !matches!(arg.place, ArgPlace::Register(var) if function.var_is(var, reg))
+        })
+    {
+        return None;
+    }
+    let read = closed.of(callees, address, abi)?;
+    let prefix = read.trailing_ones() as usize;
+    if prefix >= args.len() || read >> prefix != 0 {
+        return None;
+    }
+    Some(prefix)
+}
+
+/// A PE compiler can keep an address or a loop temporary in a trailing
+/// argument register. The fast input scan can count the callee's register
+/// clearing idiom as a read. Only the complete use analysis (including
+/// forwarded values) may exclude an input, and only where the caller
+/// itself read every excluded register. Keep a nonempty contiguous prefix
+/// which is also observed by the positive read scan.
+fn pe_temporary_prefix(
+    function: &Function,
+    args: &[RecoveredArg],
+    address: u64,
+    callees: &dyn CalleeSource,
+    since: SinceHere<'_>,
+) -> Option<usize> {
+    let abi = CallConvention::MicrosoftX64;
+    let registers = argument_registers(abi);
+    if !(2..=registers.len()).contains(&args.len())
+        || args.iter().zip(registers).any(|(arg, reg)| {
+            arg.float.is_some()
+                || arg.unknown
+                || !matches!(arg.place,ArgPlace::Register(var) if function.var_is(var,reg))
+        })
+    {
+        return None;
+    }
+    let used = since.read(abi, args.len() - 1);
+    if used == 0 {
+        return None;
+    }
+    let may = callees.argument_reads_at_most(address, abi)?;
+    let prefix = may.trailing_ones() as usize;
+    if prefix == 0 || prefix >= args.len() || may >> prefix != 0 {
+        return None;
+    }
+    let removed = ((1u32 << args.len()) - 1) & !may;
+    (used & removed == removed && callees.argument_reads(address, abi)? & may == may)
+        .then_some(prefix)
+}
+
+fn confirmed_sysv_prefix(
+    function: &Function,
+    args: &[RecoveredArg],
+    address: u64,
+    callees: &dyn CalleeSource,
+    closed: &ClosedReads,
+) -> Option<usize> {
+    let abi = CallConvention::SysvAmd64;
+    let prefix = closed_register_prefix(function, args, address, callees, closed, abi)?;
+    (callees.argument_reads_at_most(address, abi)? == (1 << prefix) - 1).then_some(prefix)
+}
+
 fn describe(
     function: &Function,
     site: &CallSite,
@@ -6916,7 +7115,10 @@ fn describe(
     read_since: Option<ReadSince<'_>>,
     arm_floats: Option<&arm::ArmFloats>,
     closed: &ClosedReads,
+    profile: Option<&super::profile::SemanticProfile>,
+    format_pointers: &mut FormatPointers,
 ) -> RecoveredCall {
+    let revision_1 = profile.is_some_and(|p| p.has_revision_1());
     let import = function
         .insns
         .get(instruction as usize)
@@ -7387,6 +7589,33 @@ fn describe(
                     None => sysv_missing = true,
                 }
             }
+            // GCC can set up the *next* call's registers before this
+            // one. In a mixed integer/SSE sequence those writes can look
+            // like extra arguments (even an entire integer argument list
+            // on a function taking only XMM0). Discard a trailing guess
+            // only when two body summaries agree on an exact prefix.
+            // Never close a prototype, a variadic call, a thunk, or a
+            // call with stack arguments or unresolved inputs this way.
+            if revision_1
+                && declared_format == Some("elf")
+                && matches!(kind, CalleeKind::Symbol | CalleeKind::Address)
+                && !tail
+                && !sysv_missing
+                && registers
+                && reads.open == 0
+                && (reads.read != 0 || reads.kept)
+                && prototype.is_none()
+                && !stack.incomplete
+                && unplaced_sysv_slots == 0
+                && matches!(arity, Source::Heuristic | Source::Summary)
+                && !args.is_empty()
+                && let Some(count) =
+                    confirmed_sysv_prefix(function, &args, address, callees, closed)
+            {
+                args.truncate(count);
+                arity = Source::Summary;
+                stack.marked = args.iter().any(|arg| arg.confidence == Confidence::Low);
+            }
             let (outcome, missing) =
                 x64::callee_arguments(function, site, state, reads, callees, &mut args);
             sysv_missing |= missing;
@@ -7411,6 +7640,33 @@ fn describe(
         }
         (args, arity)
     };
+    let scalar_inputs = if profile.is_some_and(|p| p.has_revision_7())
+        && site.convention == Some(CallConvention::MicrosoftX64)
+        && kind == CalleeKind::Import
+        && prototype.is_none()
+        && fixed.is_none()
+        && arity != Source::Prototype
+        && let Some(transfer) = target
+    {
+        msvc::refine(function, site, &transfer.target, &mut args)
+    } else {
+        0
+    };
+    // A direct PE callee can use a previous call's output in place.
+    // Keep an unresolved input in its own position so it cannot hide a
+    // later argument or turn a known reader into a zero-argument call.
+    if profile.is_some_and(|p| p.has_revision_4())
+        && !tail
+        && prototype.is_none()
+        && inferred.is_none()
+        && helper.is_none()
+        && matches!(kind, CalleeKind::Address | CalleeKind::Symbol)
+        && arity != Source::Prototype
+        && super::pe_calls::reconcile(function, site, &mut args, &mut stack.unmet)
+    {
+        arity = Source::Summary;
+        stack.incomplete |= stack.unmet.is_some();
+    }
     // The valid-C layer: a call no prototype counts, for which the caller
     // set no argument register and found each one clobbered by an earlier
     // call, passes no register argument: a C compiler computes an argument
@@ -7474,6 +7730,25 @@ fn describe(
         args.truncate(usize::from(prototype.parameters) + optional);
     }
     let mut missing_arguments = false;
+    // Use the same bytes to place both the general and vector arguments.
+    let sysv_variadic =
+        stack.read_since.is_some() && site.convention == Some(CallConvention::SysvAmd64);
+    let format = prototype
+        .filter(|p| {
+            p.variadic
+                && (sysv_variadic
+                    || valid_c && arity == Source::Heuristic && site.convention.is_some())
+        })
+        .and_then(|p| {
+            let pointed = (revision_1
+                && valid_c
+                && sysv_variadic
+                && declared_format == Some("elf")
+                && arity == Source::Heuristic
+                && inferred.is_none())
+            .then_some((format_pointers, instruction));
+            CallFormat::read(function, name.as_deref(), p, &args, callees, pointed)
+        });
     // The valid-C layer: a printf- or scanf-style function whose format
     // string the call passes as a constant takes the arguments its
     // conversions consume, whatever else the caller left in the argument
@@ -7482,12 +7757,10 @@ fn describe(
         && arity == Source::Heuristic
         && let Some(prototype) = prototype.filter(|prototype| prototype.variadic)
         && let Some(convention) = site.convention
+        && let Some(format) = &format
         && let Some(count) = format_argument_count(
-            name.as_deref(),
+            format,
             prototype,
-            &args,
-            function,
-            callees,
             convention,
             arm_floats.is_some_and(arm::ArmFloats::variadic_by_position),
             stack.read_since.is_some(),
@@ -7503,10 +7776,7 @@ fn describe(
         {
             let by_position = convention == CallConvention::MicrosoftX64
                 || arm_floats.is_some_and(arm::ArmFloats::variadic_by_position);
-            if !by_position
-                || formatted(function, name.as_deref(), prototype, &args, callees)
-                    .is_some_and(|kinds| !kinds.contains(&true))
-            {
+            if !by_position || format.kinds().is_some_and(|kinds| !kinds.contains(&true)) {
                 hand_on(function, site, convention, count, calls_at, &mut args);
             }
             missing_arguments = args.len() < count;
@@ -7523,16 +7793,12 @@ fn describe(
             }
         }
     }
-    if stack.read_since.is_some()
-        && site.convention == Some(CallConvention::SysvAmd64)
-        && let Some(prototype) = prototype.filter(|prototype| prototype.variadic)
-    {
+    if sysv_variadic && let Some(prototype) = prototype.filter(|prototype| prototype.variadic) {
         x64::variadic_floats(
             function,
             site,
-            name.as_deref(),
+            format.as_ref(),
             prototype,
-            callees,
             &mut args,
             &mut missing_arguments,
         );
@@ -7614,6 +7880,60 @@ fn describe(
         };
     }
     if arity != Source::Prototype && prototype.is_none() {
+        // A value carried across several calls can still look like a
+        // trailing input. Keep the full guess unless a complete body and
+        // the table's original symbol agree on the same register prefix.
+        if revision_1
+            && valid_c
+            && !tail
+            && matches!(declared_format, Some("elf" | "macho"))
+            && kind == CalleeKind::Symbol
+            && inferred.is_none()
+            && name.as_deref().is_some_and(|n| n.contains("::"))
+            && !hide_arguments
+            && !sysv_missing
+            && !missing_arguments
+            && !stack.incomplete
+            && !stack.pair_open
+            && stack.unmet.is_none()
+            && unplaced_sysv_slots == 0
+            && args.len() > 1
+            && matches!(arity, Source::Heuristic | Source::Summary)
+            && let Target::Direct { address } = site.target
+            && let Some(abi @ (CallConvention::SysvAmd64 | CallConvention::Aapcs64)) =
+                site.convention
+            && let allowed @ 1.. = closed.itanium_counts(callees, address)
+            && let Some(n) = closed_register_prefix(function, &args, address, callees, closed, abi)
+            && allowed & (1 << n) != 0
+        {
+            args.truncate(n);
+            arity = Source::Summary;
+            inferred_arity = true;
+            stack.marked = args.iter().any(|arg| arg.confidence == Confidence::Low);
+        }
+        if profile.is_some_and(|p| p.has_revision_3())
+            && valid_c
+            && !tail
+            && declared_format == Some("pe")
+            && site.convention == Some(CallConvention::MicrosoftX64)
+            && kind == CalleeKind::Address
+            && inferred.is_none()
+            && !hide_arguments
+            && !missing_arguments
+            && !stack.incomplete
+            && !stack.pair_open
+            && !stack.slot_open
+            && stack.unmet.is_none()
+            && matches!(arity, Source::Heuristic | Source::Summary)
+            && let Target::Direct { address } = site.target
+            && let Some(since) = stack.read_since
+            && let Some(n) = pe_temporary_prefix(function, &args, address, callees, since)
+        {
+            args.truncate(n);
+            arity = Source::Summary;
+            inferred_arity = true;
+            stack.marked = args.iter().any(|arg| arg.confidence == Confidence::Low);
+        }
         stack.marked |= arm::mark_unused(function, site, callees, &stack, &mut args);
     }
     let show_objc_receiver = hide_arguments
@@ -7685,7 +8005,7 @@ fn describe(
     // Under a declaration the text shows the register it names.
     let float_withheld = match fixed {
         Some(_) => 0,
-        None => ambiguous_floats(function, site, &args),
+        None => ambiguous_floats(function, site, &args) & !scalar_inputs,
     };
     RecoveredCall {
         float_withheld,
@@ -7848,36 +8168,25 @@ fn format_family(name: &str) -> Option<FormatFamily> {
 /// count does not follow (`%n$` positions). With `whole_words` (the 0.2.5
 /// outputs) also when it takes an argument of more than one word
 /// ([`takes_two_words`]).
-#[allow(clippy::too_many_arguments)]
 fn format_argument_count(
-    name: Option<&str>,
+    format: &CallFormat,
     prototype: Prototype,
-    args: &[RecoveredArg],
-    function: &Function,
-    callees: &dyn CalleeSource,
     convention: CallConvention,
     by_position: bool,
     whole_words: bool,
 ) -> Option<usize> {
-    let family = format_family(name?)?;
+    let family = format.family;
     let fixed = usize::from(prototype.parameters);
-    let format = args.get(fixed.checked_sub(1)?)?;
-    let Op::Const(constant) = function.value(format.value).op else {
-        return None;
-    };
-    let (text, wide) = callees.string_at(u64::try_from(constant.get()).ok()?)?;
-    if wide {
-        return None;
-    }
+    let text = format.text.as_str();
     let separate_floats = !by_position
         && matches!(
             convention,
             CallConvention::SysvAmd64 | CallConvention::Aapcs64
         );
-    let (integers, floats) = format_conversions(&text, family)?;
+    let (integers, floats) = format_conversions(text, family)?;
     if whole_words
         && family == FormatFamily::Printf
-        && takes_two_words(&text, floats, stack_argument_slot_bytes(convention))
+        && takes_two_words(text, floats, stack_argument_slot_bytes(convention))
     {
         return None;
     }
@@ -7933,30 +8242,7 @@ enum FormatArgument {
     LongDouble,
 }
 
-/// The variable arguments of a printf-style call, by its constant format
-/// string; `None` when it is not known.
-fn format_arguments(
-    function: &Function,
-    name: Option<&str>,
-    prototype: Prototype,
-    args: &[RecoveredArg],
-    callees: &dyn CalleeSource,
-) -> Option<Vec<FormatArgument>> {
-    let family = format_family(name?)?;
-    let format = args.get(usize::from(prototype.parameters).checked_sub(1)?)?;
-    let Op::Const(constant) = function.value(format.value).op else {
-        return None;
-    };
-    let (text, wide) = callees.string_at(u64::try_from(constant.get()).ok()?)?;
-    if wide {
-        return None;
-    }
-    let mut arguments = Vec::new();
-    each_conversion(&text, family, |argument| arguments.push(argument))?;
-    Some(arguments)
-}
-
-/// [`format_arguments`], whether each is a floating-point one; `None` also
+/// Whether each variable argument is a floating-point one; `None` also
 /// when one is a `long double`, which takes no register or stack slot like
 /// the others.
 fn formatted(
@@ -7966,14 +8252,7 @@ fn formatted(
     args: &[RecoveredArg],
     callees: &dyn CalleeSource,
 ) -> Option<Vec<bool>> {
-    format_arguments(function, name, prototype, args, callees)?
-        .into_iter()
-        .map(|argument| match argument {
-            FormatArgument::Integer => Some(false),
-            FormatArgument::Double => Some(true),
-            FormatArgument::LongDouble => None,
-        })
-        .collect()
+    CallFormat::read(function, name, prototype, args, callees, None)?.kinds()
 }
 
 /// Add the floating-point arguments of a printf-style call, which travel in
@@ -8566,6 +8845,90 @@ fn objc_send_selector(
     callees.objc_selector(loaded_slot(function, selector.value)?)
 }
 
+/// An ld64 selector stub itself supplies the second ABI register. A
+/// linear argument scan would either stop at this gap or show the
+/// caller's incoming _cmd. Only the selector table proves this contract.
+/// Keep each real register as the argument location, and make no claim
+/// about arguments after a missing, forwarded or floating-point slot.
+fn objc_stub_inputs(
+    function: &Function,
+    site: &CallSite,
+    callees: &dyn CalleeSource,
+    call: &mut RecoveredCall,
+) {
+    let Some(name) = call
+        .name
+        .as_deref()
+        .filter(|name| name.starts_with("objc_msgSend_"))
+    else {
+        return;
+    };
+    let Target::Direct { address } = site.target else {
+        return;
+    };
+    if call.target != Some(address)
+        || call.arity == Source::Prototype
+        || call.signature_evidence.is_some()
+        || matches!(
+            name,
+            "objc_msgSend_fpret" | "objc_msgSend_fp2ret" | "objc_msgSend_stret"
+        )
+        || call.args.iter().any(|arg| arg.float.is_some())
+    {
+        return;
+    }
+    let roots: &[&str] = match site.convention {
+        Some(CallConvention::Aapcs64) => &["x0", "x2", "x3", "x4", "x5", "x6", "x7"],
+        Some(CallConvention::SysvAmd64) => &["rdi", "rdx", "rcx", "r8", "r9"],
+        _ => return,
+    };
+    let Some(selector) = callees
+        .objc_selector(address)
+        .filter(|selector| !selector.is_empty())
+    else {
+        return;
+    };
+    let explicit = selector.bytes().filter(|byte| *byte == b':').count();
+    let mut args = Vec::new();
+    for (index, &root) in roots.iter().take(1 + explicit).enumerate() {
+        let Some(var) = register(function, root) else {
+            break;
+        };
+        let Some(arg) = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(var))
+        else {
+            break;
+        };
+        match held(function, arg) {
+            Held::Set => {}
+            Held::Entry if index == 0 => {} // self may be forwarded unchanged
+            _ => break,
+        }
+        args.push(RecoveredArg {
+            unknown: false,
+            place: ArgPlace::Register(var),
+            float: None,
+            value: arg.value,
+            confidence: Confidence::Medium,
+        });
+    }
+    // The list belongs to the named stub. Unlike objc_msgSend itself
+    // there is no selector parameter in the displayed list. Refresh all
+    // annotations indexed by argument position before publishing it.
+    call.show_objc_receiver = !args.is_empty();
+    call.incomplete_arguments = args.len() < 1 + explicit;
+    call.hide_arguments = false;
+    call.arity = Source::Heuristic;
+    call.inferred_arity = true;
+    call.marked = false;
+    call.narrowed.clear();
+    (call.arg_strings, call.arg_symbols) = constant_arguments(&args, function, callees, &None);
+    call.arg_classes = objc_class_arguments(Some(name), &args, function, callees);
+    call.args = args;
+}
+
 /// Decide how every call of a simplified function is shown.
 pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
     recover_with_objc_arc(
@@ -8587,7 +8950,8 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         None,
         None,
-        &BTreeSet::new(),
+        None,
+        None,
     )
 }
 
@@ -8599,7 +8963,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
 /// the profile has the 0.2.5 outputs, under which a RISC-V call through an
 /// import slot has the import's name ([`without_jump_mask`]). `read_since`:
 /// [`ReadSince`] in the lifted code of the function, under the same
-/// outputs. `uncounted`: `xmm_results::Sites::uncounted`.
+/// outputs. `evidence` contains the per-call argument observations from SSA construction.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn recover_with_objc_arc(
     function: &Function,
@@ -8620,8 +8984,10 @@ pub(super) fn recover_with_objc_arc(
     riscv_slots: bool,
     read_since: Option<ReadSince<'_>>,
     arm_floats: Option<&arm::ArmFloats>,
-    uncounted: &BTreeSet<u64>,
+    evidence: Option<&super::xmm_results::Sites>,
+    profile: Option<&super::profile::SemanticProfile>,
 ) -> CallTable {
+    let revision_1 = profile.is_some_and(|p| p.has_revision_1());
     let mut table = CallTable {
         counts_each_argument: riscv_slots,
         ..CallTable::default()
@@ -8706,8 +9072,20 @@ pub(super) fn recover_with_objc_arc(
             read_since,
             arm_floats,
             &closed,
+            profile,
+            &mut table.format_pointers,
         );
         let mut call = call;
+        let address = function.insns.get(instruction as usize).map(|i| i.address);
+        if let Some(&mask) = address.and_then(|ip| evidence?.pe_reads.get(&ip)) {
+            super::pe_calls::mark_unused(function, &mut call, mask);
+        }
+        if let Some(&mask) = address.and_then(|ip| evidence?.pe_saved_vectors.get(&ip)) {
+            msvc::append_saved(function, site, &mut call, mask);
+        }
+        if revision_1 && declared_format == Some("macho") {
+            objc_stub_inputs(function, site, callees, &mut call);
+        }
         // How many floating-point arguments a variadic function gets is not
         // known, and no format says it. `scanf` takes pointers only, and so
         // does a function whose one optional argument is documented.
@@ -8716,10 +9094,7 @@ pub(super) fn recover_with_objc_arc(
             && call.name.as_deref().is_none_or(|name| {
                 variadic_cap(name).is_none() && format_family(name) != Some(FormatFamily::Scanf)
             })
-            && function
-                .insns
-                .get(instruction as usize)
-                .is_some_and(|insn| uncounted.contains(&insn.address));
+            && address.is_some_and(|ip| evidence.is_some_and(|s| s.uncounted.contains(&ip)));
         let index = table.calls.len() as u32;
         match value {
             Some(id) => table.by_value.insert(id, index),

@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use serde_json::{Value, json};
 
-use super::{cli, model::Format, *};
+use super::{model::Format, *};
 use crate::{
     annotations::{self, Edit, WriteOptions},
     onecall::Session,
@@ -886,7 +886,7 @@ fn seed(root: &Path, binary_id: &str) {
 
 fn export_text(root: &Path, binary_id: &str, format: Format) -> (Value, String) {
     with_session(root, binary_id, |session| {
-        cli::render(session, format, "ZwordAnnotations").unwrap()
+        super::render(session, format, "ZwordAnnotations").unwrap()
     })
 }
 
@@ -1227,17 +1227,17 @@ fn script_exports_carry_every_entry_and_check_the_input() {
     assert!(java.contains("C\\t400100\\tline one\\\\nline two, with \\\"quotes\\\"\\\\ttab\\n"));
     assert!(java.contains("\\u00fc"), "non-ASCII is escaped");
     // Paging cuts at line ends and joins back to the whole.
-    let (first, next) = cli::page(&java, 0, 200).unwrap();
+    let (first, next) = super::page(&java, 0, 200).unwrap();
     assert!(first.ends_with('\n') && next.is_some());
     let mut joined = first.to_owned();
     let mut offset = next;
     while let Some(at) = offset {
-        let (page, next) = cli::page(&java, at, 200).unwrap();
+        let (page, next) = super::page(&java, at, 200).unwrap();
         joined.push_str(page);
         offset = next;
     }
     assert_eq!(joined, java);
-    assert!(cli::page(&java, java.len() + 1, 200).is_err());
+    assert!(super::page(&java, java.len() + 1, 200).is_err());
 }
 
 #[test]

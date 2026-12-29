@@ -67,8 +67,8 @@ use crate::ssa::Variable;
 const MAX_CHAIN: usize = 16;
 
 /// What an address is made of: a base plus a constant byte offset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Base {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Base {
     /// A constant address.
     Absolute,
     Value(ValueId),
@@ -89,7 +89,7 @@ fn constant(function: &Function, id: ValueId) -> Option<i128> {
 }
 
 /// `addr` as a base and an offset.
-fn split(function: &Function, mut addr: ValueId) -> Option<(Base, i128)> {
+pub(super) fn split(function: &Function, mut addr: ValueId) -> Option<(Base, i128)> {
     let mut offset: i128 = 0;
     for _ in 0..MAX_CHAIN {
         let value = function.values.get(addr as usize)?;
@@ -118,6 +118,18 @@ fn split(function: &Function, mut addr: ValueId) -> Option<(Base, i128)> {
         }
     }
     None
+}
+
+/// A byte distance proved by the same base and constant offsets. Limit the
+/// difference to signed 32 bits so a wrapping address cannot appear to be
+/// a separate field a whole address space away.
+pub(super) fn field_distance(function: &Function, first: ValueId, second: ValueId) -> Option<i32> {
+    if function.value(first).bits != 64 || function.value(second).bits != 64 {
+        return None;
+    }
+    let (a, x) = split(function, first)?;
+    let (b, y) = split(function, second)?;
+    (a == b).then(|| i32::try_from(y - x).ok()).flatten()
 }
 
 /// The address and width in bytes of a plain load or store.
@@ -342,7 +354,7 @@ impl Aliasing {
         }
     }
 
-    fn is_rmw(&self, id: ValueId) -> bool {
+    pub(super) fn is_rmw(&self, id: ValueId) -> bool {
         self.rmw.get(id as usize).copied().unwrap_or(true)
     }
 
@@ -380,6 +392,69 @@ impl Aliasing {
         store: ValueId,
         load: ValueId,
     ) -> bool {
+        self.misses(function, store, load, false)
+    }
+
+    /// Entry-block loads preceding every possible publication of a frame
+    /// pointer. Stop at calls, opaque effects, or a stack-derived store.
+    /// No incoming edge may carry a previous iteration's memory.
+    pub(crate) fn unpublished_loads(&self, f: &Function) -> std::collections::BTreeSet<ValueId> {
+        let mut loads = std::collections::BTreeSet::new();
+        let Some(block) = f.blocks.first() else {
+            return loads;
+        };
+        if !self.home
+            || self.sp.is_none()
+            || !self.indexes_reach_frame
+            || f.device_memory
+            || block.start != f.entry
+            || !block.preds.is_empty()
+            || !block.phis.is_empty()
+        {
+            return loads;
+        }
+        for &id in block.body.iter().take(256) {
+            if f.memory_order(id).is_some() || f.fence(id).is_some() || self.is_rmw(id) {
+                break;
+            }
+            match f.value(id).op {
+                Op::Call(_) | Op::CallResult { .. } | Op::Intrinsic { .. } | Op::Unknown { .. } => {
+                    break;
+                }
+                Op::Store { v, .. }
+                    if f.value(v).tainted
+                        || self.derived.get(v as usize) != Some(&Derivation::None) =>
+                {
+                    break;
+                }
+                Op::Load { .. } => {
+                    loads.insert(id);
+                }
+                _ => {}
+            }
+        }
+        loads
+    }
+
+    /// A future escape cannot make two earlier accesses overlap. Still
+    /// require one frame access and one address independent of the stack.
+    pub(crate) fn entry_frame_misses(
+        &self,
+        f: &Function,
+        store: ValueId,
+        load: ValueId,
+        unpublished: &std::collections::BTreeSet<ValueId>,
+    ) -> bool {
+        unpublished.contains(&load) && self.misses(f, store, load, true)
+    }
+
+    fn misses(
+        &self,
+        function: &Function,
+        store: ValueId,
+        load: ValueId,
+        before_escape: bool,
+    ) -> bool {
         if !matches!(function.value(store).op, Op::Store { .. }) {
             return function.fence(store).is_some() && self.private_stack_access(function, load);
         }
@@ -404,11 +479,20 @@ impl Aliasing {
         if bits != function.value(store_addr).bits || !matches!(bits, 32 | 64) {
             return false;
         }
-        let private = || self.private_frame(load_base, load_at, load_bytes);
+        let frame = |base, at: i128, bytes: i128| {
+            self.private_frame(base, at, bytes)
+                || before_escape
+                    && matches!(base,Base::Entry(var) if Some(var)==self.sp)
+                    && (at + bytes <= 0 || self.home && at >= 8 && at + bytes <= 0x28)
+        };
+        let private = || frame(load_base, load_at, load_bytes);
         if function.store_may_start_transfer(store, load, &private) {
             return false;
         }
         if load_base == store_base {
+            if before_escape {
+                return false;
+            }
             // Addresses wrap at their width: the store starts `gap` bytes
             // after the load, counted round the address space.
             let modulus = 1i128 << bits;
@@ -420,7 +504,7 @@ impl Aliasing {
         // Not the stack pointer plus a constant, nor anything else computed
         // from it that may reach below an escaped frame address.
         let unrelated = |base: Base| !self.may_be_stack(base);
-        (self.private_frame(store_base, store_at, store_bytes) && unrelated(load_base))
+        (frame(store_base, store_at, store_bytes) && unrelated(load_base))
             || (private() && unrelated(store_base))
     }
 }

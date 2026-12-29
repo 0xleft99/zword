@@ -16,7 +16,9 @@ use crate::pe_metadata::{PeImportIndex, PeImportTable};
 
 mod c_scope_dispatcher;
 mod fh3;
+mod fh3_handler;
 mod fh4;
+pub(crate) use fh4::parse_checked as check_fh4_records;
 mod fh4_catch;
 mod fh4_handler;
 mod gs_check;
@@ -180,7 +182,41 @@ pub(super) fn scope_table_by_kind_with_rethrows(
     if image.info.format != "pe" || image.info.architecture != "x86_64" {
         return Ok(OwnerEvidence::Absent);
     }
-    match kind_index(image, rule) {
+    indexed_owner(image, entry, prove_rethrows, kind_index(image, rule))
+}
+
+pub(super) fn local_fh3_scopes(
+    image: &Image,
+    entry: u64,
+    prove_rethrows: bool,
+) -> Result<OwnerEvidence, String> {
+    if image.info.format != "pe" || image.info.architecture != "x86_64" {
+        return Ok(OwnerEvidence::Absent);
+    }
+    indexed_owner(image, entry, prove_rethrows, local_fh3_index(image))
+}
+
+fn local_fh3_index(image: &Image) -> &Result<KindIndex, &'static str> {
+    image
+        .function_evidence
+        .pe_x64_handler_kinds_local_fh3
+        .get_or_init(|| kinds::build(image, UnwindRule::ANY_SIZE, true))
+}
+
+pub(super) fn fh3_peer(image: &Image, entry: u64) -> Option<(u64, [ScopeEvidence; 2])> {
+    if image.info.format != "pe" || image.info.architecture != "x86_64" {
+        return None;
+    }
+    kinds::fh3_peer(image, local_fh3_index(image).as_ref().ok()?, entry)
+}
+
+fn indexed_owner(
+    image: &Image,
+    entry: u64,
+    prove_rethrows: bool,
+    index: &Result<KindIndex, &'static str>,
+) -> Result<OwnerEvidence, String> {
+    match index {
         Ok(index) => kinds::owner_table(image, index, entry, prove_rethrows),
         Err(reason) => Err(format!(
             "the exception directory is not indexed ({reason}), so this function's language handler, if it has one, is not read"
@@ -233,7 +269,7 @@ fn kind_index(image: &Image, rule: UnwindRule) -> &Result<KindIndex, &'static st
         (false, true) => &evidence.pe_x64_handler_kinds_unwind_in_code,
         (false, false) => &evidence.pe_x64_handler_kinds,
     };
-    cache.get_or_init(|| kinds::build(image, rule))
+    cache.get_or_init(|| kinds::build(image, rule, false))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -518,6 +518,7 @@ fn session(ctx: &Ctx, bytes: &[u8]) -> Result<(), String> {
             types::debug::load_debug_info(
                 session,
                 &types::debug::Load {
+                    again: None,
                     path: None,
                     force: true,
                     replace: false,
@@ -750,6 +751,7 @@ fn debuginfo(ctx: &Ctx, bytes: &[u8]) -> Result<(), String> {
             types::debug::load_debug_info(
                 session,
                 &types::debug::Load {
+                    again: None,
                     path: Some(debug_file.clone()),
                     force: true,
                     replace: true,
@@ -1139,6 +1141,7 @@ fn types_debug_elf(ctx: &Ctx, bytes: &[u8]) -> Result<(), String> {
             types::debug::load_debug_info(
                 session,
                 &types::debug::Load {
+                    again: None,
                     path: None,
                     force: true,
                     replace: true,

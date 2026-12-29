@@ -318,6 +318,7 @@ pub(crate) fn declared_sites(
                 ControlTarget::Indirect {
                     value: IrValue::Read { location },
                 } => match location.as_ref() {
+                    Location::ComputedByte { .. } => None,
                     Location::Register { slice } => {
                         register = Some(slice.root.as_str());
                         None
@@ -704,9 +705,8 @@ fn vector_argument(
 pub(super) fn variadic_floats(
     function: &Function,
     site: &CallSite,
-    name: Option<&str>,
+    format: Option<&CallFormat>,
     prototype: Prototype,
-    callees: &dyn CalleeSource,
     args: &mut Vec<RecoveredArg>,
     incomplete: &mut bool,
 ) {
@@ -721,13 +721,16 @@ pub(super) fn variadic_floats(
         })
         .collect();
     let fixed = usize::from(prototype.parameters);
-    let format = format_arguments(function, name, prototype, args, callees);
-    // A `long double` travels in two stack slots, which nothing here finds.
-    if format.is_some_and(|format| format.contains(&FormatArgument::LongDouble)) {
-        *incomplete = true;
-        return;
-    }
-    let kinds = formatted(function, name, prototype, args, callees);
+    let kinds = if let Some(args) = format.and_then(CallFormat::arguments) {
+        // A `long double` travels in two stack slots, which nothing here finds.
+        let Some(kinds) = CallFormat::register_kinds(args) else {
+            *incomplete = true;
+            return;
+        };
+        Some(kinds)
+    } else {
+        None
+    };
     let taken = kinds.as_ref().map_or(counted.len(), |kinds| {
         kinds.iter().filter(|float| **float).count()
     });

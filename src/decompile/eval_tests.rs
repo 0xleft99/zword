@@ -1800,6 +1800,9 @@ fn run_program(mut program: Vec<(LiftStatus, Vec<Effect>)>) -> IrTrace {
     run_ir(&ir, 3, 64).unwrap()
 }
 
+#[path = "eval_tests/retro.rs"]
+mod retro;
+
 fn flags_of(trace: &IrTrace) -> FlagsValue {
     let V::Flags(flags) = trace.machine.variable(&Variable::Flags) else {
         panic!("flags are a flag tuple");
@@ -1872,6 +1875,235 @@ fn implicit_operands_of_32_bit_code_are_its_own_registers() {
         let kept = |root| got(root) == Some(initial_register(3, root));
         assert!(kept("rax") && kept("rdx"));
     }
+}
+
+#[test]
+fn dos_word_math_reads_both_halves_and_traps_before_writeback() {
+    use crate::dos::Arithmetic::*;
+    let eval = |op, bits, ax, dx, bx| {
+        run_program(vec![
+            set("AX", ax),
+            set("DX", dx),
+            set("BX", bx),
+            exact(vec![Effect::X86WordArithmetic {
+                op,
+                operand: read(register("BX", 0, bits as u8)),
+                bits,
+            }]),
+        ])
+    };
+    for (op, bits, ax, dx, bx, expected) in [
+        (Mul, 16, 0xffff, 9, 2, (0xfffe, 1)),
+        (Imul, 16, 0xffff, 9, 2, (0xfffe, 0xffff)),
+        (Mul, 8, 0x4cff, 9, 2, (0x1fe, 9)),
+        (Imul, 8, 0x4cff, 9, 2, (0xfffe, 9)),
+        (Div, 16, 0, 1, 3, (0x5555, 1)),
+        (Idiv, 16, 0xfff9, 0xffff, 2, (0xfffd, 0xffff)),
+        (Div, 8, 11, 9, 3, (0x0203, 9)),
+        (Idiv, 8, 0xfff9, 9, 0xfe, (0xff03, 9)),
+    ] {
+        let trace = eval(op, bits, ax, dx, bx);
+        let get = |r| trace.machine.register(r).unwrap();
+        assert_eq!((get("AX"), get("DX")), expected, "{op:?} {bits}");
+    }
+    for (op, bits, ax, dx, bx) in [
+        (Div, 16, 7, 0, 0),
+        (Div, 16, 0, 1, 1),
+        (Div, 8, 256, 0, 1),
+        (Idiv, 16, 0x8000, 0xffff, 0xffff),
+        (Idiv, 8, 0x80, 0, 1),
+    ] {
+        let trace = eval(op, bits, ax, dx, bx);
+        assert_eq!(trace.exit, Exit::Stop(StopReason::Fault));
+        assert_eq!(trace.machine.register("AX"), Some(u128::from(ax)));
+        assert_eq!(trace.machine.register("DX"), Some(u128::from(dx)));
+    }
+}
+
+#[test]
+fn dos_popf_reads_ss_and_sets_direction_without_a_device() {
+    let system = |op| {
+        (
+            LiftStatus::Partial,
+            vec![Effect::X86System {
+                op: X86SystemOp::DosMachine(op),
+            }],
+        )
+    };
+    let trace = run_program(vec![
+        set("SS", 0x200),
+        set("SP", 0xfffe),
+        exact(vec![write(
+            absolute(0x11ffe, 16),
+            constant(0x0c41, 16),
+            false,
+        )]),
+        system(crate::dos::MachineOp::Popf),
+    ]);
+    assert_eq!(trace.machine.register("SP"), Some(0));
+    assert_eq!(trace.machine.direction, Some(1));
+    assert_eq!(flags_of(&trace), x86([T, F, F, T, F, T]));
+    let saved = run_program(vec![
+        set("SS", 0x200),
+        set("SP", 0),
+        system(crate::dos::MachineOp::Pushf),
+    ]);
+    assert_eq!(saved.machine.register("SP"), Some(0xfffe));
+    assert_eq!(saved.machine.load(0x11ffe, 16), None);
+}
+
+#[test]
+fn dos_dynamic_segment_bases_alias_after_word_offset_wrap() {
+    let cell = |seg: &str, delta: i64| Location::Memory {
+        address: EffectiveAddress::from(EffectiveAddressParts {
+            segment: Some(seg.into()),
+            linear_bits: Some(32),
+            address_bits: 16,
+            base: Some(slice("BX", 0, 16)),
+            index: None,
+            index_signed: false,
+            scale: 1,
+            displacement: delta,
+            absolute: None,
+        }),
+        bits: 16,
+    };
+    let trace = run_program(vec![
+        set("BX", 0xfffc),
+        set("DS", 0x120),
+        set("SS", 0x121),
+        exact(vec![write(cell("DS", 20), constant(0x1234, 16), false)]), // 120:10
+        exact(vec![write(
+            register("CX", 0, 16),
+            read(cell("SS", 4)),
+            false,
+        )]), // 121:0
+        set("DS", 0x130),
+        exact(vec![write(cell("DS", 20), constant(0xbeef, 16), false)]),
+        set("DS", 0x120),
+        set("SI", 16),
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Direction,
+            update: X86BitUpdate::Reset,
+        }]),
+        exact(vec![Effect::X86WordString {
+            op: crate::ir::X86StringOp::Load,
+            element_bits: 16,
+            repeat: crate::ir::X86Repeat::None,
+            source_segment: crate::ir::X86WordSegment::Ds,
+        }]),
+    ]);
+    assert_eq!(trace.machine.register("CX"), Some(0x1234));
+    assert_eq!(trace.machine.load(0x1210, 16), Some(0x1234));
+    assert_eq!(trace.machine.load(0x1310, 16), Some(0xbeef));
+    assert_eq!(trace.machine.register("AX"), Some(0x1234));
+    assert_eq!(trace.machine.register("SI"), Some(18));
+}
+
+#[test]
+fn dos_string_source_override_reads_the_selected_segment_and_wraps_si() {
+    use crate::ir::{X86Repeat, X86StringOp, X86WordSegment};
+    for segment in [
+        X86WordSegment::Cs,
+        X86WordSegment::Ss,
+        X86WordSegment::Es,
+        X86WordSegment::Ds,
+    ] {
+        let string = |op| {
+            exact(vec![Effect::X86WordString {
+                op,
+                element_bits: 8,
+                repeat: if op == X86StringOp::Compare {
+                    X86Repeat::WhileEqual
+                } else {
+                    X86Repeat::Count
+                },
+                source_segment: segment,
+            }])
+        };
+        let trace = run_program(vec![
+            exact(vec![Effect::X86FlagUpdate {
+                flag: X86Flag::Direction,
+                update: X86BitUpdate::Reset,
+            }]),
+            set("ES", 0x350),
+            set("DS", 0x440),
+            set(segment.root(), 0x120),
+            exact(vec![write(absolute(0x111ff, 8), constant(0x51, 8), false)]),
+            exact(vec![write(absolute(0x1200, 8), constant(0x42, 8), false)]),
+            set("SI", 0xffff),
+            set("DI", 0x40),
+            set("CX", 2),
+            string(X86StringOp::Move),
+            set("SI", 0xffff),
+            set("DI", 0x40),
+            set("CX", 2),
+            string(X86StringOp::Compare),
+        ]);
+        let dest = if segment == X86WordSegment::Es {
+            0x1240
+        } else {
+            0x3540
+        };
+        assert_eq!(trace.machine.load(dest, 16), Some(0x4251));
+        assert_eq!(trace.machine.register("SI"), Some(1));
+        assert_eq!(trace.machine.register("DI"), Some(0x42));
+        assert_eq!(trace.machine.register("CX"), Some(0));
+        assert_eq!(flags_of(&trace).zf, Some(true));
+    }
+}
+
+#[test]
+fn dos_word_rep_uses_ds_es_wraps_index_and_stops_at_match() {
+    use crate::ir::{X86Repeat, X86StringOp};
+    let op = |op, repeat| {
+        exact(vec![Effect::X86WordString {
+            op,
+            element_bits: 8,
+            repeat,
+            source_segment: crate::ir::X86WordSegment::Ds,
+        }])
+    };
+    let dir = |update| {
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Direction,
+            update,
+        }])
+    };
+    let trace = run_program(vec![
+        dir(X86BitUpdate::Reset),
+        set("ES", 0x120),
+        set("DI", 0xffff),
+        set("CX", 2),
+        set("AX", 0x7b),
+        op(X86StringOp::Store, X86Repeat::Count),
+        dir(X86BitUpdate::Set),
+        set("DS", 0x120),
+        set("SI", 0),
+        set("ES", 0x350),
+        set("DI", 2),
+        set("CX", 2),
+        op(X86StringOp::Move, X86Repeat::Count),
+        set("DI", 2),
+        set("CX", 5),
+        op(X86StringOp::Scan, X86Repeat::WhileNotEqual),
+    ]);
+    assert_eq!(trace.machine.load(0x111ff, 8), Some(0x7b));
+    assert_eq!(trace.machine.load(0x1200, 8), Some(0x7b));
+    assert_eq!(trace.machine.load(0x3501, 16), Some(0x7b7b));
+    assert_eq!(trace.machine.register("SI"), Some(0xfffe));
+    assert_eq!(trace.machine.register("DI"), Some(1));
+    assert_eq!(trace.machine.register("CX"), Some(4));
+    assert_eq!(flags_of(&trace).zf, Some(true));
+    let zero = run_program(vec![
+        set("DS", 0xffff),
+        set("SI", 0xffff),
+        set("AX", 0xbeef),
+        set("CX", 0),
+        op(X86StringOp::Load, X86Repeat::Count),
+    ]);
+    assert_eq!(zero.machine.register("AX"), Some(0xbeef));
+    assert_eq!(zero.machine.register("SI"), Some(0xffff));
 }
 
 #[test]
@@ -2661,5 +2893,36 @@ fn conditional_compare_flags_refine_the_ir() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn x86_float_checks_flags_control_and_unknown_status() {
+    use crate::ir::X86FloatOp::*;
+    let cmp = exact(vec![Effect::X86Float {
+        op: CompareUnordered,
+        bits: 64,
+        integer_bits: None,
+        register: slice("xmm0", 0, 128),
+        source: read(register("xmm1", 0, 64)),
+    }]);
+    for (a, b, flags) in [
+        (1.0f64, 2.0f64, [T, F, F, F, F, F]),
+        (1.0, -1.0, [F, F, F, F, F, F]),
+        (-0.0, 0.0, [F, F, F, T, F, F]),
+        (0.0, f64::NAN, [T, T, F, T, F, F]),
+    ] {
+        let trace = run_program(vec![
+            set("xmm0", a.to_bits()),
+            set("xmm1", b.to_bits()),
+            cmp.clone(),
+        ]);
+        assert_eq!(flags_of(&trace), x86(flags));
+        assert_eq!(trace.machine.register("mxcsr"), Some(0x1f80));
+        assert_eq!(trace.machine.register("mxcsr_status"), None);
+    }
+    for mode in [0x1f80 | 0x40, 0x1f80 | 0x8000, 0x1f80 | 0x2000, 0] {
+        let program = straight_line(vec![set("mxcsr", mode), cmp.clone()]);
+        assert!(matches!(run_ir(&program,1,16),Err(Unmodeled(why)) if why.contains("MXCSR")));
     }
 }

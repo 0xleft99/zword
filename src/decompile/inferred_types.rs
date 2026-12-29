@@ -52,6 +52,7 @@ use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId, VarId};
 use crate::ir::BinaryOp;
 pub use argument_slots::{ArgumentInputs, ArgumentSlot};
 pub use frame::{FrameInputs, Named, Place};
+pub use pointer_views::{FieldView, PointerView};
 pub use propagated::{
     CODE_POINTER_TYPE, PropagateInputs, STRING_TYPE, function_designator, is_string_constant,
     string_choice,
@@ -132,6 +133,13 @@ pub enum Step {
     Index(ValueId),
 }
 
+/// A frame object fully covered by consecutive equal-width accesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameArray {
+    pub bits: u16,
+    pub count: usize,
+}
+
 /// What the layer infers for one function's tree.
 #[derive(Debug, Clone, Default)]
 pub struct Inferred {
@@ -139,6 +147,14 @@ pub struct Inferred {
     pub vars: Vec<Option<Decl>>,
     /// The inferred declaration of each parameter, by its register.
     pub params: IdMap<VarId, Decl>,
+    /// Parameter qualifiers and a second level of indirection established by all uses.
+    pub pointer_views: IdMap<VarId, PointerView>,
+    /// Loop-local pointers that only read the same elements as their input.
+    pub read_only_cursors: IdMap<VarIx, u16>,
+    /// Additional evidence about structure fields by (layout, offset).
+    pub field_views: std::collections::BTreeMap<(usize, u64), FieldView>,
+    /// Pointers loaded through a parameter with an indirect view, by load.
+    pub indirect_loads: IdMap<ValueId, (VarId, u16)>,
     /// Only these functions need to check for stores to a char **.
     pub string_slots: bool,
     /// Arithmetic on a typed pointer, printed in its elements: the value,
@@ -197,6 +213,9 @@ pub struct Inferred {
     /// The use-types layer: the frame objects of several fields
     /// (`frame::frame_object`), by slot, with their structure.
     pub objects: HashMap<usize, usize>,
+    /// The other frame objects, by slot. Their element type and extent
+    /// suffice, even when the object has too many fields for a structure.
+    pub frame_arrays: std::collections::BTreeMap<usize, FrameArray>,
     /// The address values of their field accesses: the slot and the
     /// field's offset in the object.
     pub object_at: HashMap<ValueId, (usize, u64)>,
@@ -373,7 +392,84 @@ pub fn infer(
     spill_widths: bool,
     call_width: Option<&dyn Fn(VarId) -> Option<(u16, u16, bool)>>,
     arguments: Option<ArgumentInputs>,
+    arithmetic_widths: bool,
 ) -> Inferred {
+    infer_with_views(
+        function,
+        calls,
+        tree,
+        typed,
+        typed_param,
+        ViewInputs {
+            pointers,
+            frame,
+            exact,
+            structs,
+            propagate,
+            arrays,
+            casts,
+            uses,
+            library_pointer,
+            prototype_widths,
+            byte_runs,
+            spill_widths,
+            call_width,
+            arguments,
+            arithmetic_widths,
+            pointer_views: false,
+        },
+    )
+}
+
+type CallWidth<'a> = dyn Fn(VarId) -> Option<(u16, u16, bool)> + 'a;
+
+/// Options from the selected output profile and the active call model.
+/// Keep the public compatibility entry point separate from new refinements.
+pub(super) struct ViewInputs<'a> {
+    pub(super) pointers: bool,
+    pub(super) frame: Option<FrameInputs<'a>>,
+    pub(super) exact: bool,
+    pub(super) structs: Option<u64>,
+    pub(super) propagate: Option<PropagateInputs<'a>>,
+    pub(super) arrays: bool,
+    pub(super) casts: bool,
+    pub(super) uses: bool,
+    pub(super) library_pointer: Option<&'a dyn Fn(ValueId) -> bool>,
+    pub(super) prototype_widths: Option<&'a super::library_types::Rendered<'a>>,
+    pub(super) byte_runs: bool,
+    pub(super) spill_widths: bool,
+    pub(super) call_width: Option<&'a CallWidth<'a>>,
+    pub(super) arguments: Option<ArgumentInputs>,
+    pub(super) arithmetic_widths: bool,
+    pub(super) pointer_views: bool,
+}
+
+pub(super) fn infer_with_views(
+    function: &Function,
+    calls: &CallTable,
+    tree: &Tree,
+    typed: impl Fn(VarIx) -> bool,
+    typed_param: impl Fn(VarId) -> bool,
+    inputs: ViewInputs<'_>,
+) -> Inferred {
+    let ViewInputs {
+        pointers,
+        frame,
+        exact,
+        structs,
+        propagate,
+        arrays,
+        casts,
+        uses,
+        library_pointer,
+        prototype_widths,
+        byte_runs,
+        spill_widths,
+        call_width,
+        arguments,
+        arithmetic_widths,
+        pointer_views,
+    } = inputs;
     let mut pass = Pass {
         function,
         tree,
@@ -460,8 +556,25 @@ pub fn infer(
                 .find(|&var| function.var_is(var, "rsp"))
         })
         .flatten();
+    let mut byte_budget = function.values.len().saturating_mul(4).clamp(64, 65536);
     for (var, values) in &entry {
         if typed_param(*var) {
+            if pointer_views
+                && pointers
+                && let Some(rendered) = prototype_widths.filter(|r| r.local_byte_pointer(*var))
+            {
+                pass.byte_view(*var, values, &mut inferred, &mut byte_budget);
+                if !inferred.pointer_views.contains_key(var) {
+                    pass.byte_cursor_view(
+                        *var,
+                        values,
+                        &members,
+                        rendered,
+                        &mut inferred,
+                        &mut byte_budget,
+                    );
+                }
+            }
             continue;
         }
         let bits = function.value(values[0]).bits;
@@ -474,6 +587,11 @@ pub fn infer(
         }
         if let Some(width) = pass.narrow(bits, values, None) {
             inferred.params.insert(*var, Decl::Uint(width));
+        } else if arithmetic_widths && uses && bits == 64 && pass.arithmetic_low32(values) {
+            // Keep arithmetic unsigned even if another use tests the sign.
+            // A source-level signed multiplication could overflow in C.
+            inferred.params.insert(*var, Decl::Uint(32));
+            continue;
         } else if bits == 64
             && let Some(types) = prototype_widths
             && pass.prototype_low32(calls, types, values)
@@ -585,9 +703,12 @@ pub fn infer(
                 }
             }
         }
+        if pointer_views {
+            pass.pointer_views(&nodes, &mut inferred);
+        }
         nodes.retain(|(owner, _)| !typed.iter().any(|(typed, _)| typed == owner));
     }
-    for (owner, bits) in pass.pointers(calls, &nodes, &mut inferred) {
+    for (owner, bits) in pass.pointers(calls, &nodes, &mut inferred, pointer_views) {
         match owner {
             Owner::Var(var) => vars[var as usize] = Some(Decl::Pointer(bits)),
             Owner::Param(register) => {
@@ -597,8 +718,13 @@ pub fn infer(
     }
     // The frame pass only needs the resolved types. Release the candidate
     // sets before it constructs the per-block store states.
-    drop(nodes);
     inferred.vars = vars;
+    if pointer_views {
+        pass.pointer_views(&nodes, &mut inferred);
+        pass.field_views(&mut inferred);
+        pass.cursor_views(&nodes, &mut inferred);
+    }
+    drop(nodes);
     if pointers {
         let arm32 = frame.as_ref().is_some_and(|frame| frame.arm32_stack);
         let sp = (0..function.vars.len())
@@ -690,6 +816,7 @@ mod argument_slots;
 mod byte_run;
 mod frame;
 mod globals;
+mod pointer_views;
 mod rules;
 
 #[path = "struct_types.rs"]

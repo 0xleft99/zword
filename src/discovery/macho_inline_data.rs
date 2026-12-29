@@ -197,7 +197,7 @@ pub(super) fn screen(state: &Traversal<'_>, ranges: &[ExecutableRange], budget: 
                             witness_address: pc,
                             witness_source_index: mapped.source_index,
                             witness_file_offset: mapped.file_offset + offset as u64,
-                            witness_bytes: crate::im4m_der::hex(
+                            witness_bytes: crate::store::trust::hex(
                                 &bytes[offset..offset + read.witness_bytes],
                             ),
                             data_address: read.address,

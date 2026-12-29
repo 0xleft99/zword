@@ -797,6 +797,9 @@ struct Entry {
     source: NameSource,
     /// An unambiguous sized ELF i386 definition (`Builder::elf_i386_entries`).
     elf_i386_entry: bool,
+    /// No other symbol, alias or data row competes with this Mach-O
+    /// value witness. The return reader still has to decode its type.
+    swift_witness: bool,
 }
 
 impl Entry {
@@ -820,6 +823,7 @@ impl Entry {
             library,
             source,
             elf_i386_entry: false,
+            swift_witness: false,
         }
     }
 
@@ -897,6 +901,7 @@ pub struct CalleeNames {
     /// The image is one that says it passes numbers in the core registers
     /// (`Image::arm32_float_abi`).
     arm32_core_numbers: bool,
+    arm32_base_pcs: bool,
     /// Verified on the same image as the VFP declaration. A later
     /// callee-body lookup need not be able to reopen the snapshot.
     arm32_output_layout: bool,
@@ -1059,6 +1064,7 @@ pub struct CalleeNames {
     constant_data: ConstantData,
     /// The cartridge of a Game Boy Advance image.
     gba_rom: Option<crate::gba_rom::RomReader>,
+    pe_evidence: Option<super::pe_evidence::Reader>,
 }
 
 /// Bytes of constant data kept per image.
@@ -3400,6 +3406,7 @@ impl CalleeNames {
             }
             _ => StringSections::default(),
         };
+        let pe_base = builder.image_base;
         let mut names = builder.finish(image);
         names.power_local_entries(image);
         names.objc_selectors = selectors;
@@ -3420,6 +3427,7 @@ impl CalleeNames {
         if image.info.format == "macho" && tables.is_some() {
             (names.import_pointers, names.constant_data) = macho_layer_facts(image);
         }
+        names.pe_evidence = super::pe_evidence::Reader::new(image, pe_base);
         names.gba_rom = crate::gba_rom::RomReader::new(image);
         names.forwarded_entry = names
             .entry_signature
@@ -4155,6 +4163,10 @@ impl CalleeSource for CalleeNames {
         self.arm32_vfp_arguments
     }
 
+    fn arm32_base_pcs(&self) -> bool {
+        self.arm32_base_pcs
+    }
+
     fn arm32_output_layout(&self) -> bool {
         self.arm32_output_layout
     }
@@ -4237,6 +4249,9 @@ impl CalleeSource for CalleeNames {
             return Some(plt_slot_evidence(self.plt_slots[index].1));
         }
         let entry = self.functions.get(&address)?;
+        if entry.swift_witness && !self.partial && super::callee_reads::intel_witness_symbols() {
+            return Some(format!("{}{}", super::swift_witness::PREFIX, entry.raw()));
+        }
         match entry.source {
             NameSource::Symbol
                 if !self.partial
@@ -4414,6 +4429,53 @@ impl CalleeSource for CalleeNames {
 
     fn saved_vector_registers(&self, entry: u64) -> Option<u16> {
         self.reads.as_ref()?.saved_vector_registers(entry)
+    }
+
+    fn pe_register_outputs(&self, entry: u64) -> u8 {
+        let Some(image) = self.reads.as_ref().and_then(|s| s.image()) else {
+            return 0;
+        };
+        if image.info.format != "pe" || image.info.architecture != "x86_64" {
+            return 0;
+        }
+        let key = crate::callee_effects::image_key(image);
+        let summary = crate::callee_effects::summarize_pe_outputs(image, key, entry);
+        let regs = super::calls::argument_registers(crate::ir::CallConvention::MicrosoftX64);
+        regs.iter().enumerate().fold(0, |mask, (i, &root)| {
+            mask | (u8::from(summary.written.iter().any(|r| r == root)) << i)
+        })
+    }
+
+    fn pe_saved_vectors(&self, address: u64) -> u8 {
+        self.pe_evidence
+            .as_ref()
+            .map_or(0, |r| r.saved_vectors(address))
+    }
+    fn pe_throw_stub(&self, address: u64) -> bool {
+        self.format == "pe"
+            && self.architecture == "x86_64"
+            && self
+                .functions
+                .get(&address)
+                .and_then(Entry::bound_import)
+                .is_some_and(|(library, name)| super::pe_evidence::throw_binding(library, name))
+    }
+    fn pe_throw_types(&self, address: u64) -> Option<Vec<u64>> {
+        self.pe_evidence.as_ref()?.throw_types(address)
+    }
+    fn pe_catch_type(&self, descriptor: u64) -> Option<String> {
+        self.pe_evidence.as_ref()?.catch_type(descriptor)
+    }
+    fn pe_code_pointer(&self, slot: u64) -> Option<u64> {
+        self.pe_evidence.as_ref()?.code_pointer(slot)
+    }
+
+    fn pe_zeroed_prefix(&self, entry: u64) -> u8 {
+        self.reads
+            .as_ref()
+            .and_then(|s| s.image())
+            .and_then(|image| super::callee_reads::pe_zeroed_prefix(image, entry))
+            .unwrap_or(0)
     }
 
     fn result_address(&self, address: u64, own: bool) -> Option<super::result_addresses::Answer> {
@@ -4813,7 +4875,7 @@ impl CalleeSource for CalleeNames {
         // callee: only a question that reads them pays for it.
         let reads = self.reads.as_ref()?;
         let answer = if view.float_calls {
-            reads.unread_result_with_float_calls(address)
+            reads.unread_result_with_float_calls(address, false, view.preserved_floats)
         } else {
             reads.unread_result(address)
         };
@@ -4971,7 +5033,7 @@ impl CalleeSource for CalleeNames {
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         let reads = self.reads.as_ref()?;
         let answer = if view.float_calls {
-            reads.unread_result_handed_on_with_float_calls(address)
+            reads.unread_result_with_float_calls(address, true, view.preserved_floats)
         } else {
             reads.unread_result_handed_on(address)
         };
@@ -4993,6 +5055,25 @@ impl CalleeSource for CalleeNames {
         let made_up = self.vita.is_some()
             && (self.imported_place(address).is_some() || calls::read_place(&name).is_some());
         (!made_up).then_some(name)
+    }
+
+    fn itanium_register_counts(&self, address: u64) -> u8 {
+        let Some(entry) = self.functions.get(&address) else {
+            return 0;
+        };
+        if self.partial
+            || !matches!(entry.source, NameSource::Symbol | NameSource::LocalSymbol)
+            || !matches!(self.architecture.as_str(), "aarch64" | "x86_64")
+            || !matches!(self.format.as_str(), "elf" | "macho")
+            || self
+                .itanium_aliases
+                .binary_search_by_key(&address, |row| row.0)
+                .is_ok()
+        {
+            return 0;
+        }
+        self.census_symbol(entry)
+            .map_or(0, crate::classes::present::itanium_register_counts)
     }
 
     fn itanium_name(&self, which: calls::TableName, shown: &str) -> Option<String> {
@@ -5203,6 +5284,44 @@ impl super::literals::LiteralSource for CalleeNames {
         self.strings.window(address, max)
     }
 
+    fn thumb_displacement(&self, slot: u64) -> Option<u32> {
+        crate::arm32::thumb_data::word(self.reads.as_ref()?.image()?, slot)
+    }
+
+    fn thumb_string_window(
+        &self,
+        address: u64,
+        max: usize,
+    ) -> Option<super::literals::StringWindow> {
+        if let Some(window) = self.layer_string_window(address, max) {
+            return Some(window);
+        }
+        let image = self.reads.as_ref()?.image()?;
+        let section = image.arm32_code_section(address)?;
+        let len = (section.end - address).min(max as u64);
+        if len == 0
+            || !image.thumb_literal_bytes(address, len)
+            || matches!(
+                image.arm32_location(address),
+                Some(crate::arm32::ArmLocation::Code(_))
+            )
+        {
+            return None;
+        }
+        let bytes = image.read_mapped_bytes(address, len as usize).ok()?.bytes;
+        // No preceding terminator is required for an inline string that
+        // the instruction itself addresses. Reject tiny runs of opcodes.
+        if bytes.iter().take(4).any(|&byte| byte == 0) || bytes.len() < 4 {
+            return None;
+        }
+        Some(super::literals::StringWindow {
+            bytes,
+            previous: None,
+            pure: false,
+            wide: false,
+        })
+    }
+
     fn layer_string_window(
         &self,
         address: u64,
@@ -5257,6 +5376,11 @@ impl super::literals::LiteralSource for CalleeNames {
 
     fn import_pointer(&self, slot: u64) -> Option<&super::literals::ImportPointer> {
         self.import_pointers.get(&slot)
+    }
+
+    fn cf_string_pointer(&self, slot: u64) -> Option<u64> {
+        let target = self.address_book.cf_string_pointer(slot)?;
+        (!self.functions.contains_key(&target)).then_some(target)
     }
 
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
@@ -7654,6 +7778,57 @@ impl Builder {
         go_abi_suffixes(&mut self.candidates, &self.format);
     }
 
+    /// Run before deduplication. A conflicting local alias is enough to
+    /// rule out applying a Swift prototype, even if a global name wins
+    /// the deterministic choice of display name at that address.
+    fn swift_witnesses(&self, image: &Image) -> Vec<u64> {
+        if self.partial
+            || self.format != "macho"
+            || image.info.format != "macho"
+            || image.info.architecture != "x86_64"
+        {
+            return Vec::new();
+        }
+        let mut owners = HashMap::new();
+        for group in self.candidates.chunk_by(|a, b| a.0 == b.0) {
+            let (address, _, raw, _) = &group[0];
+            if super::swift_witness::candidate(raw)
+                && group.iter().all(|(_, source, name, library)| {
+                    matches!(source, NameSource::Symbol | NameSource::LocalSymbol)
+                        && library.is_none()
+                        && name == raw
+                })
+            {
+                owners.insert(raw.as_str(), *address);
+            }
+        }
+        if owners.is_empty() {
+            return Vec::new();
+        }
+        // A competing definition could itself have lost to an alias.
+        for (address, _, raw, _) in &self.candidates {
+            if owners.get(raw.as_str()).is_some_and(|at| at != address) {
+                owners.remove(raw.as_str());
+            }
+        }
+        let mut addresses: BTreeSet<_> = owners.values().copied().collect();
+        for (at, raw) in self
+            .data
+            .iter()
+            .chain(&self.untyped)
+            .chain(&self.data_slots)
+            .chain(&self.export_data)
+            .map(|(at, name)| (at, name))
+            .chain(self.slots.iter().map(|(at, name, _)| (at, name)))
+        {
+            addresses.remove(at);
+            if let Some(other) = owners.get(raw.as_str()) {
+                addresses.remove(other);
+            }
+        }
+        addresses.into_iter().collect()
+    }
+
     /// Keep the stack-check slots that no other row names otherwise. Reads
     /// every row of a slot: `slots` is sorted and not yet deduplicated.
     fn keep_exact_darwin_stack_checks(&mut self) {
@@ -7749,6 +7924,7 @@ impl Builder {
                         .map(|(address, raw)| (*address, raw.as_str(), None)),
                 ),
         );
+        let swift_witnesses = self.swift_witnesses(image);
         self.candidates.dedup_by_key(|candidate| candidate.0);
         self.keep_exact_darwin_stack_checks();
         self.slots.dedup_by_key(|slot| slot.0);
@@ -7784,6 +7960,11 @@ impl Builder {
                     (address, entry(raw, name, library, source))
                 }),
         );
+        for address in swift_witnesses {
+            if let Some(entry) = functions.get_mut(&address) {
+                entry.swift_witness = true;
+            }
+        }
         for address in self.elf_i386_entries {
             if let Some(entry) = functions.get_mut(&u64::from(address)) {
                 entry.elf_i386_entry =
@@ -7842,6 +8023,11 @@ impl Builder {
             architecture: image.info.architecture.clone(),
             arm32_vfp_arguments,
             arm32_core_numbers: image.arm32_float_abi() == Some(false),
+            arm32_base_pcs: !arm32_vfp_arguments
+                && image.arm32_base_pcs()
+                && super::return_uses::call_pointers::arm::supported(image)
+                && image.go_call_index().is_none()
+                && image.capture_failure().is_none(),
             arm32_output_layout,
             vita: image.vita_layout().cloned(),
             elf_i386_symbols_unavailable: self.elf_i386_symbols_unavailable,
@@ -7898,6 +8084,7 @@ impl Builder {
             import_pointers: InputMap::default(),
             constant_data: ConstantData::default(),
             gba_rom: None,
+            pe_evidence: None,
         }
     }
 }

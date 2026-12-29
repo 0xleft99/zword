@@ -136,6 +136,7 @@ pub(super) fn discover_x64(
         warnings: BTreeSet::new(),
         code_references: BTreeMap::new(),
         jump_references: BTreeMap::new(),
+        pe_register_jumps: None,
         objc_tail_stubs: None,
         macho_unwind_rows: crate::macho_unwind::RowOrder::Strict,
         arm32_elf_core: false,

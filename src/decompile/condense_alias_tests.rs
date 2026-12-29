@@ -626,5 +626,9 @@ fn frame_slots_at_constant_offsets_still_fold_past_each_other_and_other_pointers
         old.last().map(String::as_str),
         Some("return *(uint64_t*)(rdi + 8);")
     );
-    assert_eq!(statements("no index", code, profile::current()), old);
+    assert_eq!(statements("no index", code, profile::revision_2()), old);
+    assert_eq!(
+        statements("no index", code, profile::current()),
+        ["uint64_t var_10;", "var_10 = 1;", "return rdi[1];"]
+    );
 }

@@ -5,13 +5,62 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 
+mod invocation;
+mod switch;
+use switch::decode_switch;
+pub(crate) use switch::visit_targets as visit_switch_targets;
+pub use switch::{JvmSwitchEntry, JvmSwitchPage, MAX_CASE_PAGE, switch_cases};
+
 pub const MAX_METHODS: usize = 64;
 pub const MAX_INSTRUCTIONS: usize = 256;
 const MAX_NAME_UNITS: usize = 256;
 const MAX_SWITCH_CASES: usize = 16;
 const MAX_SEMANTIC_SWITCH_CASES: usize = 96;
-const MAX_EXCEPTION_ENTRIES: usize = 64;
+const LEGACY_EXCEPTION_ENTRIES: usize = 64;
+// A u16 count bounds the fixed part of a handler table. Each row can
+// also name a long class, even if all the rows share one pool entry.
+const MAX_HANDLER_NAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BOOTSTRAP_ARGUMENTS: usize = 64;
+// JVMS 4.7.3 bounds a Code body to 1..=65,535 bytes. Each instruction
+// consumes at least one byte, including wide and both switch encodings.
+pub(crate) const MAX_CODE_BYTES: usize = u16::MAX as usize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PseudocodeProfile {
+    V1,
+    V2,
+    V3,
+    V4,
+    V5,
+    V6,
+}
+
+impl PseudocodeProfile {
+    pub(crate) const CURRENT: Self = Self::V6;
+
+    pub(crate) fn checks_invocations(self) -> bool {
+        matches!(self, Self::V5 | Self::V6)
+    }
+
+    pub(crate) fn pages_handlers(self) -> bool {
+        matches!(self, Self::V6)
+    }
+
+    pub(crate) fn recognizes_records(self) -> bool {
+        matches!(self, Self::V4 | Self::V5 | Self::V6)
+    }
+
+    pub(crate) fn max_lines(self) -> usize {
+        match self {
+            Self::V1 | Self::V2 | Self::V3 => 16_384,
+            Self::V4 | Self::V5 | Self::V6 => MAX_CODE_BYTES,
+        }
+    }
+
+    pub(crate) fn checks_locals(self) -> bool {
+        matches!(self, Self::V3 | Self::V4 | Self::V5 | Self::V6)
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case", tag = "status", content = "message")]
@@ -145,8 +194,11 @@ pub(crate) struct JvmMemberRef {
     pub interface: bool,
 }
 
-pub(crate) struct JvmDynamicSite {
+pub(crate) struct JvmDynamicSite<'a> {
     pub is_constant: bool,
+    /// Exact bytes from the validated method signature, independent of the
+    /// UTF-16 display limit. Dynamic field constants have no method result.
+    pub result_descriptor: Option<&'a [u8]>,
     pub name: JvmName,
     pub descriptor: JvmName,
     pub signature: JvmSignature,
@@ -238,6 +290,16 @@ pub struct JvmSwitchCase {
     pub target_offset: i64,
 }
 
+pub(crate) fn bytes_hex(raw: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut output = String::with_capacity(raw.len() * 2);
+    for byte in raw {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
 fn malformed(offset: usize, message: &str) -> JvmError {
     JvmError::Malformed(format!("{message} at file offset {offset:#x}"))
 }
@@ -303,6 +365,8 @@ struct Pool<'a> {
     entries: Vec<Constant<'a>>,
     counts: std::collections::BTreeMap<&'static str, u16>,
     major_version: u16,
+    is_interface: bool,
+    long_method_names: OnceLock<Box<[OnceLock<bool>]>>,
     bootstrap_attribute: Option<(usize, &'a [u8])>,
     duplicate_bootstrap_attribute: Option<usize>,
     // Indexed methods share the borrowed attribute and parse its records on first use.
@@ -375,6 +439,8 @@ impl<'a> Pool<'a> {
             entries,
             counts,
             major_version: 0,
+            is_interface: false,
+            long_method_names: OnceLock::new(),
             bootstrap_attribute: None,
             duplicate_bootstrap_attribute: None,
             bootstrap_records: OnceLock::new(),
@@ -487,7 +553,7 @@ impl JvmReferences<'_> {
         &self,
         index: u16,
         offset: usize,
-    ) -> Result<JvmDynamicSite, JvmError> {
+    ) -> Result<JvmDynamicSite<'_>, JvmError> {
         let Constant::Raw {
             tag: tag @ (17 | 18),
             bytes,
@@ -509,13 +575,18 @@ impl JvmReferences<'_> {
         let mut reference = Reader::new(bytes, offset);
         let bootstrap_index = reference.u16()?;
         let (name, descriptor) = self.name_and_type(reference.u16()?, offset)?;
-        let signature = if is_constant {
-            JvmSignature {
-                parameters: Vec::new(),
-                result: Some(self.field_kind(&descriptor, offset)?),
-            }
+        let (signature, result_descriptor) = if is_constant {
+            (
+                JvmSignature {
+                    parameters: Vec::new(),
+                    result: Some(self.field_kind(&descriptor, offset)?),
+                },
+                None,
+            )
         } else {
-            self.method_signature(&descriptor, offset)?
+            let (origin, bytes) = self.pool.utf8(descriptor.constant_pool_index, offset)?;
+            let (signature, result) = read_signature_and_result(bytes, origin)?;
+            (signature, Some(result))
         };
         let record = self.pool.bootstrap_record(bootstrap_index, offset)?;
         let argument_count = record.arguments.len() / 2;
@@ -534,6 +605,7 @@ impl JvmReferences<'_> {
         }
         Ok(JvmDynamicSite {
             is_constant,
+            result_descriptor,
             name,
             descriptor,
             signature,
@@ -786,6 +858,13 @@ fn finish_descriptor(reader: &Reader<'_>) -> Result<(), JvmError> {
 }
 
 fn read_signature(bytes: &[u8], origin: usize) -> Result<JvmSignature, JvmError> {
+    Ok(read_signature_and_result(bytes, origin)?.0)
+}
+
+fn read_signature_and_result(
+    bytes: &[u8],
+    origin: usize,
+) -> Result<(JvmSignature, &[u8]), JvmError> {
     let mut reader = Reader::new(bytes, origin);
     if reader.u8()? != b'(' {
         return Err(malformed(origin, "invalid method descriptor"));
@@ -804,6 +883,7 @@ fn read_signature(bytes: &[u8], origin: usize) -> Result<JvmSignature, JvmError>
         parameters.push(kind);
     }
     reader.u8()?;
+    let result_descriptor = &bytes[reader.cursor..];
     let result = if reader.bytes.get(reader.cursor) == Some(&b'V') {
         reader.u8()?;
         None
@@ -811,7 +891,7 @@ fn read_signature(bytes: &[u8], origin: usize) -> Result<JvmSignature, JvmError>
         Some(read_value_kind(&mut reader)?)
     };
     finish_descriptor(&reader)?;
-    Ok(JvmSignature { parameters, result })
+    Ok((JvmSignature { parameters, result }, result_descriptor))
 }
 
 fn modified_utf8_unit(reader: &mut Reader<'_>) -> Result<u16, JvmError> {
@@ -922,7 +1002,7 @@ fn read_code(
     let max_locals = reader.u16()?;
     let byte_length = reader.u32()? as usize;
     let file_offset = reader.offset();
-    if !(1..=65_535).contains(&byte_length) {
+    if !(1..=MAX_CODE_BYTES).contains(&byte_length) {
         return Err(malformed(file_offset - 4, "invalid code_length"));
     }
     reader.take(byte_length)?;
@@ -986,6 +1066,7 @@ fn read_class_prefix(bytes: &[u8]) -> Result<(Reader<'_>, Pool<'_>, JvmClass), J
     pool.major_version = major_version;
     let constant_pool_end = reader.offset();
     let access_flags = reader.u16()?;
+    pool.is_interface = access_flags & 0x0200 != 0;
     let class_index = reader.u16()?;
     let super_index = reader.u16()?;
     let class_name = pool.class_name(class_index, constant_pool_end + 2)?;
@@ -1110,6 +1191,7 @@ impl<'a> IndexedClass<'a> {
         &self,
         method_index: usize,
         max_rows: usize,
+        profile: PseudocodeProfile,
     ) -> Result<JvmPseudocodeInput<'a>, JvmError> {
         let method_count = self.method_count();
         if method_index > method_count {
@@ -1136,6 +1218,7 @@ impl<'a> IndexedClass<'a> {
             Arc::clone(&self.pool),
             details,
             max_rows,
+            profile,
         )
     }
 }
@@ -1144,13 +1227,14 @@ pub(crate) fn pseudocode_input(
     bytes: &[u8],
     method_index: usize,
     max_rows: usize,
+    profile: PseudocodeProfile,
 ) -> Result<JvmPseudocodeInput<'_>, JvmError> {
     let mut details = CodeDetails::default();
     let (mut class, pool) = read_class(bytes, method_index, 1, Some(&mut details))?;
     let method = class.methods.pop().ok_or_else(|| {
         JvmError::Malformed(format!("method index {method_index} is out of range"))
     })?;
-    decode_pseudocode_input(bytes, method, Arc::new(pool), details, max_rows)
+    decode_pseudocode_input(bytes, method, Arc::new(pool), details, max_rows, profile)
 }
 
 fn decode_pseudocode_input<'a>(
@@ -1159,6 +1243,7 @@ fn decode_pseudocode_input<'a>(
     pool: Arc<Pool<'a>>,
     details: CodeDetails,
     max_rows: usize,
+    profile: PseudocodeProfile,
 ) -> Result<JvmPseudocodeInput<'a>, JvmError> {
     let mut error = details.error;
     let (origin, descriptor) = pool.utf8(
@@ -1166,6 +1251,17 @@ fn decode_pseudocode_input<'a>(
         method.file_offset + 4,
     )?;
     let signature = read_signature(descriptor, origin)?;
+    if profile.checks_invocations()
+        && let Err(issue) = pool.check_definition(&method, &signature)
+    {
+        error.get_or_insert(issue);
+    }
+    let padding = match profile {
+        PseudocodeProfile::V5 | PseudocodeProfile::V6 => {
+            switch::Padding::for_version(pool.major_version)
+        }
+        _ => switch::Padding::Zero,
+    };
     let refs = JvmReferences { pool };
     let mut instructions = Vec::new();
     let mut decoded_bytes = 0;
@@ -1175,7 +1271,7 @@ fn decode_pseudocode_input<'a>(
         let raw = &bytes[code.file_offset..code.file_offset + code.byte_length];
         let mut reader = Reader::new(raw, code.file_offset);
         while reader.has_data() && instructions.len() < max_rows {
-            match decode_instruction(&mut reader, MAX_SEMANTIC_SWITCH_CASES) {
+            match decode_instruction(&mut reader, MAX_SEMANTIC_SWITCH_CASES, padding) {
                 Ok(instruction) => {
                     decoded_bytes = reader.cursor;
                     instructions.push(instruction);
@@ -1187,12 +1283,27 @@ fn decode_pseudocode_input<'a>(
             }
         }
         let exception_count = usize::from(code.exception_table_count);
-        exceptions_limited = exception_count > MAX_EXCEPTION_ENTRIES;
+        let limit = if profile.pages_handlers() {
+            exception_count
+        } else {
+            exception_count.min(LEGACY_EXCEPTION_ENTRIES)
+        };
+        exceptions_limited = limit < exception_count;
         let table = &bytes[details.exception_table];
         let mut reader = Reader::new(table, code.exception_table_offset);
-        for _ in 0..exception_count.min(MAX_EXCEPTION_ENTRIES) {
+        let mut name_bytes = 0;
+        for _ in 0..limit {
             match read_exception(&mut reader, &refs) {
-                Ok(entry) => exceptions.push(entry),
+                Ok(entry) => {
+                    if let Some(name) = &entry.catch_type {
+                        name_bytes += name.value.len();
+                        if name_bytes > MAX_HANDLER_NAME_BYTES {
+                            exceptions_limited = true;
+                            break;
+                        }
+                    }
+                    exceptions.push(entry);
+                }
                 Err(issue) => {
                     error.get_or_insert(issue);
                     break;
@@ -1234,18 +1345,20 @@ fn read_exception(
     })
 }
 
+fn method_at(bytes: &[u8], method_index: usize) -> Result<JvmMethod, JvmError> {
+    inspect_jvm(bytes, method_index, 1)?
+        .methods
+        .pop()
+        .ok_or_else(|| JvmError::Malformed(format!("method index {method_index} is out of range")))
+}
+
 pub fn method_jvm(
     bytes: &[u8],
     method_index: usize,
     offset: usize,
     limit: usize,
 ) -> Result<JvmInstructionPage, JvmError> {
-    let method = inspect_jvm(bytes, method_index, 1)?
-        .methods
-        .pop()
-        .ok_or_else(|| {
-            JvmError::Malformed(format!("method index {method_index} is out of range"))
-        })?;
+    let method = method_at(bytes, method_index)?;
     let Some(code) = &method.code else {
         if offset != 0 {
             return Err(JvmError::Malformed(format!(
@@ -1265,6 +1378,23 @@ pub fn method_jvm(
     Ok(page)
 }
 
+fn code_bytes<'a>(bytes: &'a [u8], code: &JvmCode, offset: usize) -> Result<&'a [u8], JvmError> {
+    if !(1..=MAX_CODE_BYTES).contains(&code.byte_length) || offset > code.byte_length {
+        return Err(malformed(
+            code.file_offset,
+            "invalid Code span or instruction offset",
+        ));
+    }
+    let end = code
+        .file_offset
+        .checked_add(code.byte_length)
+        .ok_or_else(|| malformed(code.file_offset, "invalid Code span"))?;
+    let raw = bytes
+        .get(code.file_offset..end)
+        .ok_or_else(|| malformed(code.file_offset, "truncated Code span"))?;
+    Ok(raw)
+}
+
 /// Decode up to `limit` instructions from the byte `offset` of a Code
 /// attribute.
 ///
@@ -1279,22 +1409,11 @@ pub fn decode_jvm(
     offset: usize,
     limit: usize,
 ) -> Result<JvmInstructionPage, JvmError> {
-    if !(1..=65_535).contains(&code.byte_length) || offset > code.byte_length {
-        return Err(malformed(
-            code.file_offset,
-            "invalid Code span or instruction offset",
-        ));
-    }
-    let end = code
-        .file_offset
-        .checked_add(code.byte_length)
-        .ok_or_else(|| malformed(code.file_offset, "invalid Code span"))?;
-    let raw = bytes
-        .get(code.file_offset..end)
-        .ok_or_else(|| malformed(code.file_offset, "truncated Code span"))?;
+    let raw = code_bytes(bytes, code, offset)?;
+    let padding = switch::Padding::for_class(bytes, code.file_offset);
     let mut reader = Reader::new(raw, code.file_offset);
     while reader.cursor < offset {
-        decode_instruction(&mut reader, 0)?;
+        decode_instruction(&mut reader, 0, padding)?;
     }
     if reader.cursor != offset {
         return Err(malformed(
@@ -1307,7 +1426,7 @@ pub fn decode_jvm(
     let mut instructions = Vec::with_capacity(limit.min(raw.len() - offset));
     let mut error = None;
     while reader.has_data() && instructions.len() < limit {
-        match decode_instruction(&mut reader, MAX_SWITCH_CASES) {
+        match decode_instruction(&mut reader, MAX_SWITCH_CASES, padding) {
             Ok(instruction) => instructions.push(instruction),
             Err(issue) => {
                 error = Some(issue);
@@ -1326,29 +1445,13 @@ pub fn decode_jvm(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
+#[path = "../tests/common/class_fixture.rs"]
+mod class_fixture;
 
-    pub(crate) fn class_with_method(
-        descriptor: &[u8],
-        code: &[u8],
-        exception_data: &[u8],
-    ) -> Vec<u8> {
-        let mut bytes = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52, 0, 6];
-        bytes.extend([1, 0, 1, b'C', 7, 0, 1, 1, 0, 1, b'm', 1]);
-        bytes.extend((descriptor.len() as u16).to_be_bytes());
-        bytes.extend(descriptor);
-        bytes.extend([1, 0, 4, b'C', b'o', b'd', b'e']);
-        bytes.extend([0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1]);
-        bytes.extend([0, 9, 0, 3, 0, 4, 0, 1, 0, 5]);
-        bytes.extend(((8 + code.len() + exception_data.len()) as u32).to_be_bytes());
-        bytes.extend([0, 1, 0, 1]);
-        bytes.extend((code.len() as u32).to_be_bytes());
-        bytes.extend(code);
-        bytes.extend(exception_data);
-        bytes.extend([0, 0]);
-        bytes
-    }
+#[cfg(test)]
+pub(crate) mod tests {
+    pub(crate) use super::class_fixture::class_with_method;
+    use super::*;
 
     #[test]
     fn indexed_methods_match_standalone_inputs_across_local_failures() {
@@ -1368,8 +1471,12 @@ pub(crate) mod tests {
         assert_eq!(indexed.method_count(), 3);
         for method_index in [0, 2] {
             for max_rows in [0, 1, 10] {
-                let indexed = indexed.pseudocode_input(method_index, max_rows).unwrap();
-                let standalone = pseudocode_input(&bytes, method_index, max_rows).unwrap();
+                let indexed = indexed
+                    .pseudocode_input(method_index, max_rows, PseudocodeProfile::CURRENT)
+                    .unwrap();
+                let standalone =
+                    pseudocode_input(&bytes, method_index, max_rows, PseudocodeProfile::CURRENT)
+                        .unwrap();
                 let observed = |input: &JvmPseudocodeInput<'_>| {
                     serde_json::to_value((
                         &input.method,
@@ -1393,11 +1500,11 @@ pub(crate) mod tests {
         for method_index in [1, 3, 4] {
             assert_eq!(
                 indexed
-                    .pseudocode_input(method_index, 10)
+                    .pseudocode_input(method_index, 10, PseudocodeProfile::CURRENT)
                     .err()
                     .unwrap()
                     .to_string(),
-                pseudocode_input(&bytes, method_index, 10)
+                pseudocode_input(&bytes, method_index, 10, PseudocodeProfile::CURRENT)
                     .err()
                     .unwrap()
                     .to_string(),
@@ -1409,7 +1516,7 @@ pub(crate) mod tests {
     fn semantic_input_keeps_decoded_prefix_and_parses_exception_references() {
         let exceptions = [0, 1, 0, 0, 0, 1, 0, 1, 0, 2, 0, 0];
         let bytes = class_with_method(b"(J[[DDLpackage/C;)V", &[0, 0xb1, 0xff], &exceptions);
-        let input = pseudocode_input(&bytes, 0, 10).unwrap();
+        let input = pseudocode_input(&bytes, 0, 10, PseudocodeProfile::CURRENT).unwrap();
         assert_eq!(input.decoded_bytes, 2);
         assert_eq!(input.instructions.len(), 2);
         assert!(matches!(input.error, Some(JvmError::Malformed(_))));
@@ -1437,7 +1544,7 @@ pub(crate) mod tests {
         let exceptions = [0, 2, 0, 0, 0, 1, 0, 1, 0, 0, 0];
         let bytes = class_with_method(b"()V", &[0, 0xb1], &exceptions);
         assert!(inspect_jvm(&bytes, 0, 1).is_err());
-        let input = pseudocode_input(&bytes, 0, 1).unwrap();
+        let input = pseudocode_input(&bytes, 0, 1, PseudocodeProfile::CURRENT).unwrap();
         assert_eq!(input.decoded_bytes, 1);
         assert!(matches!(input.error, Some(JvmError::Malformed(_))));
         assert_eq!(input.exceptions.len(), 1);
@@ -1452,14 +1559,27 @@ pub(crate) mod tests {
         }
         table.extend([0, 0]);
         let bytes = class_with_method(b"()V", &[0, 0xb1], &table);
-        let input = pseudocode_input(&bytes, 0, 10).unwrap();
-        assert_eq!(input.exceptions.len(), 64);
-        assert!(input.exceptions_limited);
-        assert!(input.error.is_none());
+        let old = pseudocode_input(&bytes, 0, 10, PseudocodeProfile::V5).unwrap();
+        assert_eq!(old.exceptions.len(), 64);
+        assert!(old.exceptions_limited);
+        assert!(old.error.is_none());
+        let current = pseudocode_input(&bytes, 0, 10, PseudocodeProfile::CURRENT).unwrap();
+        assert_eq!(current.exceptions.len(), 65);
+        assert!(!current.exceptions_limited);
+        assert!(current.error.is_none());
+
+        // A malformed catch type just past the old preview must still
+        // diagnose the problem and keep earlier, independently read rows.
+        let mut late = table.clone();
+        late[2 + 64 * 8 + 7] = 1;
+        let late = class_with_method(b"()V", &[0, 0xb1], &late);
+        let bad = pseudocode_input(&late, 0, 10, PseudocodeProfile::CURRENT).unwrap();
+        assert_eq!(bad.exceptions.len(), 64);
+        assert!(matches!(bad.error, Some(JvmError::Malformed(_))));
 
         table[17] = 1;
         let bytes = class_with_method(b"()V", &[0, 0xb1], &table);
-        let input = pseudocode_input(&bytes, 0, 10).unwrap();
+        let input = pseudocode_input(&bytes, 0, 10, PseudocodeProfile::CURRENT).unwrap();
         assert_eq!(input.decoded_bytes, 2);
         assert_eq!(input.exceptions.len(), 1);
         assert!(matches!(input.error, Some(JvmError::Malformed(_))));
@@ -1535,8 +1655,10 @@ pub(crate) mod tests {
         let bytes = class_with_bootstrap(&[&attribute], 6);
         let indexed = IndexedClass::parse(&bytes).unwrap();
         for input in [
-            pseudocode_input(&bytes, 0, 8).unwrap(),
-            indexed.pseudocode_input(0, 8).unwrap(),
+            pseudocode_input(&bytes, 0, 8, PseudocodeProfile::CURRENT).unwrap(),
+            indexed
+                .pseudocode_input(0, 8, PseudocodeProfile::CURRENT)
+                .unwrap(),
         ] {
             let call = input.refs.dynamic_site(10, 123).unwrap();
             assert!(!call.is_constant);
@@ -1589,7 +1711,7 @@ pub(crate) mod tests {
         ] {
             let bytes = class_with_bootstrap(&attributes, kind);
             assert!(inspect_jvm(&bytes, 0, 1).is_ok());
-            let input = pseudocode_input(&bytes, 0, 8).unwrap();
+            let input = pseudocode_input(&bytes, 0, 8, PseudocodeProfile::CURRENT).unwrap();
             assert!(input.error.is_none());
             assert!(matches!(
                 input.refs.dynamic_site(10, 123),
@@ -1602,7 +1724,7 @@ pub(crate) mod tests {
             oversized.extend([0, 15]);
         }
         let bytes = class_with_bootstrap(&[&oversized], 6);
-        let input = pseudocode_input(&bytes, 0, 8).unwrap();
+        let input = pseudocode_input(&bytes, 0, 8, PseudocodeProfile::CURRENT).unwrap();
         assert!(matches!(
             input.refs.dynamic_site(10, 123),
             Err(JvmError::Unsupported(_))
@@ -1618,7 +1740,7 @@ pub(crate) mod tests {
         code.extend([0; 400]);
         let bytes = class_with_method(b"()V", &code, &[0; 4]);
         let structural = method_jvm(&bytes, 0, 0, 1).unwrap();
-        let input = pseudocode_input(&bytes, 0, 1).unwrap();
+        let input = pseudocode_input(&bytes, 0, 1, PseudocodeProfile::CURRENT).unwrap();
         for (instruction, preview) in [
             (&structural.instructions[0], 16),
             (&input.instructions[0], 96),
@@ -1641,7 +1763,7 @@ pub(crate) mod tests {
         descriptor.extend([b'a'; 300]);
         descriptor.extend(b";J)F");
         let bytes = class_with_method(&descriptor, &[0xb1], &[0; 4]);
-        let input = pseudocode_input(&bytes, 0, 1).unwrap();
+        let input = pseudocode_input(&bytes, 0, 1, PseudocodeProfile::CURRENT).unwrap();
         assert!(input.method.descriptor.truncated);
         assert_eq!(
             input.signature.parameters,
@@ -1686,6 +1808,7 @@ pub(crate) mod tests {
 fn decode_instruction(
     reader: &mut Reader<'_>,
     switch_limit: usize,
+    padding: switch::Padding,
 ) -> Result<JvmInstruction, JvmError> {
     let offset = reader.cursor;
     let file_offset = reader.offset();
@@ -1766,7 +1889,13 @@ fn decode_instruction(
                 target_offset: offset as i64 + i64::from(displacement),
             })
         }
-        0xaa | 0xab => Some(decode_switch(reader, offset, opcode == 0xaa, switch_limit)?),
+        0xaa | 0xab => Some(decode_switch(
+            reader,
+            offset,
+            opcode == 0xaa,
+            switch_limit,
+            padding,
+        )?),
         0xc4 => {
             let modified = reader.u8()?;
             if !matches!(modified, 0x15..=0x19 | 0x36..=0x3a | 0x84 | 0xa9) {
@@ -1791,68 +1920,6 @@ fn decode_instruction(
         opcode,
         mnemonic,
         operand,
-    })
-}
-
-fn decode_switch(
-    reader: &mut Reader<'_>,
-    offset: usize,
-    table: bool,
-    limit: usize,
-) -> Result<JvmOperand, JvmError> {
-    let file_offset = reader.origin + offset;
-    let padding = (4 - reader.cursor % 4) % 4;
-    if reader.take(padding)?.iter().any(|byte| *byte != 0) {
-        return Err(malformed(file_offset, "nonzero switch padding"));
-    }
-    let default_target_offset = offset as i64 + i64::from(reader.u32()? as i32);
-    let first = reader.u32()? as i32;
-    let (case_count, size) = if table {
-        let high = reader.u32()? as i32;
-        if high < first {
-            return Err(malformed(
-                file_offset,
-                "tableswitch high key precedes low key",
-            ));
-        }
-        (i64::from(high) - i64::from(first) + 1, 4)
-    } else {
-        (i64::from(first), 8)
-    };
-    if case_count < 0 || case_count * size > (reader.bytes.len() - reader.cursor) as i64 {
-        return Err(malformed(
-            file_offset,
-            "invalid or truncated switch case table",
-        ));
-    }
-    let case_count = case_count as usize;
-    let mut cases = Vec::with_capacity(case_count.min(limit));
-    let mut previous_key = None;
-    for index in 0..case_count {
-        let key = if table {
-            first + index as i32
-        } else {
-            reader.u32()? as i32
-        };
-        if !table && previous_key.is_some_and(|previous| key <= previous) {
-            return Err(malformed(
-                file_offset,
-                "lookupswitch keys are not strictly increasing",
-            ));
-        }
-        previous_key = Some(key);
-        let displacement = reader.u32()? as i32;
-        if index < limit {
-            cases.push(JvmSwitchCase {
-                key,
-                target_offset: offset as i64 + i64::from(displacement),
-            });
-        }
-    }
-    Ok(JvmOperand::Switch {
-        default_target_offset,
-        case_count,
-        cases,
     })
 }
 

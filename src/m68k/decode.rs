@@ -35,7 +35,7 @@ use std::fmt::{self, Display};
 
 /// The instruction set to decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Cpu {
+pub enum Cpu {
     M68000,
     M68020,
 }

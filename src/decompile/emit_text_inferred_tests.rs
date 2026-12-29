@@ -517,7 +517,7 @@ fn a_pointer_accessed_at_several_offsets_points_to_a_structure() {
     );
     has(
         &after,
-        "uint64_t sub_140001000(struct s_140001000_1 *rcx) {",
+        "uint64_t sub_140001000(const struct s_140001000_1 *rcx) {",
     );
     assert!(after.contains("rcx->field_8"), "{after}");
     assert!(after.contains("rcx->field_10"), "{after}");
@@ -532,9 +532,12 @@ fn a_pointer_accessed_at_several_offsets_points_to_a_structure() {
         .iter()
         .find(|row| row.name == "rcx")
         .expect("rcx is reported");
-    assert_eq!(row.ty, "struct s_140001000_1 *");
+    assert_eq!(row.ty, "const struct s_140001000_1 *");
     assert_eq!(row.source, "inferred_from_use");
-    assert_eq!(row.role, "every access is a field at a constant offset");
+    assert_eq!(
+        row.role,
+        "only reads of fields at constant offsets through this parameter, without escape"
+    );
 }
 
 #[test]

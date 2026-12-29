@@ -199,6 +199,7 @@ fn location(instruction: &Instruction, operand: u32) -> Option<Location> {
 
 fn register_location(instruction: &Instruction, operand: u32) -> Option<Location> {
     match location(instruction, operand)? {
+        Location::ComputedByte { .. } => None,
         register @ Location::Register { .. } => Some(register),
         Location::Memory { .. } => None,
     }
@@ -219,8 +220,8 @@ fn write(destination: Location, value: Value) -> Effect {
     }
 }
 
-/// ADC or SBB. The written value applies the operation to both operands
-/// and then to the incoming CF; the flag rule receives the original operands.
+/// ADC, SBB, ADCX and ADOX consume an incoming bit. Only ADOX reads OF.
+/// The flag rule always sees both operands before the destination write.
 pub(super) fn carry_arithmetic(
     destination: Location,
     right: Value,
@@ -230,7 +231,9 @@ pub(super) fn carry_arithmetic(
     let bits = location_bits(&destination);
     let left = read(destination.clone());
     let carry = Value::Select {
-        condition: SelectCondition::X86 { code: "b".into() },
+        condition: SelectCondition::X86 {
+            code: (if rule == FlagRule::X86Adox { "o" } else { "b" }).into(),
+        },
         when_true: Box::new(Value::Constant { value: 1, bits }),
         when_false: Box::new(Value::Constant { value: 0, bits }),
         bits,
@@ -357,6 +360,23 @@ pub(super) fn leave_with_operand(
         ),
         write(Location::Register { slice: popped }, read(saved)),
     ]
+}
+
+/// Only the separate revision 3 selector calls this, so replay of core IR
+/// from a previous revision still sees the original opaque instruction.
+pub(super) fn lift_adx(instruction: &Instruction) -> Option<Vec<Effect>> {
+    let rule = match instruction.code() {
+        Code::Adcx_r32_rm32 | Code::Adcx_r64_rm64 => FlagRule::X86Adcx,
+        Code::Adox_r32_rm32 | Code::Adox_r64_rm64 => FlagRule::X86Adox,
+        _ => return None,
+    };
+    if instruction.has_lock_prefix()
+        || instruction.op1_kind() == OpKind::Memory
+            && matches!(instruction.segment_prefix(), Register::FS | Register::GS)
+    {
+        return None;
+    }
+    lift_carry(instruction, BinaryOp::Add, rule)
 }
 
 fn lift_carry(instruction: &Instruction, op: BinaryOp, rule: FlagRule) -> Option<Vec<Effect>> {

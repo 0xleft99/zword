@@ -23,11 +23,18 @@
 //! AArch64 sweeps under bit 117 and ELF or PE sweeps under bit 105
 //! keep image answers for replay. See the callee log format.
 //!
-//! The pass looks up at most [`MAX_CONSTANTS`] constants per function.
+//! Revision one budgets raw probes and table lookups separately. Evidence
+//! (including a miss) is shared by address. How the instruction uses each
+//! value still determines its spelling, casts and eligibility.
 //! Bit 105 limits forward probes to [`MAX_BYTES`] bytes, including the
 //! preceding byte of each probe. Earlier profiles keep their original
 //! requests at the limit to reproduce stored text.
 
+mod evidence;
+mod slices;
+pub use evidence::{StringEncoding, StringEvidence};
+
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use super::by_value::ByValue;
@@ -36,8 +43,13 @@ use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId};
 use super::id_hash::{IdMap, IdSet};
 use crate::ir::BinaryOp;
 
-/// Distinct constants looked up per function.
+/// Raw string probes per function. Before revision one this also limited
+/// the number of table lookups and counted repeated addresses separately.
 pub const MAX_CONSTANTS: usize = 128;
+/// Distinct entries consulted in already indexed tables.
+pub(crate) const MAX_TABLE_ADDRESSES: usize = 4096;
+/// Bound the cost of classification and of copying text to repeated uses.
+const MAX_TABLE_USES: usize = 2 * MAX_TABLE_ADDRESSES;
 /// Per-function budget for forward string probes.
 pub const MAX_BYTES: usize = 128 * 1024;
 /// Bytes searched for the end of one string.
@@ -52,6 +64,52 @@ const MAX_FLOW_STEPS: usize = 256;
 const MAX_NAME_BYTES: usize = 160;
 /// Constants below this are not taken for addresses.
 pub(crate) const MIN_ADDRESS: u64 = 0x1000;
+
+/// Displacements for SCCP, and the actual ADD/ADR instructions that
+/// justify interpreting a later constant as a pointer.
+#[derive(Default)]
+pub(super) struct ThumbLiterals {
+    pub words: std::collections::BTreeMap<u64, Option<u32>>,
+    pub targets: std::collections::BTreeMap<u64, u64>,
+}
+
+impl ThumbLiterals {
+    pub fn collect(&mut self, ir: &crate::ir::FunctionIr, source: &dyn LiteralSource) {
+        for block in &ir.blocks {
+            let mut tracker = crate::arm32::thumb_data::Tracker::default();
+            let mut next = None;
+            for record in &block.instructions {
+                if self.words.len() >= MAX_CONSTANTS || self.targets.len() >= MAX_TABLE_ADDRESSES {
+                    return;
+                }
+                let mut bytes = [0; 4];
+                if next != Some(record.address) {
+                    tracker = Default::default();
+                }
+                next = record.address.checked_add(u64::from(record.size));
+                let Some(len) = crate::ir::decode_hex_into(&record.bytes, &mut bytes)
+                    .filter(|&len| len == record.size as usize && matches!(len, 2 | 4))
+                else {
+                    tracker = Default::default();
+                    continue;
+                };
+                let Some(address) = tracker.step(record.address, &bytes[..len]) else {
+                    continue;
+                };
+                if record.status == crate::ir::LiftStatus::Exact
+                    && let Some(target) = address.resolve(|slot| {
+                        *self
+                            .words
+                            .entry(slot)
+                            .or_insert_with(|| source.thumb_displacement(slot))
+                    })
+                {
+                    self.targets.insert(record.address, target);
+                }
+            }
+        }
+    }
+}
 
 /// Bytes of a read-only string section from an address on (observed).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +198,15 @@ pub trait LiteralSource {
     fn layer_string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
         self.string_window(address, max)
     }
+    /// A pointer formed by a Thumb ADR or literal-pool displacement may
+    /// name a string placed in the instruction section. A replay uses
+    /// the window and the word observed for this same graph.
+    fn thumb_string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+        self.layer_string_window(address, max)
+    }
+    fn thumb_displacement(&self, slot: u64) -> Option<u32> {
+        u32::try_from(self.read_only_value(slot, 32)?).ok()
+    }
     /// Retry a failed full first probe in the readable-structure layer.
     /// By default this returns the original layered window. A replay can
     /// instead preserve a proved rejection and the full charge of `max`.
@@ -157,6 +224,12 @@ pub trait LiteralSource {
     /// slot then holds that symbol's address. Read by the use-types layer
     /// only (`super::names`, `super::condense_canary`).
     fn import_pointer(&self, _slot: u64) -> Option<&ImportPointer> {
+        None
+    }
+    /// A checked, immutable 64-bit rebase to a verified CFString object.
+    /// The caller also requests the object's bytes through address_name
+    /// so that both facts are available during an image-free replay.
+    fn cf_string_pointer(&self, _slot: u64) -> Option<u64> {
         None
     }
     /// The `bits` (8, 16, 32 or 64) the image holds at `address`, little
@@ -234,10 +307,36 @@ pub struct Stats {
     pub limited: bool,
 }
 
+/// How an adjacent integer is interpreted for a UTF-8 slice. Both forms
+/// describe inferred extents and retain the original integer in the text.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SliceLength {
+    /// The integer directly counts bytes.
+    Bytes(usize),
+    /// A possible low-bit tag. The stored value is the observed odd word.
+    Tagged(usize),
+}
+
+impl SliceLength {
+    /// Byte length of the complete view, before display truncation.
+    pub fn byte_len(self) -> usize {
+        match self {
+            Self::Bytes(n) => n,
+            Self::Tagged(word) => word >> 1,
+        }
+    }
+}
+
 /// The rendered constants of one function, by value.
 #[derive(Debug, Clone, Default)]
 pub struct Constants {
     shown: IdMap<ValueId, Shown>,
+    slice_lengths: IdMap<ValueId, SliceLength>,
+    pub(super) string_evidence: IdMap<ValueId, StringEvidence>,
+    /// Direct stores of an observed literal pointer, with the matching
+    /// length store only where that word is evidence for the shown extent.
+    pub(super) string_stores: IdMap<ValueId, Option<ValueId>>,
     pub stats: Stats,
     /// The constants a later layer's rule printed (`Hook`).
     hooked: IdSet<ValueId>,
@@ -279,6 +378,23 @@ impl LiteralSource for ImportSlots {
 }
 
 impl Constants {
+    /// Encoding and extent from the original probe, keyed by HIR value.
+    /// No text parsing or additional reads of the image are required.
+    pub fn string_evidence(&self, id: ValueId) -> Option<StringEvidence> {
+        self.string_evidence.get(&id).copied()
+    }
+
+    /// The inferred byte extent of a rendered, length-delimited UTF-8 value.
+    /// A NUL terminator outside this range is neither required nor implied.
+    pub fn slice_len(&self, value: ValueId) -> Option<usize> {
+        self.slice_length(value).map(SliceLength::byte_len)
+    }
+
+    /// The observed word and the interpretation supporting this extent.
+    pub fn slice_length(&self, value: ValueId) -> Option<SliceLength> {
+        self.slice_lengths.get(&value).copied()
+    }
+
     /// A data or function symbol already occupying a generated prefix.
     pub(super) fn names_with_prefix(&self, prefix: &str) -> bool {
         self.shown
@@ -358,8 +474,7 @@ impl Constants {
         (!self.import_slots.0.is_empty()).then_some(&self.import_slots as &dyn LiteralSource)
     }
 
-    /// How the load `value` of an import pointer slot prints: the import's
-    /// address.
+    /// How the load of an import pointer or a constant CFString pointer prints.
     pub fn slot_value(&self, value: ValueId) -> Option<&Shown> {
         if self.slot_values.is_empty() {
             return None;
@@ -388,14 +503,16 @@ impl Constants {
     /// `users` and `reserved` are the literal pass's own reader map and
     /// reserved names of `function`. Only the slots bound to Darwin's stack
     /// guard are kept for the printer (`import_source`).
-    fn name_import_slots(
+    fn name_pointer_slots(
         &mut self,
         function: &Function,
         source: &dyn LiteralSource,
         users: &ByValue<User>,
         reserved: &Reserved<'_>,
+        cf_strings: Option<&dyn CalleeSource>,
     ) {
         let mut loads: Vec<(ValueId, u64, &ImportPointer)> = Vec::new();
+        let mut strings = HashMap::new();
         for block in &function.blocks {
             for &id in &block.body {
                 let value = function.value(id);
@@ -413,6 +530,47 @@ impl Constants {
                     continue;
                 };
                 let Some(import) = source.import_pointer(slot) else {
+                    let Some(callees) = cf_strings else { continue };
+                    if strings.len() >= MAX_TABLE_ADDRESSES && !strings.contains_key(&slot) {
+                        continue;
+                    }
+                    let literal = strings.entry(slot).or_insert_with(|| {
+                        let target = source.cf_string_pointer(slot)?;
+                        let super::names::AddressName::CfString(bytes) =
+                            callees.address_name(target)?
+                        else {
+                            return None;
+                        };
+                        Some((target, super::names::cf_literal(&bytes, target)?))
+                    });
+                    let Some((target, literal)) = literal.as_ref() else {
+                        continue;
+                    };
+                    let uses = classify(function, users, id);
+                    // A dereference or offset may be inspecting the object
+                    // itself. Retain the load and its exact indirection.
+                    if uses.address
+                        || uses.offset
+                        || uses.other
+                        || !(uses.argument || uses.value || uses.compare)
+                    {
+                        continue;
+                    }
+                    let text = if uses.value || uses.compare {
+                        format!("(uint64_t){literal}")
+                    } else {
+                        literal.clone()
+                    };
+                    self.stats.strings += 1;
+                    self.slot_values.insert(
+                        id,
+                        Shown {
+                            text,
+                            shape: Shape::String,
+                            address: *target,
+                            comment: format!(" /* {slot:#x} -> {target:#x}, CFString pointer */"),
+                        },
+                    );
                     continue;
                 };
                 if import.raw == DARWIN_STACK_GUARD {
@@ -500,7 +658,25 @@ pub(crate) struct Uses {
 /// A later layer's rule for a constant no rule here prints (the names
 /// layer, `super::names`): the constant, its address and width, how it is
 /// used, and the names the text already gives a meaning.
-pub(crate) type Hook<'a> = &'a dyn Fn(ValueId, u64, u16, Uses, &Reserved<'_>) -> Option<Shown>;
+pub(crate) type Hook<'a> =
+    &'a dyn Fn(ValueId, u64, u16, Uses, &Reserved<'_>, &AddressFacts, &mut Stats) -> Option<Shown>;
+
+/// A fact is filled only when a particular use can read it. For example,
+/// a load through an address must not suppress a later string argument at
+/// the same address. No value-specific or prototype-specific decision is
+/// cached here.
+#[derive(Default)]
+pub(crate) struct AddressFacts {
+    string: OnceCell<Option<Literal>>,
+    // Raw evidence, never a length guessed for a different SSA value.
+    window: OnceCell<StringWindow>,
+    data: OnceCell<Option<(u64, String)>>,
+    function: OnceCell<Option<(String, bool)>>,
+    kind: OnceCell<FunctionValue>,
+    pub(crate) name: OnceCell<Option<super::names::AddressName>>,
+    pub(crate) short: OnceCell<Option<String>>,
+    pub(crate) probe_allowed: bool,
+}
 
 /// The names the text of a function already gives a meaning: the C words of
 /// [`RESERVED_WORDS`] and the names of the function's variables.
@@ -553,7 +729,7 @@ pub(crate) fn resolve_hooked(
     function_starts: bool,
     hook: Option<Hook<'_>>,
 ) -> Constants {
-    resolve_layered(function, callees, function_starts, hook, None)
+    resolve_layered(function, callees, function_starts, hook, None, None)
 }
 
 /// As `resolve_hooked`, with the selected profile's read limit and names.
@@ -564,18 +740,47 @@ pub(crate) fn resolve_layered(
     function_starts: bool,
     hook: Option<Hook<'_>>,
     profile: Option<&super::profile::SemanticProfile>,
+    table: Option<&super::calls::CallTable>,
 ) -> Constants {
     let mut out = Constants::default();
     let Some(source) = callees.constant_literals() else {
         return out;
     };
+    let thumb_targets = table.map(|table| &table.thumb_targets);
+    let formats = table
+        .map(|t| &t.format_pointers)
+        .filter(|f| !f.windows.is_empty());
+    if let Some(probes) = formats {
+        out.stats.bytes_read = probes.bytes as u32;
+        out.stats.limited = probes.limited;
+    }
     // Candidates in the order the blocks read them, once each.
     let mut seen: IdSet<ValueId> = IdSet::default();
     let mut candidates = Vec::new();
     for block in &function.blocks {
         let mut visit = |value: ValueId| {
-            if candidate(function, value).is_some() && seen.insert(value) {
-                candidates.push(value);
+            if let Some(address) = candidate(function, value)
+                && seen.insert(value)
+            {
+                // Only relax the width and low-address filters for the
+                // exact value whose origin includes the PC computation.
+                // An integer argument equal to this pointer stays numeric.
+                let thumb = thumb_targets.is_some_and(|targets| {
+                    let origin = function.value(value).origin;
+                    !targets.is_empty()
+                        && address != 0
+                        && function.value(value).bits == 32
+                        && !function.origins.truncated(origin)
+                        && function.origins.members(origin).iter().any(|&ix| {
+                            function
+                                .insns
+                                .get(ix as usize)
+                                .is_some_and(|insn| targets.get(&insn.address) == Some(&address))
+                        })
+                });
+                if address >= MIN_ADDRESS || thumb {
+                    candidates.push((value, address, thumb));
+                }
             }
         };
         for &id in block.phis.iter().chain(&block.body) {
@@ -595,75 +800,278 @@ pub(crate) fn resolve_layered(
     let users = users(function);
     let reserved = Reserved::new(function);
     let narrow_addresses = source.narrow_addresses();
-    for id in candidates {
-        let Some(address) = candidate(function, id) else {
-            continue;
-        };
-        let whole = narrow_addresses || function.value(id).bits != 32;
+    let revised = profile.is_some_and(|p| p.has_revision_1());
+    let slices = profile.is_some_and(|p| p.has_revision_3());
+    // Evidence is per value. The need to request a complete window is
+    // shared by address, so an earlier untyped use cannot truncate a later
+    // typed one. No extra read is charged for two uses of the same address.
+    let mut wide_ids = IdSet::default();
+    let mut wide_addresses = IdSet::default();
+    let mut extents = IdMap::default();
+    let mut boundaries = IdMap::default();
+    if slices && let Some(table) = table {
+        let mut starts = IdSet::default();
+        let count = candidates.len().min(MAX_TABLE_USES);
+        for &(id, address, _) in &candidates[..count] {
+            if function.value(id).bits != 64 || users.of(id).len() > MAX_FLOW_STEPS {
+                continue;
+            }
+            let uses = classify_as(function, &users, id, true);
+            if uses.other || uses.compare || !(uses.address || uses.argument || uses.value) {
+                continue;
+            }
+            // A separate read of the next address in the pool supports
+            // the boundary of a possible tagged view. Bare offsets and
+            // integers used only in comparisons are not evidence.
+            starts.insert(address);
+            if uses.address || uses.offset {
+                continue;
+            }
+            if address.is_multiple_of(2) && slices::wide_input(function, &users, table, callees, id)
+            {
+                wide_ids.insert(id);
+                wide_addresses.insert(address);
+            } else if !formats.is_some_and(|f| f.windows.contains_key(&address))
+                && let Some(n) = slices::extent(function, &users, table, callees, id)
+            {
+                extents.insert(id, n);
+            }
+        }
+        boundaries = slices::boundaries(
+            function,
+            &users,
+            table,
+            &candidates[..count],
+            &extents,
+            &starts,
+        );
+        // The same bounded probe pool serves typed inputs, explicit
+        // pointer/length pairs and bare addresses. In large functions,
+        // spend the budget on stronger evidence first, preserving the
+        // order within each class and the separate symbol lookup limit.
+        if count > MAX_CONSTANTS && (!wide_ids.is_empty() || !extents.is_empty()) {
+            candidates[..count].sort_by_key(|(id, _, _)| {
+                if wide_ids.contains(id) {
+                    0
+                } else if extents.contains_key(id) {
+                    1
+                } else {
+                    2
+                }
+            });
+        }
+    }
+    let mut cache: HashMap<u64, AddressFacts> = HashMap::new();
+    let mut probes = formats.map_or(0, |f| f.windows.len());
+    let mut visits = 0;
+    for (id, address, thumb) in candidates {
+        if revised && visits == MAX_TABLE_USES {
+            out.stats.limited = true;
+            break;
+        }
+        let whole = thumb || narrow_addresses || function.value(id).bits != 32;
         let uses = classify_as(function, &users, id, whole);
         // A 32-bit number is taken as an address only where it is used as
         // one.
         if uses.other || narrow_addresses && !(uses.address || uses.offset) {
             continue;
         }
-        if out.stats.examined as usize >= MAX_CONSTANTS
-            || out.stats.bytes_read as usize >= MAX_BYTES
-        {
-            out.stats.limited = true;
-            break;
-        }
-        out.stats.examined += 1;
+        visits += 1;
+        let mut uncached = AddressFacts::default();
+        let facts = if revised {
+            let full = cache.len() >= MAX_TABLE_ADDRESSES;
+            match cache.entry(address) {
+                std::collections::hash_map::Entry::Occupied(hit) => hit.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) if !full => {
+                    out.stats.examined += 1;
+                    slot.insert(AddressFacts::default())
+                }
+                _ => {
+                    out.stats.limited = true;
+                    continue;
+                }
+            }
+        } else {
+            if out.stats.examined as usize >= MAX_CONSTANTS
+                || out.stats.bytes_read as usize >= MAX_BYTES
+            {
+                out.stats.limited = true;
+                break;
+            }
+            out.stats.examined += 1;
+            &mut uncached
+        };
         let bits = function.value(id).bits;
-        let string = (!uses.address && !uses.offset && !uses.compare)
+        let may_be_string = !uses.address && !uses.offset && !uses.compare;
+        let probed = formats.and_then(|f| f.windows.get(&address));
+        if may_be_string && facts.string.get().is_none() {
+            facts.probe_allowed = probed.is_some()
+                || !revised
+                || probes < MAX_CONSTANTS && (out.stats.bytes_read as usize) < MAX_BYTES;
+            if probed.is_none() {
+                probes += 1;
+            }
+        }
+        let string = may_be_string
             .then(|| {
-                // A short read first: most strings end within it.
-                let mut read = |max: usize, retry: bool| {
-                    let left = MAX_BYTES.checked_sub(out.stats.bytes_read as usize);
-                    let available = if bounded_reads {
-                        // Each successful probe also charges the preceding byte.
-                        left?.checked_sub(1)?
-                    } else {
-                        // With exactly 256 left, a full first probe charged 257.
-                        // Released builds wrapped the subtraction and requested
-                        // the full retry. Preserve that request in every build.
-                        left.unwrap_or(max)
-                    };
-                    let max = max.min(available);
-                    let answer = if function_starts && retry {
-                        source.layer_literal_retry(address, max)?
-                    } else if function_starts {
-                        WindowAnswer::Bytes(source.layer_string_window(address, max)?)
-                    } else {
-                        WindowAnswer::Bytes(source.string_window(address, max)?)
-                    };
-                    out.stats.bytes_read += answer.charged_len(max) as u32 + 1;
-                    // A retry may consume the last byte on the last constant.
-                    if bounded_reads && out.stats.bytes_read as usize == MAX_BYTES {
-                        out.stats.limited = true;
-                    }
-                    answer.into_bytes()
-                };
-                let window = read(FIRST_READ_BYTES, false)?;
-                let ended = window.bytes.len() < FIRST_READ_BYTES
-                    || (!window.wide && window.bytes.contains(&0));
-                if let Some(literal) = string_literal(&window, address) {
-                    return Some(literal);
-                }
-                if ended {
-                    return None;
-                }
-                string_literal(&read(MAX_STRING_BYTES.saturating_add(2), true)?, address)
+                facts
+                    .string
+                    .get_or_init(|| {
+                        if !facts.probe_allowed {
+                            out.stats.limited = true;
+                            return None;
+                        }
+                        // A short read first: most strings end within it.
+                        let mut read = |max: usize, retry: bool| {
+                            let left = MAX_BYTES.checked_sub(out.stats.bytes_read as usize);
+                            let available = if bounded_reads {
+                                // Each successful probe also charges the preceding byte.
+                                left?.checked_sub(1)?
+                            } else {
+                                // With exactly 256 left, a full first probe charged 257.
+                                // Released builds wrapped the subtraction and requested
+                                // the full retry. Preserve that request in every build.
+                                left.unwrap_or(max)
+                            };
+                            let max = max.min(available);
+                            let answer = if thumb {
+                                WindowAnswer::Bytes(source.thumb_string_window(address, max)?)
+                            } else if function_starts && retry {
+                                source.layer_literal_retry(address, max)?
+                            } else if function_starts {
+                                WindowAnswer::Bytes(source.layer_string_window(address, max)?)
+                            } else {
+                                WindowAnswer::Bytes(source.string_window(address, max)?)
+                            };
+                            out.stats.bytes_read += answer.charged_len(max) as u32 + 1;
+                            // A retry may consume the last byte on the last constant.
+                            if bounded_reads && out.stats.bytes_read as usize == MAX_BYTES {
+                                out.stats.limited = true;
+                            }
+                            answer.into_bytes()
+                        };
+                        let window = match probed {
+                            Some(window) => window.clone()?,
+                            None => read(FIRST_READ_BYTES, false)?,
+                        };
+                        // A zero inside a wide code unit is not a terminator.
+                        // Once an actual terminator is observed, another 4 KiB
+                        // cannot repair an invalid C string or a UTF-8 view
+                        // spanning that NUL. Save that budget for later uses.
+                        let typed = window.wide && wide_addresses.contains(&address);
+                        let wide_ended = (typed || (slices && window.is_utf16(address)))
+                            && window.bytes.as_chunks::<2>().0.contains(&[0, 0]);
+                        let ended = window.bytes.len() < FIRST_READ_BYTES
+                            || if slices && (typed || window.is_utf16(address)) {
+                                wide_ended
+                            } else {
+                                (slices || !window.wide) && window.bytes.contains(&0)
+                            };
+                        let mut literal = decode_window(&window, address, slices);
+                        let needs_wide = typed && !wide_ended;
+                        let mut observed = window;
+                        if (literal.is_none() || needs_wide)
+                            && !ended
+                            && let Some(full) = read(MAX_STRING_BYTES.saturating_add(2), true)
+                        {
+                            literal = decode_window(&full, address, slices);
+                            if full.bytes.len() > observed.bytes.len() {
+                                observed = full;
+                            }
+                        }
+                        if slices {
+                            let _ = facts.window.set(observed);
+                        }
+                        literal
+                    })
+                    .as_ref()
             })
             .flatten();
-        if let Some(literal) = string {
+        let typed_wide =
+            wide_ids.contains(&id) && facts.window.get().is_some_and(|window| window.wide);
+        let wide = typed_wide
+            .then(|| decode_wide(facts.window.get()?, true))
+            .flatten();
+        let string = if typed_wide { wide.as_ref() } else { string };
+        // A format argument takes priority even if its contents turn out
+        // malformed. A following variadic integer cannot certify its extent.
+        let slice = if slices
+            && may_be_string
+            && probed.is_none()
+            && !typed_wide
+            && (uses.value || uses.argument)
+            && let Some(window) = facts.window.get()
+            && let Some(&n) = extents.get(&id)
+            && let Some(&ends) = boundaries.get(&id)
+            && let Some((literal, length)) = slices::interpret(window, n, ends)
+        {
+            let n = length.byte_len();
+            // A complete C literal already says as much when its observed
+            // length agrees. A longer pooled literal must not hide a prefix.
+            if window.bytes.get(n) == Some(&0) && string == Some(&literal) {
+                None
+            } else {
+                out.slice_lengths.insert(id, length);
+                Some(literal)
+            }
+        } else {
+            None
+        };
+        if let Some(literal) = slice.as_ref().or(string) {
+            if slices
+                && let Some(window) = facts.window.get()
+                && let Some(observed) = StringEvidence::from_window(
+                    window,
+                    address,
+                    out.slice_length(id),
+                    typed_wide,
+                    literal.truncated.is_some(),
+                )
+            {
+                out.string_evidence.insert(id, observed);
+                if bits == 64 {
+                    for &user in users.of(id) {
+                        let User::Value(store) = user else { continue };
+                        let Op::Store { v, addr, .. } = function.value(store).op else {
+                            continue;
+                        };
+                        if v != id
+                            || v == addr
+                            || function.value(addr).bits != 64
+                            || function.memory_order(store).is_some()
+                        {
+                            continue;
+                        }
+                        let length = observed.slice.and_then(|length| {
+                            let raw = match length {
+                                SliceLength::Bytes(n) | SliceLength::Tagged(n) => n,
+                            };
+                            let (word, other) = slices::store_length(function, &users, store, id)?;
+                            (word == raw).then_some(other)
+                        });
+                        out.string_stores.insert(store, length);
+                    }
+                }
+            }
             let text = if uses.value {
                 format!("(uint{bits}_t){}", literal.text)
             } else {
-                literal.text
+                literal.text.clone()
             };
-            let comment = match literal.truncated {
-                Some(length) => format!(" /* {address:#x}, truncated, {length} bytes */"),
-                None => format!(" /* {address:#x} */"),
+            let comment = match (out.slice_length(id), literal.truncated) {
+                (Some(SliceLength::Tagged(word)), cut) => {
+                    let suffix = if cut.is_some() { ", truncated" } else { "" };
+                    let n = word >> 1;
+                    format!(
+                        " /* {address:#x}, possible tagged UTF-8 slice, {n} bytes from {word}{suffix} */"
+                    )
+                }
+                (Some(SliceLength::Bytes(n)), cut) => {
+                    let suffix = if cut.is_some() { ", truncated" } else { "" };
+                    format!(" /* {address:#x}, inferred UTF-8 slice, {n} bytes{suffix} */")
+                }
+                (None, Some(length)) => format!(" /* {address:#x}, truncated, {length} bytes */"),
+                (None, None) => format!(" /* {address:#x} */"),
             };
             out.stats.strings += 1;
             out.shown.insert(
@@ -677,23 +1085,28 @@ pub(crate) fn resolve_layered(
             );
             continue;
         }
-        let Some((start, name)) = source.data_symbol(address) else {
+        let Some((start, name)) = facts.data.get_or_init(|| source.data_symbol(address)) else {
             if function_starts
                 && !uses.address
                 && !uses.offset
+                && let Some((name, inferred)) = facts
+                    .function
+                    .get_or_init(|| callees.function_start(address))
                 && let Some(shown) = function_name(
-                    callees,
+                    name,
+                    *inferred,
                     address,
                     bits,
                     uses.value,
                     &reserved,
-                    code_addresses.then_some(source),
+                    code_addresses
+                        .then(|| *facts.kind.get_or_init(|| source.function_value(address))),
                 )
             {
                 out.stats.names += 1;
                 out.shown.insert(id, shown);
             } else if let Some(hook) = hook
-                && let Some(shown) = hook(id, address, bits, uses, &reserved)
+                && let Some(shown) = hook(id, address, bits, uses, &reserved, facts, &mut out.stats)
             {
                 match shown.shape {
                     Shape::String => out.stats.strings += 1,
@@ -704,7 +1117,7 @@ pub(crate) fn resolve_layered(
             }
             continue;
         };
-        if !identifier(&name) || generated_name(&name) || reserved.contains(&name) {
+        if !identifier(name) || generated_name(name) || reserved.contains(name) {
             continue;
         }
         let offset = address - start;
@@ -728,7 +1141,13 @@ pub(crate) fn resolve_layered(
         );
     }
     if import_slots {
-        out.name_import_slots(function, source, &users, &reserved);
+        out.name_pointer_slots(
+            function,
+            source,
+            &users,
+            &reserved,
+            revised.then_some(callees),
+        );
     }
     out
 }
@@ -738,23 +1157,23 @@ pub(crate) fn resolve_layered(
 /// comment. A value (stored, returned, joined) takes the integer cast C
 /// needs for a function designator.
 fn function_name(
-    callees: &dyn CalleeSource,
+    name: &str,
+    inferred: bool,
     address: u64,
     bits: u16,
     value: bool,
     reserved: &Reserved<'_>,
-    symbols: Option<&dyn LiteralSource>,
+    symbols: Option<FunctionValue>,
 ) -> Option<Shown> {
-    let (name, inferred) = callees.function_start(address)?;
     let generated = format!("sub_{address:x}");
-    let usable = identifier(&name) && !reserved.contains(&name);
-    if let Some(symbol) = symbols.map(|s| s.function_value(address))
+    let usable = identifier(name) && !reserved.contains(name);
+    if let Some(symbol) = symbols
         && !inferred
         && (!usable || symbol != FunctionValue::Exact)
     {
         // Use the display spelling for the annotation only. In particular,
         // a section-defined data symbol must not infer a code pointer.
-        let label = super::callees::c_identifier(&name);
+        let label = super::callees::c_identifier(name);
         return Some(Shown {
             text: format!("(uint{bits}_t){address:#x}"),
             shape: if symbol == FunctionValue::Data {
@@ -766,11 +1185,11 @@ fn function_name(
             comment: format!(" /* {label} */"),
         });
     }
-    let name = if usable { name } else { generated.clone() };
+    let name = if usable { name } else { &generated };
     let text = if value {
         format!("(uint{bits}_t){name}")
     } else {
-        name.clone()
+        name.to_owned()
     };
     let comment = match (inferred, name == generated) {
         (true, _) => " /* inferred function start */".to_owned(),
@@ -785,9 +1204,8 @@ fn function_name(
     })
 }
 
-/// The address a value stands for when it is an integer constant that can
-/// be one: 64 bits, or 32 bits (read as an address only after a zero
-/// extension to 64), at least [`MIN_ADDRESS`].
+/// Integer constants whose width can hold a pointer. The caller checks
+/// the minimum address and evidence of a native 32-bit pointer.
 fn candidate(function: &Function, id: ValueId) -> Option<u64> {
     let value = function.values.get(id as usize)?;
     let Op::Const(constant) = value.op else {
@@ -801,8 +1219,7 @@ fn candidate(function: &Function, id: ValueId) -> Option<u64> {
     } else {
         u128::from(u32::MAX)
     };
-    let address = u64::try_from(constant.get() & mask).ok()?;
-    (address >= MIN_ADDRESS).then_some(address)
+    u64::try_from(constant.get() & mask).ok()
 }
 
 /// Every reader of every value the blocks hold.
@@ -953,48 +1370,74 @@ pub struct Literal {
 /// line feed and carriage return. The string must end within
 /// [`MAX_STRING_BYTES`] bytes.
 pub fn string_literal(window: &StringWindow, address: u64) -> Option<Literal> {
+    decode_window(window, address, false)
+}
+
+fn decode_wide(window: &StringWindow, readable: bool) -> Option<Literal> {
+    let bytes = &window.bytes;
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    if units.len() * 2 + 2 > bytes.len() {
+        return None; // no terminator within the bytes read
+    }
+    let text: String = char::decode_utf16(units.iter().copied())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    if text.chars().count() < 2 || !text.chars().all(textual) {
+        return None;
+    }
+    let (body, truncated) = escape_chars_mode(text.chars(), true, readable);
+    Some(Literal {
+        text: format!("L\"{body}\""),
+        truncated: truncated.then_some(units.len() * 2),
+    })
+}
+
+fn decode_window(window: &StringWindow, address: u64, readable: bool) -> Option<Literal> {
     let bytes = &window.bytes;
     let starts = window.pure || matches!(window.previous, None | Some(0));
     if window.is_utf16(address) {
         if !starts || bytes.first() == Some(&0) {
             return None;
         }
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .take_while(|&unit| unit != 0)
-            .collect();
-        if units.len() * 2 + 2 > bytes.len() {
-            return None; // no terminator within the bytes read
-        }
-        let text: String = char::decode_utf16(units.iter().copied())
-            .collect::<Result<_, _>>()
-            .ok()?;
-        if text.chars().count() < 2 || !text.chars().all(textual) {
-            return None;
-        }
-        let (body, truncated) = escape_chars(text.chars(), true);
-        return Some(Literal {
-            text: format!("L\"{body}\""),
-            truncated: truncated.then_some(units.len() * 2),
-        });
-    }
-    if !starts {
-        return None;
+        return decode_wide(window, readable);
     }
     let end = bytes.iter().position(|&byte| byte == 0)?;
     let run = &bytes[..end];
     if !window.pure {
         let text = std::str::from_utf8(run).ok()?;
+        // A linker may pool a UTF-8 suffix directly behind another word.
+        // Permit a nonzero predecessor only at a scalar boundary, with
+        // two leading East Asian letters and a valid terminated run.
+        if !starts
+            && !(readable
+                && matches!(window.previous, Some(0x20..=0x7e | 0x80..=0xbf))
+                && text
+                    .chars()
+                    .take_while(|&c| east_asian_letter(c))
+                    .take(2)
+                    .count()
+                    == 2)
+        {
+            return None;
+        }
         if text.chars().count() < 2 || !text.chars().all(textual) {
             return None;
         }
     }
-    let (body, truncated) = escape_bytes(run);
+    let (body, truncated) = escape_bytes(run, readable);
     Some(Literal {
         text: format!("\"{body}\""),
         truncated: truncated.then_some(run.len()),
     })
+}
+
+fn east_asian_letter(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+                | '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | '\u{ac00}'..='\u{d7a3}')
 }
 
 /// A character text holds: not a control character other than tab, line
@@ -1005,8 +1448,11 @@ fn textual(c: char) -> bool {
 
 /// The body of a C literal for `bytes`: valid UTF-8 as characters, any
 /// other byte as `\x` (see [`Escaper`]). Whether it was cut.
-fn escape_bytes(bytes: &[u8]) -> (String, bool) {
-    let mut escaper = Escaper::default();
+fn escape_bytes(bytes: &[u8], readable: bool) -> (String, bool) {
+    let mut escaper = Escaper {
+        readable,
+        ..Escaper::default()
+    };
     for chunk in bytes.utf8_chunks() {
         for c in chunk.valid().chars() {
             if !escaper.char(c, false) {
@@ -1022,8 +1468,15 @@ fn escape_bytes(bytes: &[u8]) -> (String, bool) {
     (escaper.out, false)
 }
 
-fn escape_chars(chars: impl Iterator<Item = char>, wide: bool) -> (String, bool) {
-    let mut escaper = Escaper::default();
+fn escape_chars_mode(
+    chars: impl Iterator<Item = char>,
+    wide: bool,
+    readable: bool,
+) -> (String, bool) {
+    let mut escaper = Escaper {
+        readable,
+        ..Escaper::default()
+    };
     for c in chars {
         if !escaper.char(c, wide) {
             return (escaper.out, true);
@@ -1032,7 +1485,9 @@ fn escape_chars(chars: impl Iterator<Item = char>, wide: bool) -> (String, bool)
     (escaper.out, false)
 }
 
-/// Writes the body of a C string literal that only printable ASCII spells:
+/// Writes the body of a C string literal. The original mode uses only
+/// printable ASCII. The readable mode also allows a short list of
+/// left-to-right letter ranges, never bidi controls or line separators.
 /// `"`, `\` and `?` (trigraphs) escaped, control characters as their C
 /// escapes or `\x`, a `/` next to `*` or `/` as `\x2f` (so no tool that
 /// strips comments without reading literals sees one), and every other
@@ -1043,6 +1498,7 @@ fn escape_chars(chars: impl Iterator<Item = char>, wide: bool) -> (String, bool)
 /// the escape cannot run into it.
 #[derive(Default)]
 struct Escaper {
+    readable: bool,
     out: String,
     chars: usize,
     /// The last thing written was a `\x` escape.
@@ -1092,7 +1548,7 @@ impl Escaper {
             self.push_hex(0x2f);
             return true;
         }
-        if c.is_ascii_graphic() || c == ' ' {
+        if c.is_ascii_graphic() || c == ' ' || self.readable && east_asian_letter(c) {
             if self.hex && c.is_ascii_hexdigit() {
                 self.out.push_str("\"\"");
             }

@@ -156,6 +156,57 @@ enum LookupScanKind {
     Other,
 }
 
+fn validate_origin(
+    root: &Path,
+    binary_id: &str,
+    origin_id: Option<&str>,
+) -> Result<Option<String>> {
+    origin_id
+        .map(|id| -> Result<_> {
+            let entry = store::read_child_origin(root, id)?;
+            ensure!(
+                entry.get("binary_id").and_then(serde_json::Value::as_str) == Some(binary_id),
+                "origin ID belongs to a different binary",
+            );
+            Ok(id.to_ascii_lowercase())
+        })
+        .transpose()
+}
+
+#[derive(Debug, Serialize)]
+pub struct XmlPage {
+    pub binary_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_id: Option<String>,
+    #[serde(flatten)]
+    pub document: android_resources::xml::Page,
+}
+
+/// Validate a binary XML child and its optional ZIP provenance. Pages use
+/// the source digest directly and never reuse a resource-table artifact.
+pub fn xml_page(
+    root: &Path,
+    binary_id: &str,
+    origin_id: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<XmlPage> {
+    store::validate_binary_id(binary_id)?;
+    ensure!(
+        (1..=MAX_PAGE_ROWS).contains(&limit),
+        "Android XML row limit must be 1 to 64"
+    );
+    let binary_id = binary_id.to_ascii_lowercase();
+    let origin_id = validate_origin(root, &binary_id, origin_id)?;
+    let bytes = read_verified(root, &binary_id, android_resources::xml::MAX_INPUT_BYTES)?;
+    let document = android_resources::xml::page(&bytes, offset, limit)?;
+    Ok(XmlPage {
+        binary_id,
+        origin_id,
+        document,
+    })
+}
+
 pub fn page(
     root: &Path,
     binary_id: &str,
@@ -376,17 +427,7 @@ fn open(
         "Android resource offset exceeds the row limit"
     );
     let binary_id = binary_id.to_ascii_lowercase();
-    let origin_id = origin_id
-        .map(|id| -> Result<_> {
-            let entry = store::read_child_origin(root, id)?;
-            ensure!(
-                entry.get("binary_id").and_then(serde_json::Value::as_str)
-                    == Some(binary_id.as_str()),
-                "origin ID belongs to a different binary",
-            );
-            Ok(id.to_ascii_lowercase())
-        })
-        .transpose()?;
+    let origin_id = validate_origin(root, &binary_id, origin_id)?;
     let directory = store::object_directory(root, &binary_id, false)?;
     let path = directory.join(PACK_NAME);
     let pack = if resource_id.is_some() {
@@ -838,22 +879,24 @@ fn build_lookup(root: &Path, path: &Path, pack: &mut OpenedPack) -> Result<()> {
     })
 }
 
-fn build(root: &Path, path: &Path, binary_id: &str) -> Result<()> {
-    let source =
-        store::open_snapshot_with_max_bytes(root, binary_id, Some(MAX_INPUT_BYTES as u64))?;
+pub(crate) fn read_verified(root: &Path, binary_id: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    let source = store::open_snapshot_with_max_bytes(root, binary_id, Some(max_bytes as u64))?;
     let input = checked_file(&source, OpenOptions::new().read(true))?;
     ensure!(
-        input.metadata()?.len() <= MAX_INPUT_BYTES as u64,
-        "Android resource table exceeds the input byte limit",
+        input.metadata()?.len() <= max_bytes as u64,
+        "Android resource input exceeds the input byte limit",
     );
     let mut bytes = Vec::new();
-    input
-        .take(MAX_INPUT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    input.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() <= MAX_INPUT_BYTES && digest(&bytes) == binary_id,
+        bytes.len() <= max_bytes && digest(&bytes) == binary_id,
         "Android resource snapshot changed during read or exceeds its byte limit",
     );
+    Ok(bytes)
+}
+
+fn build(root: &Path, path: &Path, binary_id: &str) -> Result<()> {
+    let bytes = read_verified(root, binary_id, MAX_INPUT_BYTES)?;
     let max_payload = payload_limit(bytes.len());
     let resources = android_resources::parse(&bytes)?;
     drop(bytes);

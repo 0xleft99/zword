@@ -30,7 +30,7 @@ pub const DEFAULT_BODY_PROBES: usize = 32;
 pub const MAX_BODY_PROBES: usize = 128;
 const MAX_NAME_QUERY_BYTES: usize = 512;
 const MAX_EVIDENCE_ROWS: usize = 4;
-const GRAPH_LOAD_LIMITS: Limits = Limits {
+pub(crate) const GRAPH_LOAD_LIMITS: Limits = Limits {
     max_instructions: 100_000,
     max_blocks: 10_000,
 };
@@ -41,9 +41,33 @@ const SWEEP_GRAPH_LIMITS: Limits = Limits {
     max_blocks: 2048,
 };
 pub(crate) const SEMANTIC_GRAPH_LIMITS: Limits = Limits {
-    max_instructions: 65_536,
-    max_blocks: 4_096,
+    max_instructions: decompile::limits::MAX_INSTRUCTIONS,
+    max_blocks: decompile::limits::MAX_BLOCKS,
 };
+
+/// A single-function request must be able to read the same graph the
+/// current native pipeline accepts. Do not combine the larger block and
+/// instruction budgets, or expand other architectures' resource limits.
+pub(crate) fn semantic_load_limits(
+    format: &str,
+    arch: &str,
+    instructions: usize,
+    blocks: usize,
+) -> Limits {
+    use decompile::limits::{DENSE_PE_BLOCKS, DENSE_PE_INSTRUCTIONS, MAX_BLOCKS};
+    if format == "pe"
+        && arch == "x86_64"
+        && blocks > MAX_BLOCKS
+        && instructions <= DENSE_PE_INSTRUCTIONS
+    {
+        Limits {
+            max_instructions: DENSE_PE_INSTRUCTIONS,
+            max_blocks: DENSE_PE_BLOCKS,
+        }
+    } else {
+        SEMANTIC_GRAPH_LIMITS
+    }
+}
 
 /// Result state of one sweep candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -587,6 +611,7 @@ pub fn open_image(
         ArtifactKind::Elf
         | ArtifactKind::Pe
         | ArtifactKind::Ne
+        | ArtifactKind::DosMz
         | ArtifactKind::PsxExe
         | ArtifactKind::Gba
         | ArtifactKind::Xbe
@@ -1164,14 +1189,7 @@ fn decompile_at_keeping_with_entry_sync(
             )? {
                 Some(decompiled) => (decompiled, true),
                 None => {
-                    let (graph, _) = store::load_function_graph(
-                        root,
-                        binary_id,
-                        address,
-                        Some(graph_id),
-                        SEMANTIC_GRAPH_LIMITS.max_instructions,
-                        SEMANTIC_GRAPH_LIMITS.max_blocks,
-                    )?;
+                    let graph = store::load_graph_for_text(root, binary_id, address, graph_id)?;
                     let output = render_graph(root, binary_id, graph)?;
                     let saved = decomp_store::save_output(root, binary_id, graph_id, &output)?;
                     kept = Some(output);
@@ -1277,16 +1295,19 @@ fn publish_graph_and_decompilation(
         uniform_index_mode,
     )?;
     let graph_id = staged.artifact_id().to_owned();
+    let read_limits = semantic_load_limits(
+        &graph.format,
+        &graph.architecture,
+        graph.instruction_count,
+        graph.blocks.len(),
+    );
     drop(graph);
     let publish = || match decompile::pipeline::cached_current_for_graph(
         root, binary_id, address, &graph_id, profile,
     ) {
         Ok(None) => {
             let (graph, semantics) = staged.sync_with(|graph| {
-                let graph = graph.load(
-                    SEMANTIC_GRAPH_LIMITS.max_instructions,
-                    SEMANTIC_GRAPH_LIMITS.max_blocks,
-                )?;
+                let graph = graph.load(read_limits.max_instructions, read_limits.max_blocks)?;
                 let output = render_graph(root, binary_id, graph)?;
                 let staged = decomp_store::stage_output(root, binary_id, &graph_id, &output)?;
                 anyhow::Ok((staged, output))
@@ -1360,6 +1381,60 @@ mod tests {
             }
             pins = Some(current);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_pe_read_budget_does_not_combine_the_two_ceilings() {
+        for (format, arch, insns, blocks) in [
+            ("elf", "x86_64", 8_192, 4_097),
+            ("pe", "aarch64", 8_192, 4_097),
+            ("pe", "x86_64", 16_385, 4_097),
+            ("pe", "x86_64", 16_384, 4_096),
+        ] {
+            assert_eq!(
+                semantic_load_limits(format, arch, insns, blocks),
+                SEMANTIC_GRAPH_LIMITS
+            );
+        }
+        assert_eq!(
+            semantic_load_limits("pe", "x86_64", 16_384, 8_192),
+            Limits {
+                max_instructions: 16_384,
+                max_blocks: 8_192
+            }
+        );
+    }
+
+    #[test]
+    fn dense_pe_pins_are_readable_on_cold_and_warm_paths() -> Result<()> {
+        let scratch = fixtures::Scratch::new("dense-pe-cold");
+        let mut bytes = [0xeb, 0x00].repeat(4_096);
+        bytes.extend_from_slice(&[0xb8, 7, 0, 0, 0, 0xc3]);
+        let path = fixtures::write(&scratch.0, &fixtures::pe64_sections(&bytes, &[0; 8]));
+        let root = scratch.0.join("store");
+        let engine = crate::Engine::new(&root)?;
+        let address = 0x1_4000_1000;
+        let first = engine.open(&path)?.decompile(address)?;
+        let pin = first.pin();
+        let page = engine.read_graph(&pin, crate::Page::new(0, 1))?;
+        assert_eq!(page.block_count, 4_097);
+        let graph = store::load_graph_for_text(&root, &pin.binary_id, address, &page.artifact_id)?;
+        assert_eq!(graph.blocks.len(), page.block_count);
+        assert!(
+            store::load_function_graph(
+                &root,
+                &pin.binary_id,
+                address,
+                Some(&page.artifact_id),
+                65_536,
+                4_096
+            )
+            .is_err()
+        );
+        let second = crate::Engine::new(&root)?.open(&path)?.decompile(address)?;
+        assert_eq!(first.text(), second.text());
+        assert_eq!(second.pin(), pin);
         Ok(())
     }
 
@@ -2238,7 +2313,7 @@ mod tests {
             fresh
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-call-cycles-v1")
+                .ends_with("+reachable-disassembly-x64-selected-v1")
         );
         let QuickOutcome::Decompiled(again) = decompile_at(root, &binary_id, 0x1000, 4, || {
             anyhow::bail!("the fresh graph must be reused")
@@ -2348,7 +2423,7 @@ mod tests {
             direct
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-call-cycles-v1")
+                .ends_with("+reachable-disassembly-pe-x64-relative-prefix-v1")
         );
         let text: Vec<&str> = direct
             .decompilation

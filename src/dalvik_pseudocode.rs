@@ -3,7 +3,9 @@
 //! Intrinsics retain Dalvik arithmetic semantics. A wide operand reads or writes
 //! two consecutive slots, low word first, and all inputs are read before writes.
 
-use crate::dalvik_flow::{self, ControlFlow};
+use crate::dalvik_flow::{self, ControlFlow, Index, Mark};
+use crate::dex::DexBytes;
+mod stream;
 use crate::dex::{
     DalvikReferences, DexCodeItem, DexDefinedMethod, DexInstruction, DexPayload, DexTargetKind,
     REFERENCE_BUDGET,
@@ -11,6 +13,14 @@ use crate::dex::{
 use crate::{dalvik_calls, dalvik_exceptions, dalvik_float, dalvik_refs};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
+pub(crate) use stream::render_indexed;
+
+pub(crate) enum Record<'a> {
+    Handler(&'a dalvik_exceptions::DalvikHandlerPage),
+    Line(&'a DalvikPseudocodeLine),
+}
+
+pub(crate) type Emit<'a> = dyn FnMut(Record<'_>) -> anyhow::Result<bool> + 'a;
 
 const MAX_DIAGNOSTICS: usize = 32;
 const MAX_ROW_BYTES: usize = 256;
@@ -80,38 +90,25 @@ pub(crate) fn render(
             diagnostics.push(message);
         }
     };
-    if item.instruction_code_units.checked_mul(2) != Some(code.len()) {
-        failed = true;
-        note("The selected bytes disagree with the code item size.".into());
-    }
-    if item.ins_size > item.registers_size {
-        failed = true;
-        note("Incoming slots exceed the register frame size.".into());
-    }
-    if item.tries_size != 0 && exceptions.is_none() {
-        partial = true;
-        note(
-            "Exception regions and handler reachability are outside the pseudocode profile.".into(),
-        );
-    }
-    // The shorty is a bounded preview. Only a complete shorty can give the
-    // exact incoming slot count, including the instance receiver.
-    let shorty = &method.method.shorty;
-    if !shorty.truncated && !shorty.lossy {
-        let params = shorty.value.as_bytes().get(1..).unwrap_or_default();
-        if params.len() == method.method.parameter_count {
-            let receiver = usize::from(method.access_flags & 0x8 == 0);
-            let incoming = receiver
-                + params
-                    .iter()
-                    .map(|param| if matches!(param, b'J' | b'D') { 2 } else { 1 })
-                    .sum::<usize>();
-            if incoming != usize::from(item.ins_size) {
-                failed = true;
-                note("Encoded incoming slots disagree with the method shorty.".into());
-            }
-        }
-    }
+    check_frame(
+        code.len(),
+        item,
+        method,
+        exceptions.is_some(),
+        &mut failed,
+        &mut partial,
+        &mut note,
+    );
+    let context = RenderContext {
+        code: code.into(),
+        rows,
+        index: None,
+        item,
+        method,
+        fully_decoded,
+        references,
+        array_payloads,
+    };
     let mut lines = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
         let raw = row
@@ -125,68 +122,24 @@ pub(crate) fn render(
         let transfer = flow.transfers.get(index).unwrap_or(&ControlFlow::Unknown);
         let text = match raw {
             Some(raw) if raw.get(..2) == Some(row.opcode_unit.to_le_bytes().as_slice()) => {
-                let decoded = (|| {
-                    if let Some(text) = calls.as_mut().and_then(|calls| calls.take_text(index)) {
-                        return text.map(Some);
-                    }
-                    if let Some(exceptions) = &exceptions {
-                        if row.opcode_unit as u8 == 0x0d {
-                            let target = row.opcode_unit >> 8;
-                            check_register(item, target, false)?;
-                            return match exceptions.handler_entries.get(index) {
-                                Some(true) => Ok(Some(format!("v{target} = caught_exception();"))),
-                                _ if exceptions.partial => Ok(None),
-                                _ => Err("move-exception is outside a declared handler entry"),
-                            };
-                        }
-                        if let Some(text) = dalvik_float::instruction_text(raw, item, row)? {
-                            return Ok(Some(text));
-                        }
-                    }
-                    if let Some(view) = references
-                        && let Some(text) =
-                            dalvik_refs::instruction_text(raw, item, method, row, view)?
-                    {
-                        return Ok(Some(text));
-                    }
-                    instruction_text(
-                        code,
-                        rows,
-                        raw,
-                        item,
-                        method,
-                        row,
-                        transfer,
-                        fully_decoded,
-                        array_payloads,
+                let handler = exceptions.as_ref().map(|analysis| {
+                    (
+                        analysis
+                            .handler_entries
+                            .get(index)
+                            .copied()
+                            .unwrap_or(false),
+                        analysis.partial,
                     )
-                })();
-                match decoded {
-                    Ok(Some(text)) => text,
-                    Ok(None) => {
-                        partial = true;
-                        note(format!(
-                            "L{}: {} is outside the pseudocode profile.",
-                            row.unit_offset, row.mnemonic
-                        ));
-                        format!("opaque {};", row.mnemonic)
-                    }
-                    Err(
-                        reason @ (REFERENCE_BUDGET
-                        | dalvik_calls::FILLED_ARRAY_RUNTIME_UNSUPPORTED
-                        | ARRAY_DATA_BUDGET
-                        | ARRAY_TARGET_UNDECODED),
-                    ) => {
-                        partial = true;
-                        note(format!("L{}: {reason}.", row.unit_offset));
-                        format!("opaque {};", row.mnemonic)
-                    }
-                    Err(reason) => {
-                        failed = true;
-                        note(format!("L{}: {reason}", row.unit_offset));
-                        format!("invalid {};", row.mnemonic)
-                    }
-                }
+                });
+                let decoded = context.lower(
+                    raw,
+                    row,
+                    transfer,
+                    calls.as_mut().and_then(|calls| calls.take_text(index)),
+                    handler,
+                );
+                result_text(decoded, row, &mut failed, &mut partial, &mut note)
             }
             _ => {
                 failed = true;
@@ -255,206 +208,343 @@ pub(crate) fn render(
     }
 }
 
-fn instruction_text(
-    code: &[u8],
-    rows: &[DexInstruction],
-    raw: &[u8],
+fn check_frame(
+    code_len: usize,
     item: &DexCodeItem,
     method: &DexDefinedMethod,
+    exceptions: bool,
+    failed: &mut bool,
+    partial: &mut bool,
+    note: &mut impl FnMut(String),
+) {
+    if item.instruction_code_units.checked_mul(2) != Some(code_len) {
+        *failed = true;
+        note("The selected bytes disagree with the code item size.".into());
+    }
+    if item.ins_size > item.registers_size {
+        *failed = true;
+        note("Incoming slots exceed the register frame size.".into());
+    }
+    if item.tries_size != 0 && !exceptions {
+        *partial = true;
+        note(
+            "Exception regions and handler reachability are outside the pseudocode profile.".into(),
+        );
+    }
+    // The shorty is a bounded preview. Only a complete shorty can give the
+    // exact incoming slot count, including the instance receiver.
+    let shorty = &method.method.shorty;
+    if !shorty.truncated && !shorty.lossy {
+        let params = shorty.value.as_bytes().get(1..).unwrap_or_default();
+        if params.len() == method.method.parameter_count {
+            let receiver = usize::from(method.access_flags & 0x8 == 0);
+            let incoming = receiver
+                + params
+                    .iter()
+                    .map(|param| if matches!(param, b'J' | b'D') { 2 } else { 1 })
+                    .sum::<usize>();
+            if incoming != usize::from(item.ins_size) {
+                *failed = true;
+                note("Encoded incoming slots disagree with the method shorty.".into());
+            }
+        }
+    }
+}
+fn result_text(
+    decoded: Result<Option<String>, &'static str>,
     row: &DexInstruction,
-    transfer: &ControlFlow,
+    failed: &mut bool,
+    partial: &mut bool,
+    note: &mut impl FnMut(String),
+) -> String {
+    match decoded {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            *partial = true;
+            note(format!(
+                "L{}: {} is outside the pseudocode profile.",
+                row.unit_offset, row.mnemonic
+            ));
+            format!("opaque {};", row.mnemonic)
+        }
+        Err(
+            reason @ (REFERENCE_BUDGET
+            | dalvik_calls::FILLED_ARRAY_RUNTIME_UNSUPPORTED
+            | dalvik_calls::POLYMORPHIC_UNSUPPORTED
+            | ARRAY_DATA_BUDGET
+            | ARRAY_TARGET_UNDECODED),
+        ) => {
+            *partial = true;
+            note(format!("L{}: {reason}.", row.unit_offset));
+            format!("opaque {};", row.mnemonic)
+        }
+        Err(reason) => {
+            *failed = true;
+            note(format!("L{}: {reason}", row.unit_offset));
+            format!("invalid {};", row.mnemonic)
+        }
+    }
+}
+
+struct RenderContext<'a> {
+    code: DexBytes<'a>,
+    rows: &'a [DexInstruction],
+    index: Option<&'a Index<'a>>,
+    item: &'a DexCodeItem,
+    method: &'a DexDefinedMethod,
     fully_decoded: bool,
+    references: Option<&'a DalvikReferences<'a>>,
     array_payloads: bool,
-) -> Result<Option<String>, &'static str> {
-    if row.payload.is_some() {
-        return Ok(Some(format!(
-            "data {} ({} code units);",
-            row.mnemonic, row.code_units
-        )));
-    }
-    // The structural decoder provides fixed-width executable records.
-    let mut words = [0; 5];
-    for (word, pair) in words.iter_mut().zip(raw.chunks_exact(2)) {
-        *word = u16::from_le_bytes([pair[0], pair[1]]);
-    }
-    let [op, second, third, fourth, fifth] = words;
-    let opcode = op as u8;
-    let aa = op >> 8;
-    let a = aa & 15;
-    let b = aa >> 4;
-    let bb = second & 255;
-    let cc = second >> 8;
-    let register = |index: u16, wide: bool| {
-        check_register(item, index, wide)?;
-        Ok::<String, &'static str>(if wide {
-            format!("wide(v{index})")
-        } else {
-            format!("v{index}")
-        })
-    };
-    let mnemonic = || {
-        row.mnemonic
-            .split('/')
-            .next()
-            .unwrap_or_default()
-            .replace('-', "_")
-    };
-    let text = match opcode {
-        0x00 => "nop;".into(),
-        0x01..=0x06 => {
-            let (dest, src) = match opcode {
-                0x01 | 0x04 => (a, b),
-                0x02 | 0x05 => (aa, second),
-                _ => (second, third),
-            };
-            let wide = opcode >= 0x04;
-            format!("{} = {};", register(dest, wide)?, register(src, wide)?)
+}
+
+impl RenderContext<'_> {
+    fn lower(
+        &self,
+        raw: &[u8],
+        row: &DexInstruction,
+        transfer: &ControlFlow,
+        call: Option<Result<String, &'static str>>,
+        handler: Option<(bool, bool)>,
+    ) -> Result<Option<String>, &'static str> {
+        let Self {
+            code,
+            rows,
+            index,
+            item,
+            method,
+            fully_decoded,
+            references,
+            array_payloads,
+        } = *self;
+        if let Some(text) = call {
+            return text.map(Some);
         }
-        0x0e..=0x11 => {
-            let descriptor = method.method.return_descriptor.value.as_bytes().first();
-            let compatible = matches!(
-                (opcode, descriptor),
-                (0x0e, Some(b'V'))
-                    | (0x0f, Some(b'Z' | b'B' | b'S' | b'C' | b'I' | b'F'))
-                    | (0x10, Some(b'J' | b'D'))
-                    | (0x11, Some(b'L' | b'['))
-            );
-            if !compatible {
-                return Err("Return opcode disagrees with the encoded return descriptor.");
+        if let Some((entry, partial)) = handler {
+            if row.opcode_unit as u8 == 0x0d {
+                let target = row.opcode_unit >> 8;
+                check_register(item, target, false)?;
+                return match (entry, partial) {
+                    (true, _) => Ok(Some(format!("v{target} = caught_exception();"))),
+                    (false, true) => Ok(None),
+                    _ => Err("move-exception is outside a declared handler entry"),
+                };
             }
-            match opcode {
-                0x0e => "return;".into(),
-                0x11 => {
-                    check_register(item, aa, false)?;
-                    return Ok(None);
+            if let Some(text) = dalvik_float::instruction_text(raw, item, row)? {
+                return Ok(Some(text));
+            }
+        }
+        if let Some(view) = references
+            && let Some(text) = dalvik_refs::instruction_text(raw, item, method, row, view)?
+        {
+            return Ok(Some(text));
+        }
+        if row.payload.is_some() {
+            return Ok(Some(format!(
+                "data {} ({} code units);",
+                row.mnemonic, row.code_units
+            )));
+        }
+        // The structural decoder provides fixed-width executable records.
+        let mut words = [0; 5];
+        for (word, pair) in words.iter_mut().zip(raw.as_chunks::<2>().0) {
+            *word = u16::from_le_bytes(*pair);
+        }
+        let [op, second, third, fourth, fifth] = words;
+        let opcode = op as u8;
+        let aa = op >> 8;
+        let a = aa & 15;
+        let b = aa >> 4;
+        let bb = second & 255;
+        let cc = second >> 8;
+        let register = |index: u16, wide: bool| {
+            check_register(item, index, wide)?;
+            Ok::<String, &'static str>(if wide {
+                format!("wide(v{index})")
+            } else {
+                format!("v{index}")
+            })
+        };
+        let mnemonic = || {
+            row.mnemonic
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .replace('-', "_")
+        };
+        let text = match opcode {
+            0x00 => "nop;".into(),
+            0x01..=0x06 => {
+                let (dest, src) = match opcode {
+                    0x01 | 0x04 => (a, b),
+                    0x02 | 0x05 => (aa, second),
+                    _ => (second, third),
+                };
+                let wide = opcode >= 0x04;
+                format!("{} = {};", register(dest, wide)?, register(src, wide)?)
+            }
+            0x0e..=0x11 => {
+                let descriptor = method.method.return_descriptor.value.as_bytes().first();
+                let compatible = matches!(
+                    (opcode, descriptor),
+                    (0x0e, Some(b'V'))
+                        | (0x0f, Some(b'Z' | b'B' | b'S' | b'C' | b'I' | b'F'))
+                        | (0x10, Some(b'J' | b'D'))
+                        | (0x11, Some(b'L' | b'['))
+                );
+                if !compatible {
+                    return Err("Return opcode disagrees with the encoded return descriptor.");
                 }
-                _ => format!("return {};", register(aa, opcode == 0x10)?),
+                match opcode {
+                    0x0e => "return;".into(),
+                    0x11 => {
+                        check_register(item, aa, false)?;
+                        return Ok(None);
+                    }
+                    _ => format!("return {};", register(aa, opcode == 0x10)?),
+                }
             }
-        }
-        0x12..=0x19 => {
-            let immediate32 = i32::from(second) | ((i32::from(third)) << 16);
-            let (dest, bits, immediate) = match opcode {
-                0x12 => (a, 32, i64::from((b as i8) << 4 >> 4)),
-                0x13 => (aa, 32, i64::from(second as i16)),
-                0x14 => (aa, 32, i64::from(immediate32)),
-                0x15 => (aa, 32, i64::from(i32::from(second) << 16)),
-                0x16 => (aa, 64, i64::from(second as i16)),
-                0x17 => (aa, 64, i64::from(immediate32)),
-                0x18 => (
-                    aa,
-                    64,
-                    i64::from(immediate32 as u32)
-                        | (i64::from(fourth) << 32)
-                        | (i64::from(fifth) << 48),
-                ),
-                _ => (aa, 64, i64::from(second) << 48),
-            };
-            format!(
-                "{} = const{bits}({immediate});",
-                register(dest, bits == 64)?
-            )
-        }
-        0x26 if array_payloads => {
-            return fill_array_data_text(code, rows, item, row, fully_decoded);
-        }
-        0x28..=0x2a => match transfer {
-            ControlFlow::Branch {
-                target,
-                fallthrough: None,
-            } => format!("goto L{target};"),
-            _ => return Ok(None),
-        },
-        0x2b..=0x2c => {
-            let reg = register(aa, false)?;
-            let ControlFlow::Switch { cases, default } = transfer else {
+            0x12..=0x19 => {
+                let immediate32 = i32::from(second) | ((i32::from(third)) << 16);
+                let (dest, bits, immediate) = match opcode {
+                    0x12 => (a, 32, i64::from((b as i8) << 4 >> 4)),
+                    0x13 => (aa, 32, i64::from(second as i16)),
+                    0x14 => (aa, 32, i64::from(immediate32)),
+                    0x15 => (aa, 32, i64::from(i32::from(second) << 16)),
+                    0x16 => (aa, 64, i64::from(second as i16)),
+                    0x17 => (aa, 64, i64::from(immediate32)),
+                    0x18 => (
+                        aa,
+                        64,
+                        i64::from(immediate32 as u32)
+                            | (i64::from(fourth) << 32)
+                            | (i64::from(fifth) << 48),
+                    ),
+                    _ => (aa, 64, i64::from(second) << 48),
+                };
+                format!(
+                    "{} = const{bits}({immediate});",
+                    register(dest, bits == 64)?
+                )
+            }
+            0x26 if array_payloads => {
+                return fill_array_data_text(code, rows, index, item, row, fully_decoded);
+            }
+            0x28..=0x2a => match transfer {
+                ControlFlow::Branch {
+                    target,
+                    fallthrough: None,
+                } => format!("goto L{target};"),
+                _ => return Ok(None),
+            },
+            0x2b..=0x2c => {
+                let reg = register(aa, false)?;
+                let (cases, default) = match transfer {
+                    ControlFlow::Switch { cases, default } => (Some(cases), default),
+                    ControlFlow::SwitchTable { default, .. } => (None, default),
+                    _ => return Ok(None),
+                };
+                let Some(cases) =
+                    cases.filter(|cases| index.is_none() || cases.len() <= MAX_SWITCH_CASES)
+                else {
+                    let table = row
+                        .target
+                        .as_ref()
+                        .ok_or("missing switch payload")?
+                        .unit_offset;
+                    return Ok(Some(format!(
+                        "switch_table({reg}, L{table}, base=L{}, default=L{default});",
+                        row.unit_offset
+                    )));
+                };
+                let mut text = format!("switch ({reg}) {{");
+                for (key, target) in cases.iter().take(MAX_SWITCH_CASES) {
+                    let _ = write!(text, " case {key}: goto L{target};");
+                }
+                if cases.len() > MAX_SWITCH_CASES {
+                    text.push_str(" /* additional cases omitted */");
+                }
+                let _ = write!(text, " default: goto L{default}; }}");
+                text
+            }
+            0x31 => format!(
+                "{} = cmp_long({}, {});",
+                register(aa, false)?,
+                register(bb, true)?,
+                register(cc, true)?,
+            ),
+            0x32..=0x3d => {
+                let (lhs, rhs) = if opcode < 0x38 {
+                    (register(a, false)?, register(b, false)?)
+                } else {
+                    (register(aa, false)?, "0".into())
+                };
+                let ControlFlow::Branch {
+                    target,
+                    fallthrough: Some(next),
+                } = transfer
+                else {
+                    return Ok(None);
+                };
+                let comparison =
+                    ["==", "!=", "<", ">=", ">", "<="][usize::from((opcode - 0x32) % 6)];
+                format!("if ({lhs} {comparison} {rhs}) goto L{target}; else goto L{next};")
+            }
+            0x7b..=0x7e | 0x81 | 0x84 | 0x8d..=0x8f => {
+                let dest_wide = matches!(opcode, 0x7d | 0x7e | 0x81);
+                let src_wide = matches!(opcode, 0x7d | 0x7e | 0x84);
+                format!(
+                    "{} = {}({});",
+                    register(a, dest_wide)?,
+                    mnemonic(),
+                    register(b, src_wide)?
+                )
+            }
+            0x90..=0xa5 | 0xb0..=0xc5 => {
+                let (dest, lhs, rhs) = if opcode >= 0xb0 {
+                    (a, a, b)
+                } else {
+                    (aa, bb, cc)
+                };
+                let operation = if opcode >= 0xb0 {
+                    opcode - 0x20
+                } else {
+                    opcode
+                };
+                let wide = operation >= 0x9b;
+                format!(
+                    "{} = {}({}, {});",
+                    register(dest, wide)?,
+                    mnemonic(),
+                    register(lhs, wide)?,
+                    register(rhs, wide && operation < 0xa3)?,
+                )
+            }
+            0xd0..=0xe2 => {
+                let (dest, src, literal) = if opcode < 0xd8 {
+                    (a, b, second as i16)
+                } else {
+                    (aa, bb, i16::from(cc as i8))
+                };
+                format!(
+                    "{} = {}({}, {literal});",
+                    register(dest, false)?,
+                    mnemonic(),
+                    register(src, false)?,
+                )
+            }
+            _ => {
+                check_opaque_registers(item, row, words)?;
                 return Ok(None);
-            };
-            let mut text = format!("switch ({reg}) {{");
-            for (key, target) in cases.iter().take(MAX_SWITCH_CASES) {
-                let _ = write!(text, " case {key}: goto L{target};");
             }
-            if cases.len() > MAX_SWITCH_CASES {
-                text.push_str(" /* additional cases omitted */");
-            }
-            let _ = write!(text, " default: goto L{default}; }}");
-            text
-        }
-        0x31 => format!(
-            "{} = cmp_long({}, {});",
-            register(aa, false)?,
-            register(bb, true)?,
-            register(cc, true)?,
-        ),
-        0x32..=0x3d => {
-            let (lhs, rhs) = if opcode < 0x38 {
-                (register(a, false)?, register(b, false)?)
-            } else {
-                (register(aa, false)?, "0".into())
-            };
-            let ControlFlow::Branch {
-                target,
-                fallthrough: Some(next),
-            } = transfer
-            else {
-                return Ok(None);
-            };
-            let comparison = ["==", "!=", "<", ">=", ">", "<="][usize::from((opcode - 0x32) % 6)];
-            format!("if ({lhs} {comparison} {rhs}) goto L{target}; else goto L{next};")
-        }
-        0x7b..=0x7e | 0x81 | 0x84 | 0x8d..=0x8f => {
-            let dest_wide = matches!(opcode, 0x7d | 0x7e | 0x81);
-            let src_wide = matches!(opcode, 0x7d | 0x7e | 0x84);
-            format!(
-                "{} = {}({});",
-                register(a, dest_wide)?,
-                mnemonic(),
-                register(b, src_wide)?
-            )
-        }
-        0x90..=0xa5 | 0xb0..=0xc5 => {
-            let (dest, lhs, rhs) = if opcode >= 0xb0 {
-                (a, a, b)
-            } else {
-                (aa, bb, cc)
-            };
-            let operation = if opcode >= 0xb0 {
-                opcode - 0x20
-            } else {
-                opcode
-            };
-            let wide = operation >= 0x9b;
-            format!(
-                "{} = {}({}, {});",
-                register(dest, wide)?,
-                mnemonic(),
-                register(lhs, wide)?,
-                register(rhs, wide && operation < 0xa3)?,
-            )
-        }
-        0xd0..=0xe2 => {
-            let (dest, src, literal) = if opcode < 0xd8 {
-                (a, b, second as i16)
-            } else {
-                (aa, bb, i16::from(cc as i8))
-            };
-            format!(
-                "{} = {}({}, {literal});",
-                register(dest, false)?,
-                mnemonic(),
-                register(src, false)?,
-            )
-        }
-        _ => {
-            check_opaque_registers(item, row, words)?;
-            return Ok(None);
-        }
-    };
-    Ok(Some(text))
+        };
+        Ok(Some(text))
+    }
 }
 
 fn fill_array_data_text(
-    code: &[u8],
+    code: DexBytes<'_>,
     rows: &[DexInstruction],
+    index: Option<&Index<'_>>,
     item: &DexCodeItem,
     row: &DexInstruction,
     fully_decoded: bool,
@@ -466,12 +556,20 @@ fn fill_array_data_text(
         .as_ref()
         .filter(|target| matches!(target.kind, DexTargetKind::ArrayDataPayload))
         .ok_or("fill-array-data has no array payload target")?;
-    let index = match rows.binary_search_by_key(&target.unit_offset, |row| row.unit_offset) {
-        Ok(index) => index,
-        Err(_) if !fully_decoded => return Err(ARRAY_TARGET_UNDECODED),
-        Err(_) => return Err("fill-array-data target is not a decoded payload boundary"),
+    let indexed;
+    let payload = match index {
+        Some(all) if all.has(target.unit_offset, Mark::Start) => {
+            indexed = all
+                .decode(target.unit_offset)
+                .map_err(|(_, issue)| issue.message)?;
+            &indexed
+        }
+        _ => match rows.binary_search_by_key(&target.unit_offset, |row| row.unit_offset) {
+            Ok(i) => &rows[i],
+            Err(_) if !fully_decoded => return Err(ARRAY_TARGET_UNDECODED),
+            Err(_) => return Err("fill-array-data target is not a decoded payload boundary"),
+        },
     };
-    let payload = &rows[index];
     let Some(DexPayload::ArrayData {
         element_width,
         size,
@@ -487,7 +585,7 @@ fn fill_array_data_text(
         .ok()
         .and_then(|size| size.checked_mul(width))
         .ok_or("fill-array-data payload length overflows")?;
-    if data_bytes > array_data_budget(width) {
+    if data_bytes > array_data_budget(width) && index.is_none() {
         return Err(ARRAY_DATA_BUDGET);
     }
     let payload_start = target
@@ -503,14 +601,20 @@ fn fill_array_data_text(
     let data_start = payload_start
         .checked_add(8)
         .ok_or("fill-array-data payload offset overflows")?;
+    if data_bytes > array_data_budget(width) {
+        return Ok(Some(format!(
+            "fill_array_data(v{array}, L{}, element_width={width}, count={size});",
+            target.unit_offset
+        )));
+    }
     let data = code
-        .get(
+        .window(
             data_start
                 ..data_start
                     .checked_add(data_bytes)
                     .ok_or("fill-array-data payload length overflows")?,
         )
-        .ok_or("fill-array-data payload bytes are truncated")?;
+        .map_err(|_| "fill-array-data payload bytes are truncated")?;
     let mut text = format!(
         "fill_array_data(v{array}, L{}, element_width={width}, raw_bits=[",
         target.unit_offset
@@ -776,8 +880,9 @@ mod tests {
         };
         assert_eq!(
             fill_array_data_text(
-                &[],
+                (&[]).into(),
                 &[instruction.clone(), payload],
+                None,
                 &item,
                 &instruction,
                 true

@@ -34,10 +34,38 @@ pub(crate) fn current() -> Rules {
 /// `AnalysisProfile::Current` was in it. If 0.2.7 has a bit and a profile for
 /// its changes, the row of 0.2.6 is `current()` without the bit under
 /// `AnalysisProfile::PreOutputs027`. A row stays for good.
-pub(crate) fn releases() -> [Rules; 1] {
+pub(crate) fn releases() -> [Rules; 8] {
     [
-        // 0.2.6
         current(),
+        // Text revisions, with the same graph rules.
+        Rules {
+            graph: AnalysisProfile::Current,
+            text: profile::revision_6(),
+        },
+        Rules {
+            graph: AnalysisProfile::Current,
+            text: profile::revision_5(),
+        },
+        Rules {
+            graph: AnalysisProfile::Current,
+            text: profile::revision_4(),
+        },
+        Rules {
+            graph: AnalysisProfile::Current,
+            text: profile::revision_3(),
+        },
+        Rules {
+            graph: AnalysisProfile::Current,
+            text: profile::revision_2(),
+        },
+        Rules {
+            graph: AnalysisProfile::Current,
+            text: profile::revision_1(),
+        },
+        Rules {
+            graph: AnalysisProfile::Current,
+            text: profile::outputs_026(),
+        },
     ]
 }
 
@@ -51,7 +79,16 @@ mod tests {
     #[test]
     fn the_request_of_every_release_is_listed() {
         const REQUEST_026: profile::ProfileId = 340_281_717_883_521_661_600_099_696_051_002_257_493;
-        let released = [("0.2.6", REQUEST_026, 61)];
+        let released = [
+            ("revision 7", REQUEST_026 | profile::OUTPUT_REVISION_7, 61),
+            ("revision 6", REQUEST_026 | profile::OUTPUT_REVISION_6, 61),
+            ("revision 5", REQUEST_026 | profile::OUTPUT_REVISION_5, 61),
+            ("revision 4", REQUEST_026 | profile::OUTPUT_REVISION_4, 61),
+            ("revision 3", REQUEST_026 | profile::OUTPUT_REVISION_3, 61),
+            ("revision 2", REQUEST_026 | profile::OUTPUT_REVISION_2, 61),
+            ("revision 1", REQUEST_026 | profile::OUTPUT_REVISION_1, 61),
+            ("0.2.6", REQUEST_026, 61),
+        ];
         let listed = releases().map(|rules| (rules.text.id, rules.text.ir_schema));
         assert_eq!(listed, released.map(|(_, id, schema)| (id, schema)));
         assert_eq!(listed[0].0, current().text.id);

@@ -185,12 +185,8 @@ fn a32(word: u32) -> Option<Effect> {
     }
     let condition = word >> 28;
     // CPS without a mode change: 1111 0001 0000 imod 0 0 0000 000 A I F 0 00000.
-    if word & 0xfff3_fe3f == 0xf100_0000 {
-        let imod = (word >> 18) & 3;
-        return match imod {
-            2 | 3 => interrupt_mask(imod == 3, (word >> 6) & 7),
-            _ => None,
-        };
+    if let Some((disable, flags)) = crate::arm32::a32_interrupt_mask(word) {
+        return interrupt_mask(disable, flags);
     }
     if condition != 14 {
         return None;

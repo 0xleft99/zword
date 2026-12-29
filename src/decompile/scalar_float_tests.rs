@@ -51,6 +51,7 @@ fn arithmetic_reads_two_scalar_arguments_and_returns_their_lane() {
                     if format == "elf" {
                         (1 << 60)
                             | (1 << 89)
+                            | profile::OUTPUT_REVISION_3
                             | (1 << 93)
                             | (1 << 94)
                             | (1 << 96)
@@ -59,7 +60,7 @@ fn arithmetic_reads_two_scalar_arguments_and_returns_their_lane() {
                             | (1 << 107)
                             | (1 << 108)
                     } else {
-                        (1 << 60) | (1 << 89)
+                        (1 << 60) | (1 << 89) | profile::OUTPUT_REVISION_7
                     }
                 );
                 assert_eq!(status.decompilation.text(), now.decompilation.text());
@@ -142,7 +143,7 @@ fn visible_upper_lanes_mixed_precision_and_calls_keep_the_full_registers() {
         &[0x0f, 0x11, 0x01][..],   // movups [rcx], xmm0
         &[0x0f, 0x11, 0x09],       // movups [rcx], xmm1
         &[0xf3, 0x0f, 0x58, 0xc1], // addss xmm0, xmm1
-        &[0xf2, 0x0f, 0x5f, 0xc1], // maxsd xmm0, xmm1
+        &[0xf2, 0x0f, 0x51, 0xc1], // sqrtsd xmm0, xmm1
         &[0xe8, 0, 1, 0, 0],       // call
     ] {
         let (old, now) = render("pe", &[MULSD, extra, RET]);
@@ -161,8 +162,76 @@ fn visible_upper_lanes_mixed_precision_and_calls_keep_the_full_registers() {
     assert_eq!(old.profile.id, prior.profile.id);
     assert_eq!(
         prior.profile.id ^ now.profile.id,
-        (1 << 105) | (1 << 60) | (1 << 89)
+        (1 << 105) | (1 << 60) | (1 << 89) | profile::OUTPUT_REVISION_7
     );
     assert_eq!(prior.decompilation.text(), now.decompilation.text());
     assert_eq!(old.decompilation.text(), now.decompilation.text());
+}
+
+#[test]
+fn min_and_max_keep_the_sse_operand_order_in_both_precisions() {
+    for (prefix, ty, suffix) in [(0xf2, "double", "sd"), (0xf3, "float", "ss")] {
+        for (op, helper) in [(0x5d, "min"), (0x5f, "max")] {
+            let body = &[&[prefix, 0x0f, op, 0xc1][..], RET];
+            let graph = graph("pe", "x86_64", 0x1000, &[(body, &[])]);
+            let old = pipeline::run(
+                &graph,
+                &pipeline::Context::for_profile(profile::outputs_026()),
+            );
+            let now = pipeline::run(&graph, &pipeline::Context::current());
+            let text = now.decompilation.text();
+            assert!(old.decompilation.text().contains("uint128_t xmm0"));
+            assert!(text.contains(&format!("{ty} xmm0, {ty} xmm1")), "{text}");
+            assert!(
+                text.contains(&format!("return zw_{helper}{suffix}(mxcsr, xmm0, xmm1);")),
+                "{text}"
+            );
+            super::emit::tests::check_citations("min/max", &now);
+        }
+    }
+}
+
+#[test]
+fn msvc_scale_keeps_a_single_scalar_lane_through_both_arms() {
+    use super::tail_paths_tests::{Code, graph_of};
+    // #130, MSVC 19.44 /O2, with RIP-relative constant reads.
+    let blocks: &[(u64, &[Code<'_>])] = &[
+        (
+            0x1020,
+            &[
+                ("f30f5905d80f0000", "next", &[]),
+                ("f30f5805d40f0000", "next", &[]),
+                ("83fa01", "next", &[]),
+                ("7509", "conditional_branch", &[0x103e, 0x1035]),
+            ],
+        ),
+        (
+            0x1035,
+            &[("f30f5905db0f0000", "next", &[]), ("c3", "return", &[])],
+        ),
+        (
+            0x103e,
+            &[("f30f5d05d60f0000", "next", &[]), ("c3", "return", &[])],
+        ),
+    ];
+    let graph = graph_of("pe", "x86_64", blocks);
+    let old = pipeline::run(
+        &graph,
+        &pipeline::Context::for_profile(profile::outputs_026()),
+    );
+    let now = pipeline::run(&graph, &pipeline::Context::current());
+    let text = now.decompilation.text();
+    assert!(old.decompilation.text().contains("uint128_t xmm0"));
+    assert!(
+        text.contains("float sub_1020(float xmm0, uint32_t rdx)"),
+        "{text}"
+    );
+    assert_eq!(text.matches("zw_mulss(").count(), 2, "{text}");
+    assert!(
+        text.contains("zw_addss(") && text.contains("zw_minss("),
+        "{text}"
+    );
+    assert_eq!(now.decompilation.status, DecompilationStatus::Complete);
+    assert_eq!(profile::for_graph(now.profile, &graph), now.profile);
+    super::emit::tests::check_citations("scale", &now);
 }

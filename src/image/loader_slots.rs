@@ -12,6 +12,9 @@ use crate::elf_aps2;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod arm_classes;
+use arm_classes::ArmClassSlots;
+
 const MAX_DYNAMIC_BYTES: u64 = 64 * 1024;
 /// Rows that bind a symbol.
 const MAX_RELOCATIONS: usize = 262_144;
@@ -248,9 +251,28 @@ impl Written {
     /// address of a slot or, with bit 0 set, marks some of the next 31 or 63.
     fn relative(&mut self, table: &[u8], endian: u8) -> Result<()> {
         let word = self.layout.word;
+        self.layout.bitmaps(table, endian, |start, end, marks| {
+            for (slot, bound) in self.words.range_mut(start..end) {
+                if marks >> ((slot - start) / word) & 1 != 0 {
+                    *bound = None;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Layout {
+    fn bitmaps(
+        self,
+        table: &[u8],
+        endian: u8,
+        mut visit: impl FnMut(u64, u64, u64) -> Result<()>,
+    ) -> Result<()> {
+        let word = self.word;
         let mut next: Option<u64> = None;
         for raw in table.chunks_exact(word as usize) {
-            let entry = self.layout.number(raw, 0, endian)?;
+            let entry = self.number(raw, 0, endian)?;
             let (start, marks, count) = if entry & 1 == 0 {
                 ensure!(entry.is_multiple_of(word), "an unaligned RELR slot");
                 (entry, 1, 1)
@@ -262,11 +284,7 @@ impl Written {
                 .checked_add(count * word)
                 .context("a RELR slot past the address space")?;
             next = Some(end);
-            for (slot, bound) in self.words.range_mut(start..end) {
-                if marks >> ((slot - start) / word) & 1 != 0 {
-                    *bound = None;
-                }
-            }
+            visit(start, end, marks)?;
         }
         Ok(())
     }
@@ -338,7 +356,7 @@ impl Image {
     fn loader_imports(&self) -> &Imports {
         self.function_evidence.loader_imports.get_or_init(|| {
             let mut found = Imports::default();
-            if let Err(error) = self.read_loader_imports(&mut found) {
+            if let Err(error) = self.read_loader_tables(&mut found, None) {
                 found = Imports {
                     got: found.got,
                     unread: Some(format!("{error:#}")),
@@ -349,7 +367,13 @@ impl Image {
         })
     }
 
-    fn read_loader_imports(&self, found: &mut Imports) -> Result<()> {
+    // Only the class reader asks for pointer values. The import index never
+    // retains the (potentially much larger) set of data relocations.
+    fn read_loader_tables(
+        &self,
+        found: &mut Imports,
+        classes: Option<&mut ArmClassSlots>,
+    ) -> Result<()> {
         let Some(kinds) = Kinds::of(&self.info.architecture, self.is_power_elfv1()) else {
             return Ok(());
         };
@@ -361,6 +385,7 @@ impl Image {
             (&self.elf_metadata.dynamic_regions_32, Layout { word: 4 })
         };
         let [region] = regions.as_slice() else {
+            ensure!(classes.is_none(), "expected one ARM32 dynamic segment");
             return Ok(());
         };
         let &ElfMetadataRegion {
@@ -375,28 +400,48 @@ impl Image {
             "invalid or excessive ELF dynamic region"
         );
         let mut tags = BTreeMap::new();
+        let mut terminated = false;
         for row in self
             .read_elf_metadata(address, size)?
             .chunks_exact(layout.pair() as usize)
         {
             let tag = layout.number(row, 0, endian)?;
             if tag == 0 {
+                terminated = true;
                 break;
             }
             let value = layout.number(row, layout.word, endian)?;
             // Loaders take the last of two rows, a linker writes one.
-            if tags.insert(tag, value).is_some_and(|known| known != value) && is_read(tag) {
+            if tags.insert(tag, value).is_some_and(|known| known != value)
+                && (is_read(tag) || classes.is_some() && arm_classes::size_tag(tag))
+            {
                 bail!("the dynamic table has two values for its tag 0x{tag:x}");
             }
         }
         found.got = tags.get(&3).copied();
         found.writes_code =
             tags.contains_key(&22) || tags.get(&30).is_some_and(|flags| flags & 4 != 0);
+        if classes.is_some() {
+            ensure!(
+                terminated
+                    && layout.word == 4
+                    && endian == 1
+                    && size <= region.memory_size
+                    && size.is_multiple_of(8),
+                "invalid ARM32 dynamic table"
+            );
+            arm_classes::validate(&tags)?;
+            if classes.as_ref().is_some_and(|slots| slots.only_packed)
+                && !arm_classes::has_packed(&tags)
+            {
+                return Ok(());
+            }
+        }
         let (Some(&strings), Some(&symbols), Some(&strings_size)) =
             (tags.get(&5), tags.get(&6), tags.get(&10))
         else {
             ensure!(
-                !tags.contains_key(&23),
+                !tags.contains_key(&23) && classes.is_none(),
                 "the dynamic table names relocations but no symbols"
             );
             return Ok(());
@@ -440,8 +485,8 @@ impl Image {
                 }
             }
         }
-        // Give `emit` the address, `r_info` and addend of each row.
-        let each = |emit: &mut dyn FnMut(u64, u64, u64) -> Result<()>| -> Result<()> {
+        // A REL addend lives in the word itself. Only RELA supplies one.
+        let each = |emit: &mut dyn FnMut(u64, u64, Option<u64>) -> Result<()>| -> Result<()> {
             for (index, table) in tables.iter().enumerate() {
                 let Some((address, size, row)) = *table else {
                     continue;
@@ -458,7 +503,7 @@ impl Image {
                             continue;
                         }
                         let number = |index| layout.number(raw, index * layout.word, endian);
-                        let addend = if row == rel { 0 } else { number(2)? };
+                        let addend = if row == rel { None } else { Some(number(2)?) };
                         emit(number(0)?, number(1)?, addend)?;
                     }
                     at += length;
@@ -480,7 +525,7 @@ impl Image {
                     &mut room,
                     &mut elf_aps2::Reader {
                         emit: &mut |row| {
-                            taken = emit(row.offset, row.info, row.addend as u64);
+                            taken = emit(row.offset, row.info, addends.then_some(row.addend));
                             taken.is_ok()
                         },
                         full: "",
@@ -494,8 +539,22 @@ impl Image {
             }
             Ok(())
         };
+        let mut reader = SymbolReader {
+            segments: &segments,
+            symbols,
+            strings: (strings, strings_size),
+            layout,
+            endian,
+            rows: Page::default(),
+            names: Page::default(),
+            code: Page::default(),
+        };
+        if let Some(slots) = classes {
+            each(&mut |slot, info, addend| slots.record(&mut reader, slot, info, addend))?;
+            return slots.packed(self, &tags, &reader);
+        }
         let mut written = Written::new(kinds, layout);
-        each(&mut |slot, info, addend| written.bound(slot, info, addend))?;
+        each(&mut |slot, info, addend| written.bound(slot, info, addend.unwrap_or(0)))?;
         each(&mut |slot, info, _| {
             written.plain(slot, info);
             Ok(())
@@ -507,16 +566,6 @@ impl Image {
                 written.relative(&self.read_elf_metadata(address, size)?, endian)?;
             }
         }
-        let mut reader = SymbolReader {
-            segments: &segments,
-            symbols,
-            strings: (strings, strings_size),
-            layout,
-            endian,
-            rows: Page::default(),
-            names: Page::default(),
-            code: Page::default(),
-        };
         written.copied(|symbol| reader.size(symbol).unwrap_or(0));
         let mut versions = NeededVersions::read(&segments, &tags, endian);
         // Several slots can have one symbol.

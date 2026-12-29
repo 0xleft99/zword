@@ -60,6 +60,30 @@ const MAX_EXPRESSION_NODES: usize = 64;
 /// Most bytes one load of a table entry reads.
 const MAX_LOAD_BYTES: u64 = 16;
 
+/// How a displayed selector relates to a table's normalized index.
+/// If the tested value was x - N, labels are shown on x and `first`
+/// is N at the same integer width. The raw table may perform another
+/// transformation (for example a byte remapping) after this index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SwitchOffset {
+    /// Original pre-remapping index in this function's SSA.
+    pub index: ValueId,
+    /// Bit pattern of the displayed selector for index zero.
+    pub first: u64,
+}
+
+/// A dispatch simplified to a single target by a constant table load.
+/// All addresses are image virtual addresses. The jump table in the
+/// instruction record still contains the full list of candidate rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FixedTableJump {
+    pub instruction: u64,
+    pub table: u64,
+    pub index: u32,
+    pub slot: u64,
+    pub target: u64,
+}
+
 /// A dispatch recovered as a switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Switch {
@@ -78,6 +102,83 @@ pub struct Switch {
     /// 89). The jump itself reads only the address, which is often computed in
     /// the selector's register.
     pub read_at_jump: bool,
+    /// A verified prefix, with the original indirect target for all other indices.
+    pub residual: Option<ValueId>,
+    /// The selector has folded to one slot address. Only that one
+    /// edge is executable and the emitter can use an ordinary jump.
+    pub fixed: Option<FixedTableJump>,
+}
+
+impl Switch {
+    /// Re-express the dispatch before a fixed-width add or subtract.
+    /// Translation modulo 2^bits is a bijection, including across zero.
+    /// Apply it after replaying the original target, before liveness and
+    /// coalescing, so the new selector is live at the actual jump. The
+    /// original guard, residual expression and table reads do not change.
+    pub(super) fn restore_keys(&mut self, function: &Function) -> Option<SwitchOffset> {
+        let index = self.sel;
+        let (sel, add) = unbiased(function, index)?;
+        let raw = function.value(index);
+        let value = function.value(sel);
+        if !matches!(raw.bits, 8 | 16 | 32 | 64)
+            || value.bits != raw.bits
+            || value.class != super::hir::Class::Int
+            || raw.class != value.class
+            || matches!(value.op, Op::Const(_) | Op::Unknown { .. })
+        {
+            return None;
+        }
+        let mask = mask(raw.bits) as u64;
+        let first = add.wrapping_neg() as u64 & mask;
+        if first == 0 || self.cases.iter().any(|&(k, _)| k > mask) {
+            return None;
+        }
+        for (key, _) in &mut self.cases {
+            *key = key.wrapping_add(first) & mask;
+        }
+        self.sel = sel;
+        Some(SwitchOffset { index, first })
+    }
+
+    /// A row can land on the guard's out-of-range destination after
+    /// overwriting a register used by that destination. Keep the guard
+    /// separate when the two incoming edges do not carry identical values.
+    /// Using the dispatch as its own guard is the ordinary layout for a
+    /// switch whose bounds check is represented by a separate branch.
+    pub(super) fn separate_default_inputs(&mut self, function: &Function, dispatch: BlockId) {
+        if self.guard == dispatch {
+            return;
+        }
+        let Terminator::Branch { then_, else_, .. } = function.blocks[self.guard as usize].term
+        else {
+            return;
+        };
+        let default = if then_ == dispatch {
+            else_
+        } else if else_ == dispatch {
+            then_
+        } else {
+            return;
+        };
+        if !self.cases.iter().any(|&(_, dest)| dest == default) {
+            return;
+        }
+        for &phi in &function.blocks[default as usize].phis {
+            let Op::Phi { ref inputs, .. } = function.value(phi).op else {
+                continue;
+            };
+            let input = |source| {
+                inputs
+                    .iter()
+                    .find(|(from, _)| *from == source)
+                    .map(|(_, v)| *v)
+            };
+            if !matches!((input(self.guard),input(dispatch)), (Some(a),Some(b)) if a==b) {
+                self.guard = dispatch;
+                return;
+            }
+        }
+    }
 }
 
 /// The switches of a function, by dispatch block.
@@ -486,22 +587,87 @@ fn fenced(function: &Function, guard: BlockId, dispatch: BlockId, sel: ValueId) 
         .any(|&id| function.fence(id).is_some_and(holds))
 }
 
-/// The selector of a dispatch that several guards lead to, and the largest
-/// value they admit, the same for each: the one value they all compare, or
-/// the join of the values that each of them compares.
-fn admitted_on_every_way(function: &Function, dispatch: BlockId) -> Option<(ValueId, u64)> {
+/// Is the projection of the incoming value to the width of the
+/// comparison identical to the value the incoming guard checked?
+fn checked_low_bits(f: &Function, input: ValueId, checked: ValueId, bits: u16) -> bool {
+    let incoming = f.value(input);
+    if incoming.bits < bits || f.value(checked).bits != bits {
+        return false;
+    }
+    if input == checked {
+        return true;
+    }
+    let equal = |x, y| same_value(f, x, y, &mut { MAX_SAME_NODES });
+    let tested = &f.value(checked).op;
+    if let Op::Extract { lo: 0, v } = *tested
+        && equal(v, input)
+    {
+        return true;
+    }
+    if let Op::Ext { v, signed } = incoming.op {
+        if f.value(v).bits == bits && equal(v, checked) {
+            return true;
+        }
+        if let Op::Ext {
+            signed: other,
+            v: source,
+        } = *tested
+            && signed == other
+            && equal(source, v)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return the selector or the PHI of the separately checked selectors.
+/// A shared rounded table can have an inclusive shortcut and a strict
+/// loop exit. Keep both guards in place and check their union here.
+fn admitted_on_every_way(
+    function: &Function,
+    dispatch: BlockId,
+    padded: bool,
+    rounded_limit: Option<u64>,
+) -> Option<(ValueId, u64)> {
     let block = function.blocks.get(dispatch as usize)?;
     let mut ways = Vec::with_capacity(block.preds.len());
     for &guard in &block.preds {
         if guard == dispatch {
             return None;
         }
-        ways.push(admitted(function, guard, dispatch)?);
+        // The PE reader rechecks the prologue bytes and the untouched
+        // selector. Leave stack reloads and address formation on this
+        // path and keep the original order for the selector PHI.
+        let way = if padded
+            && let Some(b) = function.blocks.get(guard as usize)
+            && let Terminator::Jump(next) = b.term
+            && next == dispatch
+            && b.phis.is_empty()
+            && let [source] = b.preds.as_slice()
+        {
+            admitted(function, *source, guard)?
+        } else {
+            admitted(function, guard, dispatch)?
+        };
+        ways.push(way);
     }
-    let (sel, high) = *ways.first()?;
-    if ways.iter().any(|&(_, other)| other != high) {
-        return None;
-    }
+    let (sel, first) = *ways.first()?;
+    let high = if let Some(limit) = rounded_limit {
+        if ways.iter().filter(|(_, high)| *high == limit).count() + 1 != ways.len()
+            || !ways
+                .iter()
+                .any(|(_, high)| high.checked_add(1) == Some(limit))
+        {
+            return None;
+        }
+        limit
+    } else {
+        if ways.iter().any(|&(_, other)| other != first) {
+            return None;
+        }
+        first
+    };
     if ways.iter().all(|&(other, _)| other == sel) {
         return Some((sel, high));
     }
@@ -512,8 +678,118 @@ fn admitted_on_every_way(function: &Function, dispatch: BlockId) -> Option<(Valu
         }
         _ => false,
     };
-    let phi = block.phis.iter().copied().find(joins)?;
-    Some((phi, high))
+    if let Some(phi) = block.phis.iter().copied().find(joins) {
+        return Some((phi, high));
+    }
+    if !padded || ways.len() != 2 {
+        return None;
+    }
+    // CMP ecx reads only the low dword of a 64-bit register PHI. A
+    // zero-extended byte may have separate 32-bit and 64-bit SSA users.
+    // Select the actual dword read in this block. Never substitute the
+    // full PHI when a predecessor leaves its upper bits unconstrained.
+    let width = function.value(sel).bits;
+    if ways
+        .iter()
+        .any(|&(checked, _)| function.value(checked).bits != width)
+    {
+        return None;
+    }
+    for &read in &block.body {
+        let val = function.value(read);
+        let Op::Extract { lo: 0, v } = val.op else {
+            continue;
+        };
+        if val.bits != width || !block.phis.contains(&v) {
+            continue;
+        }
+        let Op::Phi { ref inputs, .. } = function.value(v).op else {
+            continue;
+        };
+        if inputs.len() == ways.len()
+            && inputs.iter().zip(&block.preds).zip(&ways).all(
+                |((&(from, input), &pred), &(checked, _))| {
+                    from == pred && checked_low_bits(function, input, checked, width)
+                },
+            )
+        {
+            return Some((read, high));
+        }
+    }
+    // When both comparisons used a low word but the address reads the
+    // full PHI, there need not be a second extraction in this block.
+    // Prove the extension on every path, and match PHI inputs to the
+    // checks by predecessor as well as by SSA identity.
+    for &phi in &block.phis {
+        let Op::Phi { ref inputs, .. } = function.value(phi).op else {
+            continue;
+        };
+        if inputs.len() == ways.len()
+            && fits_index(function, phi, width, high, &mut { MAX_SAME_NODES })
+            && inputs.iter().zip(&block.preds).zip(&ways).all(
+                |((&(from, input), &pred), &(checked, _))| {
+                    from == pred && checked_low_bits(function, input, checked, width)
+                },
+            )
+        {
+            return Some((phi, high));
+        }
+    }
+    None
+}
+
+fn fits_index(f: &Function, id: ValueId, bits: u16, high: u64, budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let Some(value) = f.values.get(id as usize) else {
+        return false;
+    };
+    if value.bits != 64 || value.class != super::hir::Class::Int || !matches!(bits, 8 | 16 | 32) {
+        return false;
+    }
+    let positive = high < 1u64 << (bits - 1);
+    match &value.op {
+        Op::Const(n) => n.get() <= mask(bits),
+        Op::Ext { signed, v } => {
+            let width = f.value(*v).bits;
+            width > 0 && width <= bits && (!*signed || positive)
+        }
+        Op::Phi { inputs, .. } => {
+            !inputs.is_empty()
+                && inputs
+                    .iter()
+                    .all(|&(_, input)| fits_index(f, input, bits, high, budget))
+        }
+        Op::Select { t, f: other, .. } => {
+            fits_index(f, *t, bits, high, budget) && fits_index(f, *other, bits, high, budget)
+        }
+        _ => {
+            positive
+                && super::readable_text::sign_extension(f, id, |_| false)
+                    .is_some_and(|(_, from)| from <= bits)
+        }
+    }
+}
+
+/// Extra facts for PE x64 targets simplified independently of their guards.
+/// A low-word check alone cannot constrain a 64-bit address. Every incoming
+/// path must give the same upper bits throughout the admitted range.
+fn index_source(f: &Function, sel: ValueId, high: u64) -> Option<(ValueId, u128)> {
+    let checked = f.values.get(sel as usize)?;
+    if !matches!(checked.bits, 8 | 16 | 32 | 64) || checked.class != super::hir::Class::Int {
+        return None;
+    }
+    if let Some((base, add)) = unbiased(f, sel) {
+        let source = f.values.get(base as usize)?;
+        return (checked.bits == source.bits && checked.class == source.class)
+            .then_some((base, add));
+    }
+    let Op::Extract { v, lo: 0 } = checked.op else {
+        return None;
+    };
+    fits_index(f, v, checked.bits, high, &mut { MAX_SAME_NODES }).then_some((v, 0))
 }
 
 /// The switch of one dispatch block, if it is shown as described above.
@@ -528,13 +804,23 @@ fn recover_one(
     evidence: &JumpTableEvidence,
     reloads: bool,
     clamps: bool,
+    current: bool,
 ) -> Option<Switch> {
     // The HIR rule below proves a condition on an incoming branch; a table
-    // without a default is bounded by a mask instead. A clamped table has
+    // without a default may use a mask or a finite selection. A clamped table has
     // no default either (a row above its bound is row 0), and is shown as
     // a switch only where a guard before it admits no row above the bound,
     // with the clamp evaluated for each admitted value.
+    if evidence.encoding == crate::jump_table::PE_PREFIX {
+        return recover_prefix(function, dispatch, evidence, current);
+    }
     let clamped = evidence.encoding == crate::aarch64_jump_table::CLAMPED_ENCODING;
+    if matches!(
+        evidence.selector_proof,
+        Some(SelectorProof::ConditionalSelection { .. })
+    ) {
+        return recover_selected(function, dispatch, evidence);
+    }
     if evidence.default_address.is_none() && !clamped {
         return recover_masked(function, dispatch, evidence);
     }
@@ -552,12 +838,46 @@ fn recover_one(
         [_, _, ..]
             if !evidence.reentry_guards.is_empty() && evidence.encoding.starts_with("x86_32_") =>
         {
-            (dispatch, admitted_on_every_way(function, dispatch)?)
+            (
+                dispatch,
+                admitted_on_every_way(function, dispatch, false, None)?,
+            )
+        }
+        [_, _, ..]
+            if current
+                && evidence.alternate_guard_address.is_some()
+                && evidence.encoding == crate::jump_table::PE_ROUNDED
+                && block.preds.len() == evidence.reentry_guards.len() + 2 =>
+        {
+            let Some(SelectorProof::RoundedUnsigned {
+                input_upper_bound, ..
+            }) = &evidence.selector_proof
+            else {
+                return None;
+            };
+            (
+                dispatch,
+                admitted_on_every_way(function, dispatch, false, Some(*input_upper_bound))?,
+            )
+        }
+        [_, _]
+            if evidence.alternate_guard_address.is_some()
+                && (evidence.index_remap.is_some()
+                    || (current && evidence.encoding == "x86_64_rip_relative_i32"))
+                && evidence.encoding.starts_with("x86_64_") =>
+        {
+            (
+                dispatch,
+                admitted_on_every_way(function, dispatch, true, None)?,
+            )
         }
         _ => return None,
     };
     if high >= MAX_CASES {
         return None;
+    }
+    if evidence.encoding == crate::dos::switches::ENCODING {
+        return near_switch(function, dispatch, guard, sel, high, evidence);
     }
     let reloads = reloads && !fenced(function, guard, dispatch, sel);
     let rounded = match &evidence.selector_proof {
@@ -589,6 +909,12 @@ fn recover_one(
     let mut read = BTreeMap::new();
     let mut reloaded = None;
     let mut cases = Vec::new();
+    let source = if current && evidence.encoding.starts_with("x86_64_") {
+        index_source(function, sel, high)
+    } else {
+        crate::gba_flow::CaseHelper::of_encoding(&evidence.encoding)
+            .and_then(|_| unbiased(function, sel))
+    };
     for value in 0..=high {
         let row = match rounded {
             Some((addend, mask, shift)) => {
@@ -609,8 +935,7 @@ fn recover_one(
             nodes: 0,
             memo: Default::default(),
             selects: clamped || clamps,
-            unbiased: crate::gba_flow::CaseHelper::of_encoding(&evidence.encoding)
-                .and_then(|_| unbiased(function, sel)),
+            unbiased: source,
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
@@ -634,6 +959,127 @@ fn recover_one(
         image: read.into_iter().collect(),
         assumed: !evidence.assumptions.is_empty(),
         read_at_jump: false,
+        residual: None,
+        fixed: None,
+    })
+}
+
+/// For DOS the jump result is only an IP, and the address of the word
+/// uses the runtime CS. Prove the complete expression in that window
+/// before interpreting a row as an image address. Never substitute a
+/// guessed load paragraph into the rest of the function.
+fn near_switch(
+    function: &Function,
+    dispatch: BlockId,
+    guard: BlockId,
+    sel: ValueId,
+    high: u64,
+    evidence: &JumpTableEvidence,
+) -> Option<Switch> {
+    use crate::ssa::Variable;
+    let block = function.blocks.get(dispatch as usize)?;
+    let Terminator::IndirectJump {
+        target, targets, ..
+    } = &block.term
+    else {
+        return None;
+    };
+    let base = block.start & !0xffff;
+    let table = evidence.table_address;
+    let word = |id| function.value(id).bits == 16;
+    let constant = |id, n| matches!(function.value(id).op, Op::Const(c) if c.get()==n);
+    if !word(sel)
+        || !word(*target)
+        || evidence.entries.len() as u64 != high + 1
+        || evidence.target_base != Some(base)
+        || table & !0xffff != base
+        || (table & 0xffff) + 2 * (high + 1) > 0x10000
+        || evidence.index_remap.is_some()
+        || evidence.selector_proof.is_some()
+        || evidence.assumptions.is_empty()
+    {
+        return None;
+    }
+    let Op::Load { addr, .. } = function.value(*target).op else {
+        return None;
+    };
+    let Op::Bin(BinaryOp::Add, a, b) = function.value(addr).op else {
+        return None;
+    };
+    let is_cs = |id| {
+        let Op::Bin(BinaryOp::ShiftLeft, ext, shift) = function.value(id).op else {
+            return false;
+        };
+        let Op::Ext { v, signed: false } = function.value(ext).op else {
+            return false;
+        };
+        let Op::LiveIn(var) = function.value(v).op else {
+            return false;
+        };
+        word(v)
+            && function.value(id).bits == 32
+            && constant(shift, 4)
+            && matches!(&function.vars[var as usize].variable,Variable::Register{root} if root=="CS")
+    };
+    let offset = if is_cs(a) {
+        b
+    } else if is_cs(b) {
+        a
+    } else {
+        return None;
+    };
+    let Op::Ext { v, signed: false } = function.value(offset).op else {
+        return None;
+    };
+    if !word(v) || function.value(addr).bits != 32 {
+        return None;
+    }
+    let displacement = u128::from(table & 0xffff);
+    let twice = match function.value(v).op {
+        _ if displacement == 0 => v,
+        Op::Bin(BinaryOp::Add, x, y) if constant(y, displacement) => x,
+        Op::Bin(BinaryOp::Add, x, y) if constant(x, displacement) => y,
+        _ => return None,
+    };
+    if !word(twice) {
+        return None;
+    }
+    match function.value(twice).op {
+        Op::Bin(BinaryOp::Add, x, y) if x == sel && y == sel => {}
+        Op::Bin(BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft, x, n)
+            if x == sel && constant(n, 1) => {}
+        Op::Bin(BinaryOp::Multiply, x, n) if x == sel && constant(n, 2) => {}
+        _ => return None,
+    }
+    let bytes = table_bytes(evidence)?;
+    let mut image = Vec::new();
+    let mut cases = Vec::new();
+    for (index, row) in evidence.entries.iter().enumerate() {
+        let at = table + 2 * index as u64;
+        if row.entry_address != at || row.index as usize != index || row.bytes.len() != 4 {
+            return None;
+        }
+        let pair = [*bytes.get(&at)?, *bytes.get(&(at + 1))?];
+        let dest = base | u64::from(u16::from_le_bytes(pair));
+        if row.target_address != dest {
+            return None;
+        }
+        let next = targets
+            .iter()
+            .copied()
+            .find(|&b| function.blocks[b as usize].start == dest)?;
+        cases.push((index as u64, next));
+        image.extend([(at, pair[0]), (at + 1, pair[1])]);
+    }
+    Some(Switch {
+        sel,
+        guard,
+        cases,
+        image,
+        assumed: true,
+        read_at_jump: false,
+        residual: None,
+        fixed: None,
     })
 }
 
@@ -648,9 +1094,9 @@ fn recover_one(
 /// exactly `2^k` rows. Every value is then checked as for a guarded table:
 /// the target expression, evaluated with the selector set to it and loads
 /// served from the table's bytes, is the destination of its row. Only the
-/// masked readers (`general::infer_masked` and, on ELF, `unguarded::infer`
+/// masked readers (`general::infer_masked` and `unguarded::infer`
 /// in `jump_table`, and `i386_jump_table`) make x86 evidence without a
-/// default, and only in graphs of analyzers that have them, so no earlier
+/// default or a selector proof, and only in their own profiles, so no earlier
 /// graph changes its text.
 fn recover_masked(
     function: &Function,
@@ -675,6 +1121,215 @@ fn recover_masked(
         return None;
     };
     let sel = masked_selector(function, *target, count - 1)?;
+    replay_unguarded(
+        function,
+        dispatch,
+        evidence,
+        sel,
+        *target,
+        targets,
+        0..count,
+    )
+}
+
+/// The jump target is fully determined by a constant address into a
+/// verified table. Re-evaluate the entire target, substituting only that
+/// same numeric address. Require exactly the selected four bytes, no
+/// dynamic operands and no extra assumption about a preserved base.
+fn fixed_entry(
+    function: &Function,
+    dispatch: BlockId,
+    evidence: &JumpTableEvidence,
+    slot: ValueId,
+    target: ValueId,
+    targets: &[BlockId],
+) -> Option<Switch> {
+    if evidence.assumptions.as_slice() != [crate::jump_table::PE_PREFIX_OPEN] {
+        return None;
+    }
+    let value = function.values.get(slot as usize)?;
+    let Op::Const(c) = value.op else { return None };
+    if value.bits != 64 {
+        return None;
+    }
+    let address = u64::try_from(c.get()).ok()?;
+    let offset = address.checked_sub(evidence.table_address)?;
+    if !offset.is_multiple_of(4) {
+        return None;
+    }
+    let index = usize::try_from(offset / 4).ok()?;
+    let row = evidence.entries.get(index)?;
+    if row.entry_address != address {
+        return None;
+    }
+    let bytes = table_bytes(evidence)?;
+    let mut check = Evaluate {
+        function,
+        sel: slot,
+        reload: None,
+        reloaded: None,
+        forward: false,
+        value: c.get(),
+        table: &bytes,
+        read: BTreeMap::new(),
+        nodes: 0,
+        memo: Default::default(),
+        selects: false,
+        unbiased: None,
+    };
+    if check.eval(target)? != u128::from(row.target_address)
+        || check.read.len() != 4
+        || !check
+            .read
+            .keys()
+            .copied()
+            .eq(address..address.checked_add(4)?)
+    {
+        return None;
+    }
+    let mut possible = targets.iter().copied().filter(|&id| {
+        function
+            .blocks
+            .get(id as usize)
+            .is_some_and(|block| block.start == row.target_address)
+    });
+    let dest = possible.next()?;
+    if possible.next().is_some() {
+        return None;
+    }
+    let current = function.blocks.get(dispatch as usize)?;
+    let last = current
+        .first_insn
+        .checked_add(current.insn_count.checked_sub(1)?)?;
+    let instruction = function.insns.get(last as usize)?.address;
+    Some(Switch {
+        sel: slot,
+        guard: dispatch,
+        cases: vec![(index as u64, dest)],
+        image: check.read.into_iter().collect(),
+        assumed: false,
+        read_at_jump: false,
+        residual: None,
+        fixed: Some(FixedTableJump {
+            instruction,
+            table: evidence.table_address,
+            index: u32::try_from(index).ok()?,
+            slot: address,
+            target: row.target_address,
+        }),
+    })
+}
+
+/// A candidate table prefix carries no upper bound. Locate the exact
+/// 64-bit index used by the dword load. Substituting each physical index
+/// must reproduce the corresponding destination using the cited bytes
+/// alone. The target expression remains live for every other index.
+fn recover_prefix(
+    function: &Function,
+    dispatch: BlockId,
+    evidence: &JumpTableEvidence,
+    current: bool,
+) -> Option<Switch> {
+    if evidence.assumptions.is_empty()
+        || evidence.default_address.is_some()
+        || evidence.selector_proof.is_some()
+        || evidence.index_remap.is_some()
+        || evidence.target_base.is_some()
+        || !(3..=crate::jump_table::MAX_PE_PREFIX).contains(&evidence.entries.len())
+        || evidence.entries.iter().enumerate().any(|(i, row)| {
+            row.index as usize != i
+                || row.bytes.len() != 8
+                || evidence.table_address.checked_add(4 * i as u64) != Some(row.entry_address)
+        })
+    {
+        return None;
+    }
+    let Terminator::IndirectJump {
+        target, targets, ..
+    } = &function.blocks.get(dispatch as usize)?.term
+    else {
+        return None;
+    };
+    let constant = |id: ValueId, expected: u64| {
+        function
+            .values
+            .get(id as usize)
+            .is_some_and(|v| matches!(v.op, Op::Const(c) if c.get()==u128::from(expected)))
+    };
+    let mut pending = vec![*target];
+    let mut visited = Vec::new();
+    while let Some(id) = pending.pop() {
+        if visited.contains(&id) {
+            continue;
+        }
+        if visited.len() >= MAX_EXPRESSION_NODES {
+            return None;
+        }
+        visited.push(id);
+        let value = function.values.get(id as usize)?;
+        match value.op {
+            Op::Bin(_, a, b) => pending.extend([a, b]),
+            Op::Ext { v, .. } | Op::Extract { v, .. } | Op::Not(v) | Op::Neg(v) => pending.push(v),
+            Op::Load { addr, .. } if value.bits == 32 => {
+                if current && matches!(function.values.get(addr as usize)?.op, Op::Const(_)) {
+                    return fixed_entry(function, dispatch, evidence, addr, *target, targets);
+                }
+                let Op::Bin(BinaryOp::Add, a, b) = function.values.get(addr as usize)?.op else {
+                    continue;
+                };
+                let scaled = if constant(a, evidence.table_address) {
+                    b
+                } else if constant(b, evidence.table_address) {
+                    a
+                } else {
+                    continue;
+                };
+                let sel = match function.values.get(scaled as usize)?.op {
+                    Op::Bin(BinaryOp::Multiply, x, n) if constant(n, 4) => x,
+                    Op::Bin(BinaryOp::Multiply, n, x) if constant(n, 4) => x,
+                    Op::Bin(BinaryOp::ShiftLeft, x, n) if constant(n, 2) => x,
+                    _ => continue,
+                };
+                let index = function.values.get(sel as usize)?;
+                if index.bits != 64 || matches!(index.op, Op::Const(_) | Op::Unknown { .. }) {
+                    return None;
+                }
+                let mut switch = replay_unguarded(
+                    function,
+                    dispatch,
+                    evidence,
+                    sel,
+                    *target,
+                    targets,
+                    0..evidence.entries.len() as u64,
+                )?;
+                if switch.image.len() != evidence.entries.len() * 4
+                    || targets
+                        .iter()
+                        .any(|id| !switch.cases.iter().any(|(_, dest)| dest == id))
+                {
+                    return None;
+                }
+                switch.residual = Some(*target);
+                return Some(switch);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// In either form there is no guard block. Evaluate the target separately
+/// for every justifiable value, using only the cited table bytes.
+fn replay_unguarded(
+    function: &Function,
+    dispatch: BlockId,
+    evidence: &JumpTableEvidence,
+    sel: ValueId,
+    target: ValueId,
+    targets: &[BlockId],
+    values: impl Iterator<Item = u64>,
+) -> Option<Switch> {
     let destination: HashMap<u64, u64> = evidence
         .entries
         .iter()
@@ -682,8 +1337,8 @@ fn recover_masked(
         .collect();
     let table = table_bytes(evidence)?;
     let mut read = BTreeMap::new();
-    let mut cases = Vec::with_capacity(count as usize);
-    for value in 0..count {
+    let mut cases = Vec::with_capacity(evidence.entries.len());
+    for value in values {
         let expected = *destination.get(&value)?;
         let mut evaluate = Evaluate {
             function,
@@ -699,15 +1354,17 @@ fn recover_masked(
             selects: false,
             unbiased: None,
         };
-        let address = evaluate.eval(*target)?;
+        let address = evaluate.eval(target)?;
         read = evaluate.read;
         if address != u128::from(expected) {
             return None;
         }
-        let next = targets
-            .iter()
-            .copied()
-            .find(|&next| function.blocks[next as usize].start == expected)?;
+        let next = targets.iter().copied().find(|&next| {
+            function
+                .blocks
+                .get(next as usize)
+                .is_some_and(|b| b.start == expected)
+        })?;
         cases.push((value, next));
     }
     Some(Switch {
@@ -718,7 +1375,184 @@ fn recover_masked(
         image: read.into_iter().collect(),
         assumed: !evidence.assumptions.is_empty(),
         read_at_jump: false,
+        residual: None,
+        fixed: None,
     })
+}
+
+/// Collect a selector's constant alternatives independently from the
+/// machine proof. No assumptions about which comparison is true. The
+/// depth and total work share a small budget even for cyclic input.
+fn selected_values(function: &Function, id: ValueId, left: &mut usize, intel: bool) -> Option<u64> {
+    *left = left.checked_sub(1)?;
+    let value = function.values.get(id as usize)?;
+    if !(1..=64).contains(&value.bits) {
+        return None;
+    }
+    let mut choices = |v| selected_values(function, v, left, intel);
+    let bits = match value.op {
+        Op::Const(c) => 1u64.checked_shl(u32::try_from(c.get()).ok()?)?,
+        Op::Select { t, f, .. } => choices(t)? | choices(f)?,
+        Op::Ext { v, signed: false } | Op::Extract { v, lo: 0 } => choices(v)?,
+        Op::Cmp { .. } => 3,
+        Op::Cond { .. } if intel => 3,
+        Op::Phi { ref inputs, .. } if intel && !inputs.is_empty() => {
+            let mut union = 0;
+            for &(_, value) in inputs {
+                union |= choices(value)?;
+            }
+            union
+        }
+        Op::Insert { lo: 0, into, v } if intel && function.values.get(v as usize)?.bits >= 8 => {
+            // Each input set contains only values below 64. Replacing
+            // the low byte therefore overwrites every nonzero bit.
+            choices(into)?;
+            choices(v)?
+        }
+        Op::Bin(BinaryOp::Add, a, b) if intel => {
+            let left = choices(a)?;
+            if a == b {
+                // Two uses of the same SSA value always agree. A
+                // Cartesian product would add spurious alternatives.
+                let mut input = left;
+                let mut doubled = 0;
+                while input != 0 {
+                    doubled |= 1u64.checked_shl(input.trailing_zeros() * 2)?;
+                    input &= input - 1;
+                }
+                doubled
+            } else {
+                let right = choices(b)?;
+                let (input, offset) = if left.is_power_of_two() {
+                    (right, left.trailing_zeros())
+                } else if right.is_power_of_two() {
+                    (left, right.trailing_zeros())
+                } else {
+                    return None;
+                };
+                if input.leading_zeros() < offset {
+                    return None;
+                }
+                input << offset
+            }
+        }
+        Op::Bin(BinaryOp::Add, a, b) => {
+            let a = choices(a)?;
+            let b = choices(b)?;
+            let base = match (a, b) {
+                (2, v) | (v, 2) => v,
+                _ => return None,
+            };
+            if base >> 63 != 0 {
+                return None;
+            }
+            base << 1
+        }
+        _ => return None,
+    };
+    let high = 63 - bits.leading_zeros();
+    (u128::from(high) <= mask(value.bits)).then_some(bits)
+}
+
+fn selected_selector(
+    function: &Function,
+    target: ValueId,
+    expected: u64,
+    intel: bool,
+) -> Option<ValueId> {
+    let mut pending = vec![target];
+    let mut seen = Vec::new();
+    let mut found = None;
+    while let Some(id) = pending.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() == MAX_EXPRESSION_NODES {
+            return None;
+        }
+        seen.push(id);
+        match function.values.get(id as usize)?.op {
+            // CSINC with two zero operands (CSET) can already have
+            // simplified to a comparison with the values zero and one.
+            Op::Select { .. } | Op::Cmp { .. } | Op::Phi { .. } | Op::Cond { .. } => {
+                let mut left = MAX_EXPRESSION_NODES;
+                if selected_values(function, id, &mut left, intel) == Some(expected)
+                    && found.replace(id).is_some()
+                {
+                    return None;
+                }
+            }
+            Op::Bin(_, a, b) => pending.extend([a, b]),
+            Op::Ext { v, .. } | Op::Extract { v, .. } => pending.push(v),
+            Op::Load { addr, .. } => pending.push(addr),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn recover_selected(
+    function: &Function,
+    dispatch: BlockId,
+    evidence: &JumpTableEvidence,
+) -> Option<Switch> {
+    let Some(SelectorProof::ConditionalSelection {
+        values,
+        definition_addresses,
+    }) = &evidence.selector_proof
+    else {
+        return None;
+    };
+    if evidence.default_address.is_some()
+        || evidence.index_remap.is_some()
+        || !(2..=64).contains(&values.len())
+        || values.len() != evidence.entries.len()
+        || !values.windows(2).all(|v| v[0] < v[1])
+        || *values.last()? >= 64
+        || definition_addresses.last() != Some(&evidence.guard_address)
+        || definition_addresses.len() > 64
+        || !evidence.reentry_guards.is_empty()
+        || evidence.alternate_guard_address.is_some()
+    {
+        return None;
+    }
+    let intel = evidence.encoding == "x86_64_rip_relative_i32";
+    let width: u64 = match evidence.encoding.as_str() {
+        "x86_64_rip_relative_i32" if evidence.target_base.is_none() => 4,
+        _ if evidence.target_base.is_none_or(|base| base % 4 != 0) => return None,
+        "aarch64_pc_relative_u8_scaled4" => 1,
+        "aarch64_pc_relative_u16_scaled4" => 2,
+        "aarch64_pc_relative_i32" => 4,
+        _ => return None,
+    };
+    let mut expected = 0u64;
+    for (entry, &index) in evidence.entries.iter().zip(values) {
+        let offset = width * u64::from(index);
+        if entry.index != index
+            || entry.bytes.len() != width as usize * 2
+            || entry.file_offset != evidence.table_file_offset.checked_add(offset)?
+            || entry.entry_address != evidence.table_address.checked_add(offset)?
+        {
+            return None;
+        }
+        expected |= 1u64 << index;
+    }
+    let Terminator::IndirectJump {
+        target, targets, ..
+    } = &function.blocks.get(dispatch as usize)?.term
+    else {
+        return None;
+    };
+    let sel = selected_selector(function, *target, expected, intel)?;
+    replay_unguarded(
+        function,
+        dispatch,
+        evidence,
+        sel,
+        *target,
+        targets,
+        values.iter().copied().map(u64::from),
+    )
 }
 
 /// The one value of the expression at `target` that is `x & low` for a
@@ -781,6 +1615,16 @@ pub fn recover_with(
     reloads: bool,
     clamps: bool,
 ) -> Switches {
+    recover_for_output(function, jump_tables, reloads, clamps, true)
+}
+
+pub(super) fn recover_for_output(
+    function: &Function,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    reloads: bool,
+    clamps: bool,
+    current: bool,
+) -> Switches {
     let mut switches = Default::default();
     if jump_tables.is_empty() {
         return switches;
@@ -798,7 +1642,14 @@ pub fn recover_with(
         let Some((_, evidence)) = jump_tables.iter().find(|(jump, _)| *jump == address) else {
             continue;
         };
-        if let Some(switch) = recover_one(function, index as BlockId, evidence, reloads, clamps) {
+        if let Some(switch) = recover_one(
+            function,
+            index as BlockId,
+            evidence,
+            reloads,
+            clamps,
+            current,
+        ) {
             switches.insert(index as BlockId, switch);
         }
     }

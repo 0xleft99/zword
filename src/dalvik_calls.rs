@@ -3,12 +3,15 @@
 
 use crate::dalvik_flow::ControlFlow;
 use crate::dex::{
-    DalvikReferences, DalvikValueKind, DexCodeItem, DexInstruction, DexName, REFERENCE_BUDGET,
+    DalvikPrototype, DalvikReferences, DalvikValueKind, DexBytes, DexCodeItem, DexInstruction,
+    DexName, REFERENCE_BUDGET,
 };
 use std::{collections::HashSet, fmt::Write};
 
 pub(crate) const FILLED_ARRAY_RUNTIME_UNSUPPORTED: &str =
     "ART does not support filled-new-array for this primitive element type";
+pub(crate) const POLYMORPHIC_UNSUPPORTED: &str =
+    "signature-polymorphic target is outside the supported MethodHandle family";
 
 pub(crate) struct CallAnalysis {
     rows: Vec<Option<Result<String, &'static str>>>,
@@ -34,6 +37,9 @@ pub(crate) fn analyze(
             ControlFlow::Branch { target, .. } => {
                 targets.insert(*target);
             }
+            ControlFlow::SwitchTable { targets: edges, .. } => {
+                targets.extend(edges.iter().copied());
+            }
             ControlFlow::Switch { cases, .. } => {
                 targets.extend(cases.iter().map(|(_, target)| *target));
             }
@@ -42,51 +48,106 @@ pub(crate) fn analyze(
     }
 
     let mut output = Vec::with_capacity(rows.len());
-    let mut previous_kind = None;
+    let mut cursor = CallCursor::new(code.into(), item, references, filled_arrays, false);
     for (index, row) in rows.iter().enumerate() {
+        output.push(
+            cursor.text(row, flow.get(index), rows.get(index + 1), |unit| {
+                targets.contains(&unit)
+            }),
+        );
+    }
+    CallAnalysis { rows: output }
+}
+
+/// The only state that crosses a streaming boundary is an immediately
+/// preceding fallthrough producer. Branch targets belong to the whole method.
+pub(crate) struct CallCursor<'a> {
+    code: DexBytes<'a>,
+    item: &'a DexCodeItem,
+    references: &'a DalvikReferences<'a>,
+    filled_arrays: bool,
+    typed_calls: bool,
+    previous: Option<DexInstruction>,
+    previous_kind: Option<Result<DalvikValueKind, &'static str>>,
+}
+
+impl<'a> CallCursor<'a> {
+    pub(crate) fn new(
+        code: DexBytes<'a>,
+        item: &'a DexCodeItem,
+        references: &'a DalvikReferences<'a>,
+        filled_arrays: bool,
+        typed_calls: bool,
+    ) -> Self {
+        Self {
+            code,
+            item,
+            references,
+            filled_arrays,
+            typed_calls,
+            previous: None,
+            previous_kind: None,
+        }
+    }
+
+    pub(crate) fn text(
+        &mut self,
+        row: &DexInstruction,
+        transfer: Option<&ControlFlow>,
+        next: Option<&DexInstruction>,
+        targeted: impl Fn(usize) -> bool,
+    ) -> Option<Result<String, &'static str>> {
+        let (code, item, references, filled_arrays) =
+            (self.code, self.item, self.references, self.filled_arrays);
+        let previous_kind = &mut self.previous_kind;
         let producer_kind = previous_kind.take();
         let text = opcode(row).and_then(|op| {
             let array = filled_arrays && matches!(op, 0x24 | 0x25);
-            let dispatch = dispatch(op);
+            let dispatch = dispatch(op).filter(|_| self.typed_calls || op < 0xfa);
             if array || dispatch.is_some() {
-                let next = rows.get(index + 1).filter(|next| falls_into(row, next));
+                let next = next.filter(|next| falls_into(row, next));
                 let producer = if let Some(dispatch) = dispatch {
                     let captures = next.and_then(opcode).and_then(move_kind).is_some();
-                    invocation(code, item, row, dispatch, captures, references)
+                    invocation(
+                        code,
+                        item,
+                        row,
+                        dispatch,
+                        captures,
+                        references,
+                        self.typed_calls,
+                    )
                 } else {
-                    let captures = matches!(flow.get(index), Some(ControlFlow::Fallthrough))
+                    let captures = matches!(transfer, Some(ControlFlow::Fallthrough))
                         && next.is_some_and(|next| {
                             opcode(next) == Some(0x0c)
                                 && next.opcode_unit >> 8 < item.registers_size
-                                && !targets.contains(&next.unit_offset)
+                                && !targeted(next.unit_offset)
                         });
                     filled_array(code, item, row, op == 0x25, captures, references)
                         .map(|text| (text, DalvikValueKind::Object))
                 };
-                previous_kind = Some(
+                *previous_kind = Some(
                     producer
                         .as_ref()
                         .map(|(_, kind)| *kind)
                         .map_err(|reason| *reason),
                 );
                 Some(producer.map(|(text, _)| text))
+            } else if self.typed_calls && op == 0xff {
+                Some(method_type(item, row, references))
             } else if let Some(kind) = move_kind(op) {
-                let previous = index.checked_sub(1).and_then(|index| {
-                    rows.get(index)
-                        .zip(flow.get(index))
-                        .filter(|(previous, transfer)| {
-                            falls_into(previous, row)
-                                && matches!(transfer, ControlFlow::Fallthrough)
-                        })
-                        .map(|(previous, _)| previous)
-                });
+                let previous = self
+                    .previous
+                    .as_ref()
+                    .filter(|previous| falls_into(previous, row));
                 move_result(
                     item,
                     row,
                     kind,
                     previous,
                     producer_kind,
-                    targets.contains(&row.unit_offset),
+                    targeted(row.unit_offset),
                     filled_arrays,
                 )
                 .transpose()
@@ -94,9 +155,9 @@ pub(crate) fn analyze(
                 None
             }
         });
-        output.push(text);
+        self.previous = matches!(transfer, Some(ControlFlow::Fallthrough)).then(|| row.clone());
+        text
     }
-    CallAnalysis { rows: output }
 }
 
 fn opcode(row: &DexInstruction) -> Option<u8> {
@@ -118,6 +179,13 @@ fn dispatch(opcode: u8) -> Option<Dispatch> {
     let (ordinal, range) = match opcode {
         0x6e..=0x72 => (opcode - 0x6e, false),
         0x74..=0x78 => (opcode - 0x74, true),
+        0xfa | 0xfb => {
+            return Some(Dispatch {
+                kind: "polymorphic",
+                receiver: true,
+                range: opcode == 0xfb,
+            });
+        }
         _ => return None,
     };
     Some(Dispatch {
@@ -137,20 +205,27 @@ fn move_kind(opcode: u8) -> Option<DalvikValueKind> {
 }
 
 fn invocation(
-    code: &[u8],
+    code: DexBytes<'_>,
     item: &DexCodeItem,
     row: &DexInstruction,
     dispatch: Dispatch,
     captures: bool,
     references: &DalvikReferences<'_>,
+    typed_calls: bool,
 ) -> Result<(String, DalvikValueKind), &'static str> {
+    let polymorphic = matches!(row.opcode_unit as u8, 0xfa | 0xfb);
+    let units = if polymorphic { 4 } else { 3 };
     let offset = row
         .unit_offset
         .checked_mul(2)
         .ok_or("invoke offset overflows")?;
-    let end = offset.checked_add(6).ok_or("invoke extent overflows")?;
-    let raw = code.get(offset..end).ok_or("invoke operands are missing")?;
-    if row.code_units != 3 || raw[..2] != row.opcode_unit.to_le_bytes() {
+    let end = offset
+        .checked_add(2 * units)
+        .ok_or("invoke extent overflows")?;
+    let raw = code
+        .window(offset..end)
+        .map_err(|_| "invoke operands are missing")?;
+    if row.code_units != units || raw[..2] != row.opcode_unit.to_le_bytes() {
         return Err("invoke row disagrees with the selected code bytes");
     }
     let method_index = u32::from(u16::from_le_bytes([raw[2], raw[3]]));
@@ -169,20 +244,73 @@ fn invocation(
         return Err("class initializer cannot be invoked explicitly");
     }
     if method.name.value == "<init>"
-        && (dispatch.kind != "direct" || !matches!(method.return_kind, DalvikValueKind::Void))
+        && (dispatch.kind != "direct"
+            || !matches!(method.prototype.return_kind, DalvikValueKind::Void))
     {
         return Err("constructor requires invoke-direct and a void return");
     }
-    let arguments = render_arguments(&registers, dispatch.receiver, &method.parameter_kinds)?;
+    // 45cc/4rcc carry *two* signatures. The erased method declaration
+    // identifies the API. Only the call-site prototype describes the slots.
+    let prototype = if polymorphic {
+        let index = u16::from_le_bytes([raw[6], raw[7]]);
+        if row.prototype_index != Some(index) {
+            return Err("invoke-polymorphic prototype disagrees with the code bytes");
+        }
+        let site = references.prototype(index)?;
+        if method.class_descriptor.value != "Ljava/lang/invoke/MethodHandle;" {
+            return Err(POLYMORPHIC_UNSUPPORTED);
+        }
+        if !matches!(method.name.value.as_str(), "invoke" | "invokeExact")
+            || method.prototype.descriptor.as_deref()
+                != Some("([Ljava/lang/Object;)Ljava/lang/Object;")
+        {
+            return Err("invalid signature-polymorphic MethodHandle declaration");
+        }
+        site
+    } else {
+        method.prototype
+    };
+    let arguments = render_arguments(&registers, dispatch.receiver, &prototype.parameter_kinds)?;
     let mut text = String::new();
-    if captures && !matches!(method.return_kind, DalvikValueKind::Void) {
+    if captures && !matches!(prototype.return_kind, DalvikValueKind::Void) {
         let _ = write!(text, "result_L{} = ", row.unit_offset);
     }
     let _ = write!(text, "invoke-{} method@{method_index}", dispatch.kind);
     write_name(&mut text, "owner", &method.class_descriptor);
     write_name(&mut text, "name", &method.name);
+    if typed_calls {
+        text.push(' ');
+        write_prototype(&mut text, &prototype);
+    }
     let _ = write!(text, " ({arguments});");
-    Ok((text, method.return_kind))
+    Ok((text, prototype.return_kind))
+}
+
+fn write_prototype(text: &mut String, prototype: &DalvikPrototype) {
+    let _ = write!(text, "proto@{}", prototype.index);
+    if let Some(descriptor) = &prototype.descriptor {
+        let _ = write!(text, "={}", serde_json::Value::String(descriptor.clone()));
+    }
+}
+
+fn method_type(
+    item: &DexCodeItem,
+    row: &DexInstruction,
+    references: &DalvikReferences<'_>,
+) -> Result<String, &'static str> {
+    let dest = row.opcode_unit >> 8;
+    if dest >= item.registers_size {
+        return Err("const-method-type destination exceeds the register frame");
+    }
+    let index = row
+        .index
+        .as_ref()
+        .and_then(|op| u16::try_from(op.value).ok())
+        .ok_or("const-method-type missing prototype")?;
+    let mut text = format!("ref(v{dest}) = method_type(");
+    write_prototype(&mut text, &references.prototype(index)?);
+    text.push_str(");");
+    Ok(text)
 }
 
 fn invoke_registers(
@@ -240,7 +368,7 @@ fn operand_registers(
 }
 
 fn filled_array(
-    code: &[u8],
+    code: DexBytes<'_>,
     item: &DexCodeItem,
     row: &DexInstruction,
     range: bool,
@@ -255,8 +383,8 @@ fn filled_array(
         .checked_add(6)
         .ok_or("filled-new-array extent overflows")?;
     let raw = code
-        .get(offset..end)
-        .ok_or("filled-new-array operands are missing")?;
+        .window(offset..end)
+        .map_err(|_| "filled-new-array operands are missing")?;
     if row.code_units != 3 || raw[..2] != row.opcode_unit.to_le_bytes() {
         return Err("filled-new-array row disagrees with the selected code bytes");
     }
@@ -414,7 +542,7 @@ fn move_result(
             return Ok(None);
         }
     }
-    if matches!(producer, 0xfa..=0xfd) {
+    if matches!(producer, 0xfa..=0xfd) && previous_kind.is_none() {
         return Ok(None);
     }
     if !array && dispatch(producer).is_none() {
@@ -422,7 +550,10 @@ fn move_result(
     }
     let previous_kind = match previous_kind {
         Some(Ok(kind)) => kind,
-        Some(Err(reason @ (REFERENCE_BUDGET | FILLED_ARRAY_RUNTIME_UNSUPPORTED))) => {
+        Some(Err(
+            reason
+            @ (REFERENCE_BUDGET | FILLED_ARRAY_RUNTIME_UNSUPPORTED | POLYMORPHIC_UNSUPPORTED),
+        )) => {
             return Err(reason);
         }
         _ if array => return Err("move-result follows an invalid filled-new-array"),

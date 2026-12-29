@@ -2373,8 +2373,7 @@ pub fn references_to_strings(
 }
 
 #[cfg(test)]
-#[path = "../tests/common/native_fixtures.rs"]
-pub(crate) mod fixtures;
+pub(crate) use crate::test_fixtures as fixtures;
 
 /// Import fixture bytes into a test store and return the binary ID.
 #[cfg(test)]

@@ -747,3 +747,44 @@ fn the_code_cache_is_bounded_and_lifted_again_past_its_bound() {
     assert_eq!(status, "complete", "{body:?}");
     assert_eq!(body["code"]["cache_evictions"], 0);
 }
+
+#[test]
+fn adx_interleaved_chains_and_vex_lanes_reach_the_execution_lifter() {
+    // Set each bit independently. ADOX copies an unsigned carry into OF.
+    // Neither instruction may update ZF, SF, AF or PF.
+    for cf in [0u64, 1] {
+        for of in [0u64, 1] {
+            let flags = cf | of << 11 | 0xd4;
+            let regs = [
+                ("rax", u64::MAX),
+                ("rcx", 0),
+                ("rdx", 0xffff_ffff),
+                ("rflags", flags),
+            ];
+            let code = [
+                0x66, 0x48, 0x0f, 0x38, 0xf6, 0xc1, // adcx rax,rcx
+                0xf3, 0x0f, 0x38, 0xf6, 0xd1, // adox edx,ecx
+            ];
+            let result = x86(&code, &regs);
+            assert_eq!(reason(&result), "returned", "{:?}", result["stop"]);
+            assert_eq!(result["return"]["rax"], hex64(u64::MAX.wrapping_add(cf)));
+            let mut read = code.to_vec();
+            read.extend([0x9f, 0x0f, 0x90, 0xc0, 0x0f, 0xb7, 0xc0]); // lahf; seto al; movzx eax,ax
+            let state = x86(&read, &regs);
+            assert_eq!(state["return"]["rax"], hex64(((0xd6 | cf) << 8) | of));
+            read.truncate(code.len());
+            read.extend([0x48, 0x89, 0xd0]);
+            assert_eq!(
+                x86(&read, &regs)["return"]["rax"],
+                hex64((u32::MAX as u64 + of) & 0xffff_ffff)
+            );
+        }
+    }
+    // vpcmpeqd ymm0,ymm0,ymm0; vextracti128 xmm1,ymm0,1; movq rax,xmm1
+    let code = [
+        0xc5, 0xfd, 0x76, 0xc0, 0xc4, 0xe3, 0x7d, 0x39, 0xc1, 1, 0x66, 0x48, 0x0f, 0x7e, 0xc8,
+    ];
+    let result = x86(&code, &[]);
+    assert_eq!(reason(&result), "returned", "{:?}", result["stop"]);
+    assert_eq!(result["return"]["rax"], hex64(u64::MAX));
+}

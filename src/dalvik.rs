@@ -3,8 +3,8 @@
 //! https://source.android.com/docs/core/runtime/instruction-formats
 
 use super::{
-    DexCodeItem, DexCodePage, DexDefinedMethod, DexIssue, DexMethodLocator, DexStatus, MAX_ROWS,
-    ReadResult, failure, located_method_code, method_code, read_u16, read_u32, unsupported,
+    DexBytes, DexCodeItem, DexCodePage, DexDefinedMethod, DexIssue, DexMethodLocator, DexStatus,
+    MAX_ROWS, ReadResult, failure, located_method_code, method_code, unsupported,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -97,13 +97,14 @@ pub(crate) enum ArrayWidthCheck {
 
 /// Start a method at unit zero and continue using the returned unit offset.
 /// A later offset is checked by scanning the prefix without retaining its rows.
-pub fn method_instructions(
-    bytes: &[u8],
+pub fn method_instructions<'a>(
+    bytes: impl Into<DexBytes<'a>>,
     class_index: usize,
     method_index: u32,
     unit_start: usize,
     row_count: usize,
 ) -> DexInstructionPage {
+    let bytes = bytes.into();
     let (mut result, code) = open_method(
         bytes,
         method_code(bytes, class_index, method_index, 0, 0),
@@ -120,16 +121,17 @@ pub fn method_instructions(
     result
 }
 
-/// Streams a bounded instruction prefix, preserving the diagnostic at the first
-/// undecodable unit or where the row budget is exhausted.
-pub(crate) fn visit_method<E>(
-    bytes: &[u8],
+/// Streams the instruction array until its end or first diagnostic.
+/// Legacy callers may request a bounded prefix for reproducible old pins.
+pub(crate) fn visit_method<'a, E>(
+    bytes: impl Into<DexBytes<'a>>,
     class_index: usize,
     method_index: u32,
     width_check: ArrayWidthCheck,
-    max_rows: usize,
+    max_rows: Option<usize>,
     visit: impl FnMut(DexInstruction) -> Result<(), E>,
 ) -> Result<(DexInstructionPage, usize), E> {
+    let bytes = bytes.into();
     visit_code(
         bytes,
         method_code(bytes, class_index, method_index, 0, 0),
@@ -139,27 +141,28 @@ pub(crate) fn visit_method<E>(
     )
 }
 
-pub(crate) fn visit_located_method<E>(
-    bytes: &[u8],
+pub(crate) fn visit_located_method<'a, E>(
+    bytes: impl Into<DexBytes<'a>>,
     locator: &DexMethodLocator,
     width_check: ArrayWidthCheck,
     max_rows: usize,
     visit: impl FnMut(DexInstruction) -> Result<(), E>,
 ) -> Result<(DexInstructionPage, usize), E> {
+    let bytes = bytes.into();
     visit_code(
         bytes,
         located_method_code(bytes, locator),
         width_check,
-        max_rows,
+        Some(max_rows),
         visit,
     )
 }
 
 fn visit_code<E>(
-    bytes: &[u8],
+    bytes: DexBytes<'_>,
     raw: DexCodePage,
     width_check: ArrayWidthCheck,
-    max_rows: usize,
+    max_rows: Option<usize>,
     mut visit: impl FnMut(DexInstruction) -> Result<(), E>,
 ) -> Result<(DexInstructionPage, usize), E> {
     let (mut result, code) = open_method(bytes, raw, width_check);
@@ -175,10 +178,9 @@ fn visit_code<E>(
         return Ok((result, 0));
     };
     let mut cursor = 0;
-    for _ in 0..max_rows {
-        if cursor == code.units() {
-            return Ok((result, cursor));
-        }
+    let mut rows = 0usize;
+    while cursor < code.units() && max_rows.is_none_or(|max| rows < max) {
+        rows += 1;
         match code.decode(cursor) {
             Ok(row) => {
                 cursor += row.code_units;
@@ -200,12 +202,12 @@ fn visit_code<E>(
     Ok((result, cursor))
 }
 
-fn open_method(
-    bytes: &[u8],
+pub(crate) fn open_method(
+    bytes: DexBytes<'_>,
     raw: DexCodePage,
     width_check: ArrayWidthCheck,
 ) -> (DexInstructionPage, Option<Code<'_>>) {
-    let result = DexInstructionPage {
+    let mut result = DexInstructionPage {
         status: raw.status,
         issue: raw.issue,
         coverage: COVERAGE,
@@ -214,13 +216,18 @@ fn open_method(
         code_item: raw.code_item,
         instructions: None,
     };
-    let code = result.code_item.as_ref().map(|item| Code {
-        bytes: &bytes[item.instruction_bytes_offset
-            ..item.instruction_bytes_offset + item.instruction_code_units * 2],
-        file_offset: item.instruction_bytes_offset,
-        version: &bytes[4..7],
-        width_check,
-    });
+    let code =
+        result
+            .code_item
+            .as_ref()
+            .and_then(|item| match Code::open(bytes, item, width_check) {
+                Ok(code) => Some(code),
+                Err((status, issue)) => {
+                    result.status = status;
+                    result.issue = Some(issue);
+                    None
+                }
+            });
     (result, code)
 }
 
@@ -250,18 +257,20 @@ impl Boundaries {
         if code.units() < PAGE_CACHE_MIN_UNITS || code.bytes.len() > PAGE_CACHE_MAX_BYTES {
             return None;
         }
+        // File-backed views never allocate an entire method for this cache.
+        let bytes = code.bytes.slice()?;
         let mut cache = PAGE_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let found = cache
             .iter()
-            .position(|entry| *entry.code == *code.bytes && *entry.version == *code.version);
+            .position(|entry| *entry.code == *bytes && *entry.version == code.version);
         Some(match found {
             Some(index) => cache.remove(index),
             None => {
                 let mut entry = Self {
                     version: code.version.into(),
-                    code: code.bytes.into(),
+                    code: bytes.into(),
                     starts: vec![0; code.units() / 64 + 1],
                     frontier: 0,
                 };
@@ -302,24 +311,49 @@ thread_local! {
     static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-struct Code<'a> {
-    bytes: &'a [u8],
+pub(crate) struct Code<'a> {
+    pub(crate) bytes: DexBytes<'a>,
     file_offset: usize,
-    version: &'a [u8],
+    version: [u8; 3],
     width_check: ArrayWidthCheck,
 }
 
-impl Code<'_> {
-    fn units(&self) -> usize {
+impl<'a> Code<'a> {
+    pub(crate) fn open(
+        bytes: DexBytes<'a>,
+        item: &DexCodeItem,
+        width_check: ArrayWidthCheck,
+    ) -> ReadResult<Self> {
+        let start = item.instruction_bytes_offset;
+        let code = item
+            .instruction_code_units
+            .checked_mul(2)
+            .and_then(|len| start.checked_add(len))
+            .and_then(|end| bytes.sub(start..end))
+            .ok_or_else(|| failure(start, "Dalvik code interval lies outside the snapshot"))?;
+        // Compact format revision 001 uses the standard 039 opcodes.
+        let version = if bytes.array::<4>(0)? == *b"cdex" {
+            *b"039"
+        } else {
+            bytes.array(4)?
+        };
+        Ok(Self {
+            bytes: code,
+            file_offset: start,
+            version,
+            width_check,
+        })
+    }
+    pub(crate) fn units(&self) -> usize {
         self.bytes.len() / 2
     }
 
-    fn word(&self, at: usize) -> u16 {
-        read_u16(self.bytes, at * 2)
+    fn word(&self, at: usize) -> ReadResult<u16> {
+        self.bytes.u16(at * 2)
     }
 
-    fn dword(&self, at: usize) -> u32 {
-        read_u32(self.bytes, at * 2)
+    fn dword(&self, at: usize) -> ReadResult<u32> {
+        self.bytes.u32(at * 2)
     }
 
     fn page(
@@ -414,11 +448,11 @@ impl Code<'_> {
         )
     }
 
-    fn decode(&self, at: usize) -> ReadResult<DexInstruction> {
+    pub(crate) fn decode(&self, at: usize) -> ReadResult<DexInstruction> {
         #[cfg(test)]
         DECODES.with(|decodes| decodes.set(decodes.get() + 1));
         let file_offset = self.file_offset + at * 2;
-        let opcode_unit = self.word(at);
+        let opcode_unit = self.word(at)?;
         let opcode = opcode_unit as u8;
         let mut row = DexInstruction {
             unit_offset: at,
@@ -444,8 +478,7 @@ impl Code<'_> {
                 "reserved or nonstandard Dalvik opcode",
             ));
         }
-        if (opcode >= 0xfa && self.version < &b"038"[..])
-            || (opcode >= 0xfe && self.version < &b"039"[..])
+        if (opcode >= 0xfa && self.version < *b"038") || (opcode >= 0xfe && self.version < *b"039")
         {
             return Err(unsupported(
                 file_offset,
@@ -470,14 +503,14 @@ impl Code<'_> {
         row.code_units = width;
         if let Some(kind) = index {
             let value = if opcode == 0x1b {
-                self.dword(at + 1)
+                self.dword(at + 1)?
             } else {
-                u32::from(self.word(at + 1))
+                u32::from(self.word(at + 1)?)
             };
             row.index = Some(DexOperandIndex { kind, value });
         }
         if matches!(opcode, 0xfa | 0xfb) {
-            row.prototype_index = Some(self.word(at + 3));
+            row.prototype_index = Some(self.word(at + 3)?);
         }
         row.target = self.target(at, opcode_unit)?;
         Ok(row)
@@ -488,11 +521,19 @@ impl Code<'_> {
         let opcode = opcode_unit as u8;
         let (kind, ident, relative_code_units) = match opcode {
             0x28 => (Branch, None, i32::from((opcode_unit >> 8) as i8)),
-            0x29 | 0x32..=0x3d => (Branch, None, i32::from(self.word(at + 1) as i16)),
-            0x2a => (Branch, None, self.dword(at + 1) as i32),
-            0x26 => (ArrayDataPayload, Some(0x0300), self.dword(at + 1) as i32),
-            0x2b => (PackedSwitchPayload, Some(0x0100), self.dword(at + 1) as i32),
-            0x2c => (SparseSwitchPayload, Some(0x0200), self.dword(at + 1) as i32),
+            0x29 | 0x32..=0x3d => (Branch, None, i32::from(self.word(at + 1)? as i16)),
+            0x2a => (Branch, None, self.dword(at + 1)? as i32),
+            0x26 => (ArrayDataPayload, Some(0x0300), self.dword(at + 1)? as i32),
+            0x2b => (
+                PackedSwitchPayload,
+                Some(0x0100),
+                self.dword(at + 1)? as i32,
+            ),
+            0x2c => (
+                SparseSwitchPayload,
+                Some(0x0200),
+                self.dword(at + 1)? as i32,
+            ),
             _ => return Ok(None),
         };
         let file_offset = self.file_offset + at * 2;
@@ -512,7 +553,7 @@ impl Code<'_> {
                 )
             })?;
         if let Some(ident) = ident {
-            if unit_offset % 2 != 0 || self.word(unit_offset) != ident {
+            if unit_offset % 2 != 0 || self.word(unit_offset)? != ident {
                 return Err(failure(
                     file_offset,
                     "Dalvik payload target has the wrong alignment or identifier",
@@ -521,7 +562,7 @@ impl Code<'_> {
             if opcode == 0x26
                 && self.width_check == ArrayWidthCheck::Reference
                 && unit_offset + 1 < self.units()
-                && !matches!(self.word(unit_offset + 1), 1 | 2 | 4 | 8)
+                && !matches!(self.word(unit_offset + 1)?, 1 | 2 | 4 | 8)
             {
                 return Err(failure(
                     file_offset,
@@ -551,13 +592,13 @@ impl Code<'_> {
         if remaining < header_units {
             return Err(failure(offset, "truncated Dalvik payload header"));
         }
-        let size_or_width = self.word(at + 1);
+        let size_or_width = self.word(at + 1)?;
         let (mnemonic, payload, data_units) = match row.opcode_unit {
             0x0100 => (
                 "packed-switch-payload",
                 DexPayload::PackedSwitch {
                     size: size_or_width,
-                    first_key: self.dword(at + 2) as i32,
+                    first_key: self.dword(at + 2)? as i32,
                 },
                 u64::from(size_or_width) * 2,
             ),
@@ -578,7 +619,7 @@ impl Code<'_> {
                 {
                     return Err(failure(offset, "invalid Dalvik array element width"));
                 }
-                let size = self.dword(at + 2);
+                let size = self.dword(at + 2)?;
                 (
                     "fill-array-data-payload",
                     DexPayload::ArrayData {
@@ -887,9 +928,9 @@ mod tests {
     fn with_code(units: &[u16], check: impl FnOnce(Code<'_>)) {
         let bytes: Vec<_> = units.iter().flat_map(|word| word.to_le_bytes()).collect();
         check(Code {
-            bytes: &bytes,
+            bytes: (&bytes).into(),
             file_offset: 0x100,
-            version: b"039",
+            version: *b"039",
             width_check: ArrayWidthCheck::Reference,
         });
     }
@@ -1093,7 +1134,7 @@ mod tests {
                 let polymorphic = code.decode(4).unwrap();
                 assert_eq!(polymorphic.index.unwrap().value, 7);
                 assert_eq!(polymorphic.prototype_index, Some(9));
-                code.version = b"037";
+                code.version = *b"037";
                 assert_eq!(code.decode(4).unwrap_err().0, DexStatus::Unsupported);
             },
         );

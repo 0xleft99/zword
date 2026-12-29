@@ -464,6 +464,7 @@ fn lift_pop(operands: Operands<'_>) -> Option<Vec<Effect>> {
     }
     let mut effects = Vec::with_capacity(2);
     match &mut destination {
+        Location::ComputedByte { .. } => return None,
         Location::Register { slice } if slice.root == "esp" => {
             if slice.bits != 32 {
                 return None;

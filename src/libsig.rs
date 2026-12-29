@@ -8,7 +8,7 @@
 //! - [`matcher`]: match sets against a binary's function starts.
 //! - [`stored`]: sets and applied matches in the store.
 //! - [`present`]: library names in other answers, at read time.
-//! - [`cli`]: the CLI commands.
+//! - `cli`: the CLI commands.
 //!
 //! What is observed and what is inferred: the bytes compared at a start,
 //! the set's source and digest are observed; that the start *is* the
@@ -16,6 +16,7 @@
 //! signature never replaces a name the image's tables give, and an
 //! annotation wins over it.
 
+#[cfg(zword_commands)]
 pub mod cli;
 pub mod format;
 pub mod generate;
@@ -72,7 +73,12 @@ fn now_ms() -> u64 {
 }
 
 /// The image's bytes for the matcher.
-struct ImageMemory<'a>(&'a Image);
+struct ImageMemory<'a> {
+    image: &'a Image,
+    /// Only original names of PE import slots qualify for MSVC's __imp_
+    /// spelling. In particular, an import thunk is ordinary code here.
+    imports: HashMap<u64, &'a str>,
+}
 
 impl Memory for ImageMemory<'_> {
     fn code(&self, address: u64, len: usize) -> Option<Vec<u8>> {
@@ -81,7 +87,7 @@ impl Memory for ImageMemory<'_> {
         while out.len() < len {
             let at = address.checked_add(out.len() as u64)?;
             let chunk = (len - out.len()).min(64 * 1024);
-            match self.0.read_code(at, chunk) {
+            match self.image.read_code(at, chunk) {
                 Ok(bytes) if !bytes.is_empty() => {
                     let short = bytes.len() < chunk;
                     out.extend_from_slice(&bytes);
@@ -96,10 +102,17 @@ impl Memory for ImageMemory<'_> {
     }
 
     fn bytes(&self, address: u64, max: usize) -> Option<Vec<u8>> {
-        self.0
+        self.image
             .read_mapped_prefix(address, max.min(4096))
             .ok()
             .map(|read| read.bytes)
+    }
+
+    fn pe_import(&self, address: u64) -> Option<&str> {
+        self.imports
+            .get(&address)
+            .copied()
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -369,9 +382,23 @@ pub fn apply(session: &Session<'_>, options: &ApplyOptions) -> Result<Value> {
     candidates.sort_unstable();
     candidates.dedup();
     let mut names: HashMap<u64, Vec<String>> = HashMap::new();
+    let mut imports: HashMap<u64, &str> = HashMap::new();
     let mut table: HashMap<u64, Vec<String>> = HashMap::new();
     for ordinal in 0..index.name_count() {
         let name = index.name(ordinal);
+        if image.info.format == "pe"
+            && name.kind == crate::function_index::NameKind::Import
+            && name.inferred_from.is_none()
+        {
+            imports
+                .entry(name.address)
+                .and_modify(|prior| {
+                    if *prior != name.name {
+                        *prior = "";
+                    }
+                })
+                .or_insert(name.name);
+        }
         let list = names.entry(name.address).or_default();
         if list.len() < 16 {
             list.push(name.name.to_owned());
@@ -390,7 +417,10 @@ pub fn apply(session: &Session<'_>, options: &ApplyOptions) -> Result<Value> {
     let matcher_index = Index::new(chosen, arch);
     let (time_limit_ms, time_limit_clamped) = effective_time_limit_ms(options.time_limit_ms);
     let deadline = started + Duration::from_millis(time_limit_ms);
-    let memory = ImageMemory(&image);
+    let memory = ImageMemory {
+        image: &image,
+        imports,
+    };
     let (mut rows, counts, finished) =
         matcher::run(&matcher_index, &memory, &candidates, &names, || {
             Instant::now() < deadline

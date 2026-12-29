@@ -3,9 +3,10 @@
 //! reads the same low lane. Keep the bit representation at memory edges
 //! and the instruction's MXCSR control input, including DAZ and FTZ.
 //!
-//! The proof is deliberately local to a single returning block. Unknown
-//! uses, calls, mixed precision and visible exception flags keep the
-//! original whole-register text throughout the function.
+//! The original proof is local to one returning block. Output revision one
+//! also accepts a small branch tree, checking every return and every use on
+//! both arms. Unknown uses, joins, calls, mixed precision and visible
+//! exception flags keep the original whole-register text throughout.
 
 use super::*;
 use crate::decompile::hir::{Status, VarId};
@@ -18,6 +19,37 @@ pub(crate) fn candidate(graph: &crate::analysis::FunctionGraph) -> bool {
         && block.instructions.iter().any(|insn| matches!(insn.bytes.as_slice(),
             [0xf2 | 0xf3, 0x0f, 0x58 | 0x59 | 0x5c | 0x5e, _, ..]
             | [0xf2 | 0xf3, 0x40..=0x4f, 0x0f, 0x58 | 0x59 | 0x5c | 0x5e, _, ..])))
+}
+
+/// A separate prefilter leaves the bit-118 selection of old artifacts
+/// untouched. The byte budget counts both arms, including their exits.
+pub(crate) fn branch_candidate(graph: &crate::analysis::FunctionGraph) -> bool {
+    graph.architecture == "x86_64"
+        && graph.blocks.len() <= 16
+        && graph
+            .blocks
+            .iter()
+            .map(|b| b.instructions.len())
+            .sum::<usize>()
+            <= 256
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|insn| {
+                matches!(
+                    insn.bytes.as_slice(),
+                    [0xf2 | 0xf3, 0x0f, 0x58 | 0x59 | 0x5c..=0x5f, _, ..]
+                        | [
+                            0xf2 | 0xf3,
+                            0x40..=0x4f,
+                            0x0f,
+                            0x58 | 0x59 | 0x5c..=0x5f,
+                            _,
+                            ..
+                        ]
+                )
+            })
 }
 
 #[derive(Clone, Copy)]
@@ -95,7 +127,13 @@ impl Plan {
         Some(())
     }
 
-    fn arithmetic(&mut self, f: &Function, summary: &FunctionSummary, id: ValueId) -> Option<()> {
+    fn arithmetic(
+        &mut self,
+        f: &Function,
+        summary: &FunctionSummary,
+        id: ValueId,
+        revised: bool,
+    ) -> Option<()> {
         let Op::Intrinsic { name, args } = &f.value(id).op else {
             return None;
         };
@@ -118,7 +156,7 @@ impl Plan {
         else {
             return None;
         };
-        use X86FloatOp::{Add, Divide, Multiply, Subtract};
+        use X86FloatOp::{Add, Divide, Maximum, Minimum, Multiply, Subtract};
         let helper = match (*op, *bits) {
             (Add, 32) => "zw_addss",
             (Subtract, 32) => "zw_subss",
@@ -128,6 +166,10 @@ impl Plan {
             (Subtract, 64) => "zw_subsd",
             (Multiply, 64) => "zw_mulsd",
             (Divide, 64) => "zw_divsd",
+            (Minimum, 32) if revised => "zw_minss",
+            (Maximum, 32) if revised => "zw_maxss",
+            (Minimum, 64) if revised => "zw_minsd",
+            (Maximum, 64) if revised => "zw_maxsd",
             _ => return None,
         };
         if self.bits != 0 && self.bits != *bits {
@@ -197,20 +239,30 @@ impl Plan {
 
     /// Reject the whole spelling if even one use reads a high lane, needs
     /// the integer representation, or observes more than the scalar result.
-    pub(super) fn prove(f: &Function, tree: &Tree, summary: &FunctionSummary) -> Option<Self> {
-        let [block] = f.blocks.as_slice() else {
+    pub(super) fn prove(
+        f: &Function,
+        tree: &Tree,
+        summary: &FunctionSummary,
+        revised: bool,
+    ) -> Option<Self> {
+        if f.blocks.len() > (if revised { 16 } else { 1 })
+            || !f
+                .blocks
+                .iter()
+                .any(|b| matches!(b.term, Terminator::Return { .. }))
+            || f.blocks.iter().any(|b| !b.phis.is_empty())
+        {
             return None;
-        };
-        let Terminator::Return { values, .. } = &block.term else {
-            return None;
-        };
+        }
         // xmm_results::discharge removes a resolved return issue but
         // leaves the initial SSA status intact. Require every issue to
         // have been discharged and the original IR to be exact.
         if !matches!(f.status, Status::Complete | Status::Partial)
-            || !f.issues.is_empty()
+            || f.issues.iter().any(|issue| {
+                !revised
+                    || issue.kind != crate::decompile::hir::IssueKind::SecondFloatResultNotProven
+            })
             || f.omitted_issues != 0
-            || !block.phis.is_empty()
             || f.values.len() > 4096
             || !matches!(
                 summary.convention,
@@ -227,7 +279,19 @@ impl Plan {
             effects: vec![None; f.values.len()],
         };
         let mut stored = vec![false; f.values.len()];
-        for node in &tree.nodes {
+        let mut pending: Vec<_> = tree.nodes.iter().rev().collect();
+        while let Some(node) = pending.pop() {
+            if revised {
+                match node {
+                    Node::If { then_, else_, .. } => {
+                        pending.extend(else_.iter().rev());
+                        pending.extend(then_.iter().rev());
+                        continue;
+                    }
+                    Node::Stmt(_) | Node::Label(_) | Node::Exit { .. } => {}
+                    _ => return None,
+                }
+            }
             let Node::Stmt(Stmt::Effect { value, binds }) = node else {
                 continue;
             };
@@ -235,7 +299,7 @@ impl Plan {
                 stored[v as usize] = true;
                 continue;
             }
-            plan.arithmetic(f, summary, *value)?;
+            plan.arithmetic(f, summary, *value, revised)?;
             // A visible mxcsr_status output keeps the full intrinsic.
             let mut shown = binds
                 .iter()
@@ -253,7 +317,7 @@ impl Plan {
         if plan.bits == 0 {
             return None;
         }
-        for &id in &block.body {
+        for &id in f.blocks.iter().flat_map(|b| &b.body) {
             let value = f.value(id);
             if let Some(arithmetic) = plan.effects[id as usize] {
                 let Op::Intrinsic { args, .. } = &value.op else {
@@ -278,17 +342,42 @@ impl Plan {
                 }
             }
         }
-        let returned = emit::float_returned(f, values);
-        if let Some(result) = returned
-            && (!plan.scalar(result) || emit::float_returned_lane(f, values)?.bits() != plan.bits)
-        {
-            return None;
+        for block in &f.blocks {
+            let mut second = None;
+            let returned = match &block.term {
+                Terminator::Return { values, .. } => {
+                    let returned = emit::float_returned(f, values);
+                    if let Some(result) = returned
+                        && (!plan.scalar(result)
+                            || emit::float_returned_lane(f, values)?.bits() != plan.bits)
+                    {
+                        return None;
+                    }
+                    if revised
+                        && returned.is_some()
+                        && summary.convention == Some(CallConvention::SysvAmd64)
+                    {
+                        second = values.iter().find_map(|&(loc, id)| {
+                            matches!(loc, RetLoc::Left(var) if f.var_is(var, "xmm1")).then_some(id)
+                        });
+                        if second.is_some_and(|id| !plan.scalar(id)) {
+                            return None;
+                        }
+                    }
+                    returned
+                }
+                Terminator::Jump(_) | Terminator::Branch { .. } if revised => None,
+                _ => return None,
+            };
+            let mut escaped = false;
+            block.term.for_each_operand(|arg| {
+                escaped |= plan.scalar(arg) && Some(arg) != returned && Some(arg) != second
+            });
+            if escaped {
+                return None;
+            }
         }
-        let mut escaped = false;
-        block
-            .term
-            .for_each_operand(|arg| escaped |= plan.scalar(arg) && Some(arg) != returned);
-        (!escaped).then_some(plan)
+        Some(plan)
     }
 }
 

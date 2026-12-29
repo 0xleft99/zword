@@ -440,6 +440,23 @@ fn finish_inner(
         // not complete.
         let unresolved = crate::types::present::unresolved_step_reason(&types);
         let partial = crate::types::present::partial_reason(&types);
+        // The stored header is an assumption. If a prototype actually
+        // replaced it, describe the visible signature instead. Its source
+        // (including user statements and debug information) is in types.
+        let signature = &types["signature"];
+        if shaped["decompilation"]["prototype_basis"] == "assumed"
+            && signature["decl"].is_string()
+            && signature["withheld"].is_null()
+            && signature["header_rewritten"] != false
+        {
+            shaped["decompilation"]["prototype_basis"] = if signature["header_partial"].is_string()
+                || signature["result_partial"].is_string()
+            {
+                json!("mixed")
+            } else {
+                json!("applied")
+            };
+        }
         shaped["types"] = types;
         if let Some(reason) = unresolved {
             mark_partial(

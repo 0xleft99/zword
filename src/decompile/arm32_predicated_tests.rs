@@ -152,13 +152,18 @@ fn the_forms_are_whole_under_the_layer_and_partial_before_it() {
             DecompilationStatus::Partial,
             "{name}"
         );
-        assert_eq!(output.profile.id ^ before.profile.id, 1 << 60, "{name}");
+        assert_eq!(
+            output.profile.id ^ before.profile.id,
+            1 << 60 | profile::OUTPUT_REVISION_1 | profile::ITANIUM_NAMES_PROFILE_OFFSET,
+            "{name}"
+        );
         assert_eq!(
             output.profile.passes,
             before
                 .profile
                 .passes
                 .union(PassSet::ARM32_PREDICATED_EFFECTS)
+                .union(PassSet::ITANIUM_NAMES)
                 .union(PassSet::SHARED_RESULTS)
                 .union(PassSet::WIN64_DECLARED_FLOATS)
                 .union(PassSet::WIN64_XMM0_JOINS)
@@ -201,6 +206,46 @@ fn predicated_vfp_transfers_have_no_unmodeled_effect() {
     );
 }
 
+#[test]
+fn arm32_base_pcs_requires_a_guarded_copy_of_the_whole_lane() {
+    use super::{
+        calls::CalleeSource,
+        pipeline::{Context, run_with},
+    };
+    struct Base;
+    impl CalleeSource for Base {
+        fn arm32_base_pcs(&self) -> bool {
+            true
+        }
+    }
+    for name in ["v_move", "v_moved", "v_keep"] {
+        let graph = graph(name);
+        let current = run_with(&graph, &Context::current(), &Base);
+        let pinned = run_with(&graph, &Context::for_profile(profile::outputs_026()), &Base);
+        let lost = |out: &Output| {
+            out.decompilation
+                .unknowns
+                .iter()
+                .any(|item| item.reason == "floating-point return value is not rendered")
+        };
+        assert!(lost(&pinned));
+        assert_eq!(
+            lost(&current),
+            name == "v_keep",
+            "{name} {} {:?}",
+            current.decompilation.text(),
+            current.decompilation.unknowns
+        );
+        assert_eq!(
+            current.decompilation.text(),
+            pinned.decompilation.text(),
+            "{name}"
+        );
+        let (ir, _) = now(name);
+        assert_eq!(check_traces(name, &ir, &current), 6);
+    }
+}
+
 /// Code without one of the forms, a predicated return, the UNPREDICTABLE
 /// write-back forms and Thumb code keep their IR, and all but the predicated
 /// return their text. `ldrd_base` stores the word it leaves in R0, and the
@@ -213,7 +258,7 @@ fn other_code_keeps_its_ir_and_text() {
         let (old_ir, old) = decompile(&graph, profile::before_outputs_025());
         assert_eq!(
             *output.profile,
-            profile::with_outputs_025(old.profile),
+            profile::with_revised_arm_outputs(old.profile),
             "{name}"
         );
         assert_eq!(
@@ -519,24 +564,72 @@ fn a_branch_behind_a_run_on_its_condition_is_answered() {
     assert!(check_traces("n_call", &ir, &output) > 0);
 }
 
-/// `strd` is two stores of its own next to its neighbours.
+/// STRD keeps two ordered writes in the trace. Only the new presentation
+/// combines them, leaving the separate stores on either side intact.
 #[test]
 fn a_pair_store_does_not_conflict_with_its_neighbours() {
     assert_text(
         "strd_near",
         &[
             "*(uint32_t*)(arm_r0 + 8) = 0;",
-            "*(uint32_t*)arm_r0 = arm_r2;",
-            "*(uint32_t*)(arm_r0 + 4) = arm_r3;",
+            "*(uint64_t*)arm_r0 = arm_r2 | ((uint64_t)arm_r3 << 32);",
             "*(uint32_t*)(arm_r0 + 0xc) = 0;",
         ],
-        &["conflicting"],
+        &["conflicting", "*(uint32_t*)arm_r0 = arm_r2;"],
     );
+    let (_, released) = decompile(&graph("strd_near"), profile::outputs_026());
+    let old = released.decompilation.text();
+    assert!(old.contains("*(uint32_t*)arm_r0 = arm_r2;"), "{old}");
+    assert!(old.contains("*(uint32_t*)(arm_r0 + 4) = arm_r3;"), "{old}");
     // Two stores of one instruction conflict as they did: the layer lifts
     // the pair as one store and changes no rule about writes.
     let (_, before) = decompile(&graph("strd_near"), profile::before_outputs_025());
     let text = before.decompilation.text();
     assert!(text.contains("conflicting writes"), "{text}");
+}
+
+#[test]
+fn combining_a_pair_requires_strd_no_writeback_and_ordinary_memory() {
+    let mut separate = graph("strd_near");
+    let replace = |graph: &mut FunctionGraph, index: usize, bytes: &str, asm: &str| {
+        let insn = &mut graph.blocks[0].instructions[index];
+        insn.bytes = crate::analysis::RecordBytes::from_hex(bytes).unwrap();
+        insn.text = asm.to_owned();
+    };
+    let check = |ir: FunctionIr, output: Output| {
+        let text = output.decompilation.text();
+        assert!(!text.contains("*(uint64_t*)"), "{text}");
+        assert!(text.contains("*(uint32_t*)arm_r0 = arm_r2;"), "{text}");
+        assert!(
+            text.contains("*(uint32_t*)(arm_r0 + 4) = arm_r3;"),
+            "{text}"
+        );
+        assert!(check_traces("two_words", &ir, &output) > 0);
+        check_citations("two_words", &output);
+    };
+    // STM uses exactly the same IR as A32 STRD.
+    replace(&mut separate, 2, "0c0080e8", "stmia r0, {r2, r3}");
+    let (ir, out) = decompile(&separate, profile::current());
+    check(ir, out);
+    replace(&mut separate, 2, "002080e5", "str r2, [r0]");
+    replace(&mut separate, 3, "043080e5", "str r3, [r0, #4]");
+    let (ir, out) = decompile(&separate, profile::current());
+    check(ir, out);
+
+    let original = graph("strd_near");
+    let profile = profile::for_graph(profile::current(), &original);
+    let ir = lift_function_for_profile(&original, profile);
+    let mut side = GraphSideInfo::for_semantics(&original, profile, &NoCallees).unwrap();
+    side.format = crate::gba::FORMAT.to_owned();
+    let out = native(
+        ir.clone(),
+        Some(side),
+        profile,
+        &build_options(profile),
+        &NoCallees,
+    );
+    check(ir, out);
+    assert_text("strd_pre", &["arm_r2", "arm_r3"], &["*(uint64_t*)"]);
 }
 
 /// `bx r2` with the return address and the stack of the entry is a tail

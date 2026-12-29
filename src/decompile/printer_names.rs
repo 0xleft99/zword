@@ -29,6 +29,10 @@ enum Tail {
     Any,
 }
 
+// Only PE emits FH3 catch sections. Keep this family out of the
+// existing ELF/Mach-O decoder's namespace, including released profiles.
+const FH3_HANDLER_PREFIX: &str = "catch_handler_";
+
 /// The families of generated names: the text each starts with and what
 /// follows it.
 const FAMILIES: &[(&str, Tail)] = &[
@@ -45,6 +49,7 @@ const FAMILIES: &[(&str, Tail)] = &[
     ("s_", Tail::Number),
     // Exception handling and virtual calls.
     ("landing_pad_", Tail::Number),
+    (FH3_HANDLER_PREFIX, Tail::Number),
     ("exception_continuation_", Tail::Number),
     ("vtable_", Tail::Number),
     ("invalid_", Tail::Number),
@@ -83,6 +88,12 @@ impl Tail {
             }
         }
     }
+}
+
+/// Names reserved where full Itanium spellings are printed. PE-only
+/// handler labels cannot collide with symbols in those images.
+pub(crate) fn itanium_printer_name(text: &str) -> bool {
+    !text.starts_with(FH3_HANDLER_PREFIX) && printer_name(text)
 }
 
 /// Whether `text` has the shape of a name the printer generates, of a

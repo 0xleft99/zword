@@ -11,6 +11,9 @@
 //! of a D-sized vector does.
 
 use serde::{Deserialize, Serialize};
+#[path = "aarch64_lane_ops.rs"]
+mod lane_ops;
+pub use lane_ops::{Clamp, IntegerLanes, LaneOp, LaneShift, Product, SaturatingOp, WidenOp};
 
 /// A lane condition of the vector compares (CMEQ, CMHI, CMHS, CMGT, CMGE,
 /// CMTST and the compares against zero CMLE and CMLT).
@@ -57,6 +60,10 @@ pub enum Aarch64Permute {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Aarch64IntrinsicOp {
+    /// Same-width, widening and saturating lane arithmetic (revision 2).
+    IntegerLanes {
+        operation: IntegerLanes,
+    },
     /// CRC32{B,H,W,X} and CRC32C{B,H,W,X}: the accumulator (32 bits) and
     /// the data (`data_bits`); bit-reflected, no inversion. 32-bit result.
     Crc32 {
@@ -243,6 +250,7 @@ impl Aarch64IntrinsicOp {
     /// The width of the result.
     pub(crate) fn result_bits(self) -> u16 {
         match self {
+            Self::IntegerLanes { operation } => operation.result_bits(),
             Self::Crc32 { .. } => 32,
             Self::Maximum { bits, .. }
             | Self::Minimum { bits, .. }
@@ -257,6 +265,7 @@ impl Aarch64IntrinsicOp {
     pub(crate) fn operand_bits(self) -> Vec<u16> {
         let b = |bits: u8| u16::from(bits);
         match self {
+            Self::IntegerLanes { operation } => operation.operand_bits(),
             Self::Crc32 { data_bits, .. } => vec![32, b(data_bits)],
             Self::Maximum { bits, .. } | Self::Minimum { bits, .. } => vec![b(bits), b(bits)],
             Self::Absolute { bits }
@@ -322,9 +331,40 @@ impl Aarch64IntrinsicOp {
     }
 
     /// Whether the fields describe an encodable operation.
+    /// The revision-2 integer operations consume register slices, never
+    /// immediates, memory, or implicit truncations of a wider register.
+    pub(crate) fn valid_inputs(self, operands: &[super::Value], widths: &[u16]) -> bool {
+        if !self.valid() || operands.len() != widths.len() {
+            return false;
+        }
+        let Self::IntegerLanes { operation } = self else {
+            return true;
+        };
+        operands
+            .iter()
+            .zip(widths)
+            .enumerate()
+            .all(|(i, (operand, width))| {
+                let super::Value::Read { location } = operand else {
+                    return false;
+                };
+                let super::Location::Register { slice } = location.as_ref() else {
+                    return false;
+                };
+                slice.low_bit == 0
+                    && u16::from(slice.bits) == *width
+                    && if i + 1 == widths.len() && operation.result_bits() == 64 {
+                        slice.root == "fpsr"
+                    } else {
+                        super::aarch64_vector_index(&slice.root).is_some()
+                    }
+            })
+    }
+
     pub(crate) fn valid(self) -> bool {
         let scalar = |bits: u8| matches!(bits, 32 | 64);
         match self {
+            Self::IntegerLanes { operation } => operation.valid(),
             Self::Crc32 { data_bits, .. } => matches!(data_bits, 8 | 16 | 32 | 64),
             Self::Maximum { bits, .. }
             | Self::Minimum { bits, .. }
@@ -401,6 +441,7 @@ impl Aarch64IntrinsicOp {
         };
         let size = |bits: u8| if bits == 64 { "x" } else { "w" };
         match self {
+            Self::IntegerLanes { operation } => operation.name(),
             Self::Crc32 {
                 castagnoli,
                 data_bits,
@@ -606,6 +647,7 @@ pub(crate) fn evaluate(op: Aarch64IntrinsicOp, operands: &[u128]) -> Option<u128
     let widths = op.operand_bits();
     let operand = |index: usize| operands[index] & mask(u32::from(widths[index]));
     Some(match op {
+        Aarch64IntrinsicOp::IntegerLanes { operation } => operation.evaluate(operands),
         Aarch64IntrinsicOp::Crc32 {
             castagnoli,
             data_bits,

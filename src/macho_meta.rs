@@ -14,7 +14,9 @@
 //! Until that module is part of the build, such images report the pointer
 //! reads as unsupported instead of guessing (see [`pointer_source`]).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
+
+use crate::image::MachoProtection;
 
 use serde::Serialize;
 
@@ -94,16 +96,25 @@ pub struct MachoMeta {
 pub type VmReader<'a> = dyn FnMut(u64, usize) -> Option<Vec<u8>> + 'a;
 
 fn u32_le(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
 }
 
 fn u64_le(bytes: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+    Some(u64::from_le_bytes(
+        bytes.get(at..at.checked_add(8)?)?.try_into().ok()?,
+    ))
 }
 
 fn fixed_name(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Sections indicating runtime metadata is present.
+pub(crate) fn runtime_section(name: &str) -> bool {
+    name.starts_with("__objc_") || name.starts_with("__swift5_")
 }
 
 /// Sections whose bytes the metadata parsers read.
@@ -119,7 +130,7 @@ fn wanted(segment: &str, name: &str, flags: u32) -> bool {
         return false;
     }
     // `__constg_swiftt` holds Swift context and type descriptors (Xcode 13+).
-    if name.starts_with("__objc_") || name.starts_with("__swift5_") || name == "__constg_swiftt" {
+    if runtime_section(name) || name == "__constg_swiftt" {
         return true;
     }
     matches!(
@@ -128,10 +139,59 @@ fn wanted(segment: &str, name: &str, flags: u32) -> bool {
     ) && !segment.is_empty()
 }
 
+/// Map the thin file's protected interval through all declared aliases.
+/// Merge overlaps so each section needs just one binary search.
+pub(crate) fn protected_addresses(
+    protection: MachoProtection,
+    segments: impl Iterator<Item = (u64, u64, u64)>,
+) -> Vec<Range<u64>> {
+    let Some(file) = protection.range() else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    for (address, offset, size) in segments {
+        let start = file.start.max(offset);
+        let end = file.end.min(offset.saturating_add(size));
+        if start >= end {
+            continue;
+        }
+        let Some(vm) = address.checked_add(start - offset) else {
+            continue;
+        };
+        ranges.push(vm..vm.saturating_add(end - start));
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut merged = Vec::<Range<u64>>::new();
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
+/// Number of consecutive clear bytes up to the next protected interval.
+/// An address inside one of the intervals has an empty clear prefix.
+pub(crate) fn clear_prefix(ranges: &[Range<u64>], address: u64) -> u64 {
+    let first = ranges.partition_point(|range| range.end <= address);
+    ranges
+        .get(first)
+        .map_or(u64::MAX, |range| range.start)
+        .saturating_sub(address)
+}
+
 impl MachoMeta {
     /// Parse the header and load commands in `header` (which starts with
     /// the Mach-O header) and copy the metadata sections through `read`.
     pub fn parse(header: &[u8], read: &mut VmReader<'_>) -> Result<Self, String> {
+        Self::parse_header(header, Some(read))
+    }
+
+    fn parse_header(header: &[u8], read: Option<&mut VmReader<'_>>) -> Result<Self, String> {
         if u32_le(header, 0) != Some(MH_MAGIC_64) {
             return Err("not a 64-bit little-endian Mach-O header".into());
         }
@@ -143,9 +203,11 @@ impl MachoMeta {
         if ncmds > MAX_COMMANDS {
             return Err("Mach-O load command count exceeds the metadata limit".into());
         }
-        if header.len() < 32 + sizeofcmds {
-            return Err("Mach-O load commands are truncated".into());
-        }
+        let command_end = 32_usize
+            .checked_add(sizeofcmds)
+            .filter(|end| *end <= header.len())
+            .ok_or("Mach-O load commands are truncated")?;
+        let mut protection = MachoProtection::default();
         let mut meta = MachoMeta {
             cputype,
             cpusubtype,
@@ -155,18 +217,27 @@ impl MachoMeta {
         let mut offset = 32_usize;
         let mut fixups = None;
         for _ in 0..ncmds {
-            let (Some(cmd), Some(size)) = (u32_le(header, offset), u32_le(header, offset + 4))
-            else {
+            let (Some(cmd), Some(size)) = (
+                u32_le(header, offset),
+                offset.checked_add(4).and_then(|at| u32_le(header, at)),
+            ) else {
                 meta.warnings.push("truncated load command".into());
                 break;
             };
             let size = size as usize;
-            if size < 8 || offset + size > 32 + sizeofcmds {
+            if size < 8 || size > command_end - offset {
                 meta.warnings
                     .push("load command size outside the command area".into());
                 break;
             }
             let command = &header[offset..offset + size];
+            protection
+                .observe(
+                    object::LittleEndian,
+                    object::macho::LoadCommandType(cmd),
+                    command,
+                )
+                .map_err(|_| "truncated Mach-O encryption command")?;
             match cmd {
                 LC_SEGMENT_64 if size >= 72 => {
                     let segment = MetaSegment {
@@ -177,11 +248,11 @@ impl MachoMeta {
                         file_size: u64_le(command, 48).unwrap_or(0),
                     };
                     let nsects = u32_le(command, 64).unwrap_or(0) as usize;
-                    if 72 + nsects.saturating_mul(80) > size {
+                    if nsects > (size - 72) / 80 {
                         meta.warnings
                             .push(format!("section table of {} is truncated", segment.name));
                     }
-                    for index in 0..nsects {
+                    for index in 0..nsects.min((size - 72) / 80) {
                         let at = 72 + index * 80;
                         let Some(row) = command.get(at..at + 80) else {
                             break;
@@ -212,10 +283,23 @@ impl MachoMeta {
             }
             offset += size;
         }
+        if protection.overlaps(0, command_end as u64) {
+            return Err("Mach-O load commands overlap a declared encrypted region".into());
+        }
+        // A byte-slice reader first needs only the segment mappings.
+        // Avoid allocating a section-sized buffer for each unavailable read.
+        let Some(read) = read else { return Ok(meta) };
+        let protected = protected_addresses(
+            protection,
+            meta.segments
+                .iter()
+                .map(|s| (s.address, s.file_offset, s.file_size)),
+        );
         // Images without Objective-C or Swift runtime sections copy nothing.
-        let runtime = meta.sections.iter().any(|section| {
-            section.name.starts_with("__objc_") || section.name.starts_with("__swift5_")
-        });
+        let runtime = meta
+            .sections
+            .iter()
+            .any(|section| runtime_section(&section.name));
         let mut total = 0_u64;
         // VM ranges already copied, start to end. Sections of a well-formed
         // image never overlap, but a hostile table can name one range in
@@ -231,7 +315,20 @@ impl MachoMeta {
             if !wanted(&section.segment, &section.name, section.flags) || section.size == 0 {
                 continue;
             }
-            let end = section.address.saturating_add(section.size);
+            let Some(end) = section.address.checked_add(section.size) else {
+                meta.warnings.push(format!(
+                    "{},{} VM range overflows and was not read",
+                    section.segment, section.name
+                ));
+                continue;
+            };
+            if clear_prefix(&protected, section.address) < section.size {
+                meta.warnings.push(format!(
+                    "{},{} overlaps encrypted bytes and was not read",
+                    section.segment, section.name
+                ));
+                continue;
+            }
             if copied
                 .range(..=section.address)
                 .next_back()
@@ -264,18 +361,23 @@ impl MachoMeta {
             meta.sections[index].data = data;
         }
         if let Some((data_offset, data_size)) = fixups {
-            let linkedit = meta.segments.iter().find(|segment| {
-                segment.file_offset <= data_offset
-                    && data_offset.saturating_add(data_size)
-                        <= segment.file_offset.saturating_add(segment.file_size)
-            });
-            let payload = match linkedit {
-                Some(segment) if data_size <= MAX_FIXUP_BYTES && data_size > 0 => read_range(
-                    read,
-                    segment.address + (data_offset - segment.file_offset),
-                    data_size,
-                ),
-                _ => None,
+            let payload = if protection.overlaps(data_offset, data_size) {
+                meta.warnings
+                    .push("chained fixups overlap encrypted bytes and were not read".into());
+                None
+            } else if (1..=MAX_FIXUP_BYTES).contains(&data_size) {
+                meta.segments
+                    .iter()
+                    .find_map(|segment| {
+                        let delta = data_offset.checked_sub(segment.file_offset)?;
+                        if delta.checked_add(data_size)? > segment.file_size {
+                            return None;
+                        }
+                        segment.address.checked_add(delta)
+                    })
+                    .and_then(|vm| read_range(read, vm, data_size))
+            } else {
+                None
             };
             meta.chained_fixups_unreadable = payload.is_none();
             meta.chained_fixups = payload;
@@ -295,7 +397,9 @@ impl MachoMeta {
                         .checked_add(segment.file_size)
                         .is_some_and(|limit| end <= limit)
             })?;
-            let start = usize::try_from(segment.file_offset + (address - segment.address)).ok()?;
+            let start =
+                usize::try_from(segment.file_offset.checked_add(address - segment.address)?)
+                    .ok()?;
             file.get(start..start.checked_add(length)?)
                 .map(<[u8]>::to_vec)
         };
@@ -346,6 +450,7 @@ impl MachoMeta {
     /// `length` bytes at `address`, when all of them are inside one copied
     /// section.
     pub fn bytes(&self, address: u64, length: usize) -> Option<&[u8]> {
+        address.checked_add(length as u64)?;
         let section = self.section_at(address)?;
         let data = section.data.as_ref()?;
         let start = usize::try_from(address - section.address).ok()?;
@@ -393,7 +498,7 @@ impl MachoMeta {
         if offset == 0 {
             return Some(None);
         }
-        Some(address.checked_add_signed(i64::from(offset)))
+        address.checked_add_signed(i64::from(offset)).map(Some)
     }
 
     /// Whether `address` is inside a section called `name`.
@@ -408,6 +513,7 @@ impl MachoMeta {
 
 fn read_range(read: &mut VmReader<'_>, address: u64, size: u64) -> Option<Vec<u8>> {
     const CHUNK: u64 = 4_096;
+    address.checked_add(size)?;
     let mut out = Vec::with_capacity(usize::try_from(size).ok()?);
     let mut at = 0_u64;
     while at < size {
@@ -423,7 +529,7 @@ fn read_range(read: &mut VmReader<'_>, address: u64, size: u64) -> Option<Vec<u8
 }
 
 fn file_segments(file: &[u8]) -> Result<Vec<MetaSegment>, String> {
-    let meta = MachoMeta::parse(file, &mut |_, _| None)?;
+    let meta = MachoMeta::parse_header(file, None)?;
     Ok(meta.segments)
 }
 

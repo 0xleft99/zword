@@ -362,9 +362,176 @@ fn throws_again() -> Vec<u8> {
     bytes
 }
 
-/// The text names the funclet of such a catch: no continuation follows it, so
-/// nothing else says that the function has a handler. The line changes neither
-/// the rest of the text nor the status, and a plan of 0.2.4 has no such line.
+/// The address alone cannot authorize following a catch as normal code.
+#[test]
+fn fh3_typed_catch_preserves_the_mapped_callback_but_does_not_follow_it() {
+    // #128: a typed catch with an object, outside the single catch-all
+    // continuation shape. Its HandlerType names a separate runtime row.
+    use super::handler_fixtures::FH3_THUNK;
+    use crate::decompile::{DecompilationStatus, pipeline};
+    const INFO: u32 = UNWIND + 0x240;
+    const OWNER: u64 = BASE + 0x1f2030;
+    const CALLBACK: u32 = 0x1f2020;
+    let image = |handler| {
+        fixture_with(|pe| {
+            pe.words(UNWIND + 0x60, &[0x19, FH3_THUNK as u32, INFO]);
+            pe.words(INFO, &[0x19930522, 3, INFO + 0x40, 1, INFO + 0x60, 0, 0]);
+            pe.words(INFO + 0x40, &[u32::MAX, 0, 0, 0, 1, 0]);
+            pe.words(INFO + 0x60, &[0, 1, 2, 1, INFO + 0x80]);
+            pe.words(INFO + 0x80, &[8, INFO + 0xa0, 0x28, handler, 0x30]);
+        })
+    };
+    let data = open(&image(CALLBACK), "fh3-typed");
+    let graph = analyze_function(&data.0, OWNER, LIMITS).unwrap();
+    let address = BASE + u64::from(CALLBACK);
+    assert_eq!(scope(&graph).fh3_unresolved_catches, [address]);
+    assert!(graph.blocks.iter().all(|block| block.start != address));
+    let out = pipeline::run(&graph, &pipeline::Context::current()).decompilation;
+    assert_eq!(out.status, DecompilationStatus::Partial);
+    assert!(
+        out.text().contains("FH3 catch handler at 0x1801f2020"),
+        "{}",
+        out.text()
+    );
+    assert!(
+        out.unknowns
+            .iter()
+            .any(|u| u.address == Some(address) && u.reason.contains("FH3"))
+    );
+    let data = open(&image(INFO + 0xa0), "fh3-data");
+    let graph = analyze_function(&data.0, OWNER, LIMITS).unwrap();
+    assert_eq!(graph.status, AnalysisStatus::Partial);
+    let out = pipeline::run(&graph, &pipeline::Context::current()).decompilation;
+    assert!(!out.text().contains("FH3 catch handler at"));
+}
+
+#[test]
+fn fh3_renders_separate_bounded_handlers_and_preserves_saved_graphs() {
+    use super::handler_fixtures::FH3_THUNK;
+    use crate::decompile::{DecompilationStatus, callee_reads::plan_analysis, pipeline};
+    use crate::graph_codec;
+    const INFO: u32 = UNWIND + 0x240;
+    const OWNER: u64 = BASE + 0x1f2030;
+    const CATCH: u32 = SCOPE_CATCH as u32;
+    // mov dword ptr [rdx+2ch], -1. Return an address in the parent.
+    let mut body = vec![0xc7, 0x42, 0x2c, 0xff, 0xff, 0xff, 0xff, 0x48, 0x8d, 0x05];
+    body.extend((0x1f2030i32 - (CATCH as i32 + 14)).to_le_bytes());
+    body.extend([0xc3, 0xcc]);
+    let mut bytes = fixture_with(|pe| {
+        pe.put(CATCH, &body);
+        pe.words(UNWIND + 0x60, &[0x19, FH3_THUNK as u32, INFO]);
+        pe.words(INFO, &[0x19930522, 2, INFO + 0x40, 1, INFO + 0x60, 0, 0]);
+        pe.words(INFO + 0x40, &[u32::MAX, 0, u32::MAX, 0]);
+        pe.words(INFO + 0x60, &[0, 0, 1, 1, INFO + 0x80]);
+        pe.words(INFO + 0x80, &[8, INFO + 0xa0, 0x28, CATCH, 0x30]);
+    });
+    let layout = Builder::new();
+    let pdata = layout.offset(0x740000, 0x400);
+    let row = bytes[pdata..pdata + 0x400]
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .position(|row| super::dword(row, 0) == SCOPE_CATCH)
+        .unwrap();
+    let end = pdata + row * 12 + 4;
+    bytes[end..end + 4].copy_from_slice(&(CATCH + body.len() as u32).to_le_bytes());
+    // The compiled handler and parent share the FH3 FuncInfo.
+    bytes[end + 4..end + 8].copy_from_slice(&(UNWIND + 0x60).to_le_bytes());
+    let image = open(&bytes, "fh3-isolated");
+    assert_eq!(
+        image.0.pe_x64_handler_owner(BASE + SCOPE_CATCH, true),
+        Some(BASE + SCOPE_CATCH)
+    );
+    let analyze = |limits| analyze_function(&image.0, OWNER, limits).unwrap();
+    let run =
+        |graph: &FunctionGraph| pipeline::run(graph, &pipeline::Context::current()).decompilation;
+    let graph = analyze(LIMITS);
+    assert_eq!(graph.blocks.len(), 1);
+    assert_eq!(graph.instruction_count, 4, "{graph:?}");
+    assert!(graph.blocks[0].successors.is_empty());
+    let detached = &graph.exception_cleanup.as_ref().unwrap().blocks;
+    assert_eq!(detached.len(), 1);
+    assert_eq!(detached[0].start, BASE + SCOPE_CATCH);
+    let encoded = graph_codec::encode(&graph).unwrap();
+    let decoded = graph_codec::decode_versioned(
+        encoded.version(),
+        &encoded.structure,
+        &encoded.bytes,
+        &encoded.text,
+        &encoded.extra,
+    )
+    .unwrap();
+    assert!(graph_codec::same_graph(&decoded, &graph, true));
+    let out = run(&decoded);
+    assert_eq!(out.status, DecompilationStatus::Partial);
+    let text = out.text();
+    let (normal, catch) = text
+        .split_once("catch_handler_1805de700(")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(!normal.contains("0xffffffff"));
+    assert!(
+        catch.contains("0xffffffff") && catch.contains("0x1801f2030"),
+        "{text}"
+    );
+    for limits in [
+        Limits {
+            max_instructions: 3,
+            ..LIMITS
+        },
+        Limits {
+            max_blocks: 1,
+            ..LIMITS
+        },
+    ] {
+        let limited = analyze(limits);
+        assert_eq!(limited.instruction_count, 1);
+        let text = run(&limited).text();
+        assert!(text.contains("FH3 catch handler at 0x1805de700"));
+        assert!(!text.contains("catch_handler_"));
+    }
+    {
+        let _legacy = plan_analysis(AnalysisProfile::Current).made_with_outputs_026(true);
+        let old = analyze(LIMITS);
+        assert!(scope(&old).fh3_unresolved_catches.is_empty());
+        assert!(
+            old.warnings
+                .iter()
+                .any(|s| s == "Windows FH3 catch continuations are not decoded")
+        );
+        assert_eq!(old.instruction_count, 1);
+        let _new = plan_analysis(AnalysisProfile::Current).made_with_revision_1(true);
+        assert!(graph_codec::same_graph(&analyze(LIMITS), &graph, true));
+        drop(_new);
+        assert!(graph_codec::same_graph(&analyze(LIMITS), &old, true));
+    }
+    // A virtual call has an unproved target but a known fallthrough.
+    let mut indirect = bytes.clone();
+    let start = layout.offset(CATCH, 7);
+    indirect[start..start + 7].copy_from_slice(&[0xff, 0xd0, 0x90, 0x90, 0x90, 0x90, 0x90]);
+    let virtual_call = open(&indirect, "fh3-virtual");
+    let graph = analyze_function(&virtual_call.0, OWNER, LIMITS).unwrap();
+    let parsed = run(&graph);
+    assert_eq!(parsed.status, DecompilationStatus::Partial);
+    assert!(
+        parsed.text().contains("catch_handler_1805de700("),
+        "{}",
+        parsed.text()
+    );
+    assert!(
+        parsed
+            .unknowns
+            .iter()
+            .any(|u| u.reason.contains("indirect call at 0x1805de700"))
+    );
+    // A return followed by more code in the bound is ambiguous.
+    bytes[layout.offset(CATCH + 15, 1)] = 0xc3;
+    let extra = open(&bytes, "fh3-extra-code");
+    let graph = analyze_function(&extra.0, OWNER, LIMITS).unwrap();
+    assert_eq!(graph.instruction_count, 1);
+    assert!(!run(&graph).text().contains("catch_handler_"));
+}
+
+/// A catch which only rethrows gets a note even without a continuation.
 #[test]
 fn a_catch_funclet_that_throws_again_is_named_in_the_text() {
     use crate::decompile::{calls::NoCallees, pipeline, profile};

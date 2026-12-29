@@ -223,24 +223,30 @@ fn a_function_index_from_before_the_import_names_is_built_again() -> Result<()> 
         for (count, large) in [(100, false), (9_200, true)] {
             let scratch = Scratch::new(&format!("function-index-{wide}-{count}"));
             let root = scratch.0.join("store");
-            let (path, binary_id, _) = input(&scratch, wide, count)?;
-            let snapshot = snapshot_input(&path, &root, u64::MAX)?;
-            let image = crate::image::Image::open(&snapshot.path)?;
-            let index = crate::function_index::build(&root, &binary_id, &snapshot.path, &image)?;
+            let (path, binary_id, _) =
+                input(&scratch, wide, count).context("building the function index fixture")?;
+            let snapshot = snapshot_input(&path, &root, u64::MAX)
+                .context("snapshotting the PE import fixture")?;
+            let image =
+                crate::image::Image::open(&snapshot.path).context("opening the PE snapshot")?;
+            let index = crate::function_index::build(&root, &binary_id, &snapshot.path, &image)
+                .context("building the PE function index")?;
             assert_eq!(index.header.import_count, count + 2);
             assert!(
                 matches!(
-                    crate::function_index::load(&root, &binary_id)?,
+                    crate::function_index::load(&root, &binary_id)
+                        .context("reading the PE function index")?,
                     crate::function_index::Stored::Ready(_)
                 ),
                 "{wide} {count}"
             );
-            detach(&root, &binary_id)?;
+            detach(&root, &binary_id).context("detaching the PE snapshot")?;
             assert!(matches!(
-                crate::function_index::load(&root, &binary_id)?,
+                crate::function_index::load(&root, &binary_id)
+                    .context("reading the PE function index")?,
                 crate::function_index::Stored::Ready(_)
             ));
-            snapshot_input(&path, &root, u64::MAX)?;
+            snapshot_input(&path, &root, u64::MAX).context("snapshotting the PE import fixture")?;
             let mut header = index.header.clone();
             assert!(!crate::function_index::lacks_large_pe_imports(
                 &root, &binary_id, &header

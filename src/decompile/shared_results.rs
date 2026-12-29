@@ -292,6 +292,44 @@ fn leftover(function: &Function, ir: &FunctionIr, convention: CallConvention) ->
     .then_some(left)
 }
 
+/// RAX is not an argument in either x86-64 C ABI. A join with its entry
+/// value is not enough to declare the whole function void. Preserve a
+/// computation made solely for the return, but do not claim a value on
+/// the untouched path. Calls, restores, and temporary values consumed by
+/// other instructions are not evidence of a return.
+pub(super) fn conditional_rax(function: &mut Function, ir: &FunctionIr) {
+    let mut left = Left::default();
+    for block in &function.blocks {
+        match &block.term {
+            Terminator::Return { values, .. } => {
+                let Some(here) = left_at(function, values, None) else {
+                    return;
+                };
+                left.add(here);
+            }
+            Terminator::TailCall { .. } => return,
+            _ => {}
+        }
+    }
+    if left.entry
+        && left.other
+        && !left.unknown
+        && !left.call
+        && written_unread(ir, "rax", false) == Some(true)
+    {
+        function.explicit_returns = true;
+        function.explicit_entry_returns = true;
+        function.shared_result = true;
+        function.undecided_result = true;
+        function.undecided_value = true;
+        super::m68k_results::add_issue(
+            function,
+            super::hir::IssueKind::ConditionalIntegerResult,
+            function.entry,
+        );
+    }
+}
+
 /// The second register of a 64-bit result where the first two arguments are in
 /// the registers of the result: `long long join(int high, int low)` that puts
 /// the two together sets neither (R3 and R4 of 32-bit PowerPC, whose first

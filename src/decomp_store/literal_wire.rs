@@ -22,7 +22,7 @@ const FUNCTIONS: u8 = 8;
 const KINDS: u8 = 16;
 const ADDRESSES: u8 = 32;
 const WINDOWS: u8 = 64;
-const ALL: u8 = READS | IMPORTS | SYMBOLS | FUNCTIONS | KINDS | ADDRESSES | WINDOWS;
+const CF_SLOTS: u8 = 128;
 
 const LAYERED: u8 = 1;
 const PREVIOUS: u8 = 2;
@@ -61,6 +61,23 @@ fn validate(answers: &LiteralAnswers, compact: bool) -> Result<u64> {
         ensure!(
             !import.name.is_empty() && !import.raw.is_empty(),
             "missing literal import name"
+        );
+    }
+    for (&slot, &target) in &answers.cf_slots {
+        ensure!(
+            slot.is_multiple_of(8)
+                && target.is_multiple_of(8)
+                && slot.checked_add(8).is_some()
+                && target
+                    .checked_add(32)
+                    .is_some_and(|end| !(target..end).contains(&slot))
+                && !answers.imports.contains_key(&slot)
+                && !answers.reads.contains_key(&(slot, 64))
+                && matches!(
+                    answers.addresses.get(&target),
+                    Some(AddressName::CfString(_))
+                ),
+            "invalid CFString slot or missing constant string"
         );
     }
     // function_value is asked only after a successful function_start.
@@ -277,6 +294,11 @@ pub(super) fn encode(
         }
         w.bytes(&window.bytes)?;
     }
+    w.table(entry, CF_SLOTS, answers.cf_slots.len())?;
+    for (&slot, &target) in &answers.cf_slots {
+        w.key(slot)?;
+        w.number(target)?;
+    }
     ensure!(w.out[w.mask] != 0, "empty literal answers");
     Ok(omitted)
 }
@@ -333,7 +355,7 @@ pub(super) fn decode(
         TOO_LARGE
     );
     let mask = input.byte()?;
-    ensure!(mask != 0 && mask & !ALL == 0, "invalid literal answer mask");
+    ensure!(mask != 0, "invalid literal answer mask");
     let mut tables = Tables {
         entry,
         mask,
@@ -405,6 +427,7 @@ pub(super) fn decode(
             WindowAnswer::Bytes(window),
         ))
     })?;
+    let cf_slots = tables.read(input, CF_SLOTS, |input, slot| Ok((slot, input.varint()?)))?;
     let answers = LiteralAnswers {
         reads,
         imports,
@@ -413,6 +436,7 @@ pub(super) fn decode(
         kinds,
         addresses,
         windows,
+        cf_slots,
     };
     let omitted = validate(&answers, compact)?;
     Ok((answers, omitted))
@@ -522,8 +546,9 @@ mod tests {
                 wide: true,
             }),
         );
+        answers.cf_slots.insert(0x2000, 400);
         let bytes = encoded(&answers)?;
-        assert_eq!(bytes[0], ALL);
+        assert_eq!(bytes[0], u8::MAX);
         let mut input = Reader(&bytes);
         let (decoded, omitted) = decode(&mut input, 0, false)?;
         assert_eq!(omitted, 0);
@@ -676,6 +701,31 @@ mod tests {
         answers.reads.insert((5, 8), 1);
         answers.reads.insert((5, 32), 0);
         assert!(encoded(&answers).is_err());
+    }
+
+    #[test]
+    fn cf_slots_require_an_aligned_object_and_unambiguous_evidence() -> Result<()> {
+        let mut answers = LiteralAnswers::default();
+        answers.cf_slots.insert(0x2000, 0x2040);
+        assert!(encoded(&answers).is_err());
+        answers.addresses.insert(0x2040, AddressName::Data);
+        assert!(encoded(&answers).is_err());
+        answers
+            .addresses
+            .insert(0x2040, AddressName::CfString(b"title".to_vec()));
+        let mut valid = encoded(&answers)?;
+        // Last table's final field is the object address as a varint.
+        let last = valid.len() - 2;
+        valid[last] ^= 1;
+        reject(&valid);
+        for slot in [0x2001, 0x2040, 0x2048, 0x2058, u64::MAX - 7] {
+            answers.cf_slots.insert(slot, 0x2040);
+            assert!(encoded(&answers).is_err());
+            answers.cf_slots.remove(&slot);
+        }
+        answers.reads.insert((0x2000, 64), 0);
+        assert!(encoded(&answers).is_err());
+        Ok(())
     }
 
     #[test]

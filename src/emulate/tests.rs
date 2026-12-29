@@ -531,6 +531,8 @@ fn flags_can_be_set_and_mach_o_names_match_either_spelling() {
 #[cfg(target_arch = "x86_64")]
 mod x86_native;
 
+mod aarch64_dispatch;
+mod aarch64_lanes;
 mod aarch64_structures;
 /// 32-bit x86 calls against the emulator's execution of the lifted code.
 mod i386_abi;

@@ -105,6 +105,7 @@ pub fn is_string_constant(
 ) -> bool {
     matches!(function.value(id).op, Op::Const(_))
         && function.value(id).bits == 64
+        && calls.constants.slice_len(id).is_none()
         && calls.constants.get(id).is_some_and(|shown| {
             shown.shape == Shape::String && shown.text.starts_with("(uint64_t)\"")
         })

@@ -52,6 +52,8 @@ mod scalar_parameter_evidence_tests;
 #[path = "emit_text_valid_c.rs"]
 mod valid_c;
 
+#[path = "emit_text_arm32_pair.rs"]
+mod arm32_pair;
 #[path = "emit_text_operand_roles.rs"]
 mod operand_roles;
 
@@ -87,6 +89,25 @@ use super::{
     CallSiteEvidence, Coverage, Decompilation, DecompilationStatus, MAX_LINES, MAX_TEXT_BYTES,
     SourceLine, SourceSpan,
 };
+
+/// Only describe the byte immediately after a call if this precise call is
+/// one of the boundary stops recorded by the analyzer. No edge is implied.
+fn function_end_site(function: &Function, block: &super::hir::Block) -> Option<(u64, u64)> {
+    if !matches!(block.term, Terminator::NoReturn) || function.function_ends.is_empty() {
+        return None;
+    }
+    let last = block
+        .first_insn
+        .checked_add(block.insn_count.checked_sub(1)?)?;
+    let insn = function.insns.get(last as usize)?;
+    if insn.size == 0 || function.function_ends.binary_search(&insn.address).is_err() {
+        return None;
+    }
+    Some((
+        insn.address,
+        insn.address.checked_add(u64::from(insn.size))?,
+    ))
+}
 
 /// The statement that ends a path at a call after which the graph stopped
 /// because the bytes there are another function's (issue #24), and the note
@@ -135,6 +156,9 @@ pub struct EmitStats {
     /// The text says that the function's result is not decided
     /// (`shared_results`).
     pub undecided_result: bool,
+    /// A Microsoft x64 header uses an untyped RAX carrier for values
+    /// proven to fit in EAX on every return.
+    pub eax_width_fallback: bool,
     /// With `undecided_result`: the value is the function's own, not what a
     /// call left.
     pub undecided_value: bool,
@@ -143,6 +167,8 @@ pub struct EmitStats {
     /// `undecided_result` it does not say so: the function leaves the register
     /// as received.
     pub result_read: Option<u64>,
+    /// The result classification relies on an AAPCS64 assumption.
+    pub abi_result_assumed: bool,
     /// The prototype the function's symbol names says that it returns a
     /// result (`Function::result_declared`).
     pub result_declared: bool,
@@ -231,12 +257,19 @@ pub enum Piece {
     /// The selector of a `switch`, printed as bytes `start .. end`.
     Sel {
         value: ValueId,
+        block: BlockId,
+        residual: bool,
         start: u32,
         end: u32,
     },
     /// The block's own terminator: a return, tail call or other exit.
     Exit {
         block: BlockId,
+    },
+    /// A switch partition that returns one input of a scalar select.
+    CaseReturn {
+        block: BlockId,
+        value: ValueId,
     },
     /// A statement that runs one of two arms on a condition (the
     /// source-expressions layer: `v = (c) ? a : b;`, `v = (c);`,
@@ -478,6 +511,13 @@ pub(crate) fn signed_literal(constant: u128, bits: u16) -> ShortText {
 /// EDX:EAX and RDX:RAX are a divide's dividend; a multiply reads only the
 /// accumulator, but at 16 bits it keeps the upper bits of RDX it writes.
 fn wide_operand(effect: &Effect) -> Option<(&IrValue, u16, [Option<&'static str>; 2])> {
+    if let Effect::X86WordArithmetic { op, operand, bits } = effect {
+        return Some((
+            operand,
+            *bits,
+            [Some("AX"), (op.divide() && *bits == 16).then_some("DX")],
+        ));
+    }
     let (operand, bits, high, ia32) = match effect {
         Effect::X86WideMultiply {
             multiplier,
@@ -623,6 +663,10 @@ struct Printer<'a> {
     arm32_s0: Option<ValueId>,
     scalar_inputs: ScalarInputs,
     lines: Vec<SourceLine>,
+    field_uses: super::library_types::FieldUses,
+    /// Set only while emitting a witnessed register result. Record
+    /// the successful rendering pass, including any retry for scope.
+    register_output: Option<(&'static str, u16, Option<u64>)>,
     /// Emptied lines whose buffers the next lines reuse (`Printer::line`):
     /// a pushed line keeps copies of its text and tokens at their final
     /// sizes instead of the buffers it grew them in.
@@ -717,10 +761,9 @@ struct Printer<'a> {
     /// The readable-declarations layer declares this function `void`.
     /// The evidence stays with the outer emission for the final report.
     void_return: bool,
-    /// The return-types layer's evidence (`return_uses`) that every caller
-    /// ignores the result: the text states that the return value is not
-    /// shown, as `docs/pseudocode-semantics.md` promises.
-    dropped_return: Option<&'a super::return_uses::UnreadResult>,
+    /// The reason a return value was dropped. Caller observations and a
+    /// symbol's declared ABI have different assumptions.
+    dropped_return: Option<&'a super::library_types::Typing>,
     /// The readable-declarations layer and a `void` definition: a tail
     /// call prints as `f(...); return;`, as C allows in a `void` function.
     void_tail_calls: bool,
@@ -765,6 +808,16 @@ struct Printer<'a> {
     valid_c: bool,
     /// The 0.2.5 outputs (`PassSet::OUTPUTS_025_LATER`).
     outputs_025: bool,
+    /// Revised integer conversions and literal recovery. Old plans keep
+    /// their original text and token offsets.
+    revision_1: bool,
+    revision_3: bool,
+    /// A statement currently being rendered as one arm of a C conditional.
+    choice_arm_width: Option<u16>,
+    /// A direct low-word extraction already supplies the cast for this
+    /// value. A folded x86 result inside a larger expression still needs
+    /// its zero extension.
+    cut_operand: Option<ValueId>,
     /// Reload a named frame slot from its local even when the result
     /// (but not the slot itself) is a typed pointer.
     frame_pointer_loads: bool,
@@ -791,6 +844,7 @@ struct Printer<'a> {
     aarch64_conversion_names: bool,
     /// The operand-roles layer (`PassSet::OPERAND_ROLES`).
     operand_roles: bool,
+    vector_operands: bool,
     /// The explicit-operands layer (`PassSet::EXPLICIT_OPERANDS`): an x86
     /// wide multiply or divide prints its explicit operand as `src=`.
     explicit_operands: bool,
@@ -840,6 +894,9 @@ struct Printer<'a> {
 /// printed as an operand of a comma expression, `a || (p = f(), p == 0)`.
 #[derive(Debug, Clone)]
 enum Lead {
+    /// A quiet operation after a displayed lead. It runs at this point,
+    /// even though only the consumer (e.g. a call argument) is printed.
+    Silent(Stmt),
     Folded {
         stmt: Stmt,
         var: VarIx,
@@ -1436,9 +1493,13 @@ impl Printer<'_> {
             let typed = self
                 .scalar
                 .and_then(|plan| plan.local(var))
+                .or_else(|| self.decls.byte_cursor_spelling(var))
                 .or_else(|| self.types.and_then(|types| types.var_type(var)))
                 .or_else(|| narrow_result_type(self.types, self.decls, var));
-            let inferred = self.decls.var(var).map(|decl| self.decls.spelling(decl));
+            let inferred = self
+                .decls
+                .var(var)
+                .map(|decl| self.decls.local_spelling(var, decl));
             let name = typed
                 .map(str::to_owned)
                 .or(inferred.clone())
@@ -1520,6 +1581,20 @@ impl Printer<'_> {
                     .effects
                     .iter()
                     .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }))
+            })
+    }
+
+    fn ends_in_dos_exit(&self, block: BlockId) -> bool {
+        let block = &self.function.blocks[block as usize];
+        block.insn_count > 0
+            && super::original_instruction(
+                self.ir,
+                self.function,
+                block.first_insn + block.insn_count - 1,
+            )
+            .is_some_and(|insn| {
+                matches!(&insn.effects[..],
+            [Effect::X86System{op:crate::ir::X86SystemOp::DosInterrupt(int)}] if int.terminates())
             })
     }
 
@@ -2893,7 +2968,11 @@ impl Printer<'_> {
             // The use-types layer: an address inside a frame object is
             // the address of the field that starts there.
             let name = match self.decls.inner_fields.get(&id) {
+                Some(field) if let Some(i) = self.decls.frame_subscript(index, field.offset) => {
+                    format!("&{}[{i}]", named.name())
+                }
                 Some(field) => format!("&{}.{}", named.name(), field.name()),
+                None if self.decls.frame_arrays.contains_key(&index) => named.name(),
                 None => format!("&{}", named.name()),
             };
             self.token(line, &name, TokenKind::Local, value.origin, value.basis);
@@ -2977,7 +3056,10 @@ impl Printer<'_> {
                 let source = is_standard(from) || from == 128;
                 if is_standard(bits) && source && *lo == 0 {
                     self.cast(line, id, &type_name(bits));
+                    let saved = self.cut_operand;
+                    self.cut_operand = (bits <= 32).then_some(*v);
                     self.operand(line, *v, UNARY);
+                    self.cut_operand = saved;
                 } else if is_standard(bits) && source && from >= 32 {
                     self.cast(line, id, &type_name(bits));
                     line.text.push('(');
@@ -3201,6 +3283,43 @@ impl Printer<'_> {
                         Some(IntrinsicDef::Value {
                             op: super::hir::ValueOp::Aarch64Intrinsic { op },
                         }) => format!("__aarch64_{}", op.name()),
+                        Some(IntrinsicDef::Value {
+                            op: super::hir::ValueOp::R5900Packed { op },
+                        }) => format!("__r5900_{}", op.mnemonic()),
+                        Some(IntrinsicDef::Value {
+                            op: super::hir::ValueOp::R5900Vector { op },
+                        }) => format!("__r5900_{}", op.mnemonic()),
+                        Some(IntrinsicDef::Value {
+                            op:
+                                super::hir::ValueOp::PackedBinary {
+                                    op: crate::ir::PackedBinaryOp::X86(op),
+                                    lane_bits,
+                                },
+                        }) => format!("__x86_{}", op.name(*lane_bits)),
+                        Some(IntrinsicDef::Value {
+                            op:
+                                super::hir::ValueOp::PackedBinary {
+                                    op: crate::ir::PackedBinaryOp::CompareEqual,
+                                    lane_bits,
+                                },
+                        }) if self.revision_3 => format!("__x86_cmpeq_u{lane_bits}"),
+                        Some(IntrinsicDef::Value {
+                            op:
+                                super::hir::ValueOp::PackedBinary {
+                                    op:
+                                        op @ (crate::ir::PackedBinaryOp::Add
+                                        | crate::ir::PackedBinaryOp::Subtract
+                                        | crate::ir::PackedBinaryOp::Multiply),
+                                    lane_bits,
+                                },
+                        }) if self.revision_3 && bits == 128 => {
+                            let name = match op {
+                                crate::ir::PackedBinaryOp::Add => "add",
+                                crate::ir::PackedBinaryOp::Subtract => "sub",
+                                _ => "mul_low",
+                            };
+                            format!("__x86_{name}_u{lane_bits}")
+                        }
                         Some(IntrinsicDef::Value { op }) => format!("__{}_{bits}", label(op)),
                         _ => "__invalid_intrinsic".to_owned(),
                     };
@@ -3257,10 +3376,11 @@ impl Printer<'_> {
             if !std::mem::replace(&mut self.unknown_seen[id as usize], true) {
                 self.stats.live_unknowns += 1;
             }
-            let name = if divide.remainder {
-                "__unmodeled_mips_remainder"
-            } else {
-                "__unmodeled_mips_quotient"
+            let name = match (self.function.mcs51_memory, divide.remainder) {
+                (true, true) => "__undefined_8051_remainder",
+                (true, false) => "__undefined_8051_quotient",
+                (false, true) => "__unmodeled_mips_remainder",
+                (false, false) => "__unmodeled_mips_quotient",
             };
             self.token(line, name, TokenKind::Unknown, value.origin, Basis::Unknown);
             line.text.push('(');
@@ -3312,6 +3432,66 @@ impl Printer<'_> {
         (bits <= param.bits).then(|| (param.name.clone(), param.bits))
     }
 
+    fn frame_member(
+        &mut self,
+        line: &mut Line,
+        slot: usize,
+        field: super::inferred_types::StructField,
+        id: ValueId,
+    ) {
+        let origin = self.function.value(id).origin;
+        if let Some(index) = self.decls.frame_subscript(slot, field.offset) {
+            line.text.push('[');
+            self.token(
+                line,
+                &index.to_string(),
+                TokenKind::Literal,
+                origin,
+                Basis::Assumed,
+            );
+            line.text.push(']');
+        } else {
+            line.text.push('.');
+            self.inferred_field_token(line, self.decls.objects.get(&slot).copied(), field, id);
+        }
+    }
+
+    fn inferred_field_token(
+        &mut self,
+        line: &mut Line,
+        index: Option<usize>,
+        field: super::inferred_types::StructField,
+        id: ValueId,
+    ) {
+        let entity = index.filter(|_| self.revision_3).map(|ix| {
+            self.field_uses.observe(ix, field.offset, id);
+            EntityRef::Value { id }
+        });
+        self.token_with(
+            line,
+            &field.name(),
+            TokenKind::Field,
+            self.function.value(id).origin,
+            Basis::Assumed,
+            entity,
+            None,
+        );
+    }
+
+    fn field_operator(&mut self, line: &mut Line, address: ValueId, id: ValueId) {
+        let value = self.function.value(id);
+        let computed = self.function.value(address);
+        // At offset zero the address can be a live-in with no
+        // instruction of its own. Cite the actual load or store.
+        let access = if self.revision_3 && self.function.origins.members(computed.origin).is_empty()
+        {
+            value
+        } else {
+            computed
+        };
+        self.token(line, "->", TokenKind::Operator, access.origin, access.basis);
+    }
+
     fn dereference(&mut self, line: &mut Line, id: ValueId, bits: u16, address: ValueId) {
         let value = self.function.value(id);
         // The named-objects layer: a member, or bytes, of one.
@@ -3341,18 +3521,11 @@ impl Printer<'_> {
                 && matches!(self.function.value(base).op, Op::Bin(..)))
         {
             // `->` cites the address computation the field name replaces.
-            let computed = self.function.value(address);
             if self.slot_types {
                 self.pointer_ok = Some(base);
             }
             self.operand(line, base, PRIMARY);
-            self.token(
-                line,
-                "->",
-                TokenKind::Operator,
-                computed.origin,
-                computed.basis,
-            );
+            self.field_operator(line, address, id);
             self.token(
                 line,
                 &field[2..],
@@ -3367,24 +3540,11 @@ impl Printer<'_> {
             && let Some((base, index, field)) = self.decls.struct_field(address, bits)
             && self.struct_pointer(base) == Some(index as u16)
         {
-            let computed = self.function.value(address);
             self.pointer_ok = Some(base);
             self.operand(line, base, PRIMARY);
             self.pointer_ok = None;
-            self.token(
-                line,
-                "->",
-                TokenKind::Operator,
-                computed.origin,
-                computed.basis,
-            );
-            self.token(
-                line,
-                &field.name(),
-                TokenKind::Field,
-                value.origin,
-                Basis::Assumed,
-            );
+            self.field_operator(line, address, id);
+            self.inferred_field_token(line, Some(index), field, id);
             return;
         }
         // An element of an array at a fixed address (array-types layer).
@@ -3439,14 +3599,7 @@ impl Printer<'_> {
                     None,
                 );
                 if let Some(field) = field {
-                    line.text.push('.');
-                    self.token(
-                        line,
-                        &field.name(),
-                        TokenKind::Field,
-                        value.origin,
-                        Basis::Assumed,
-                    );
+                    self.frame_member(line, index, field, id);
                 }
                 self.named_used[index] = true;
             }
@@ -3491,14 +3644,7 @@ impl Printer<'_> {
                 place_entity(named.place),
                 None,
             );
-            line.text.push('.');
-            self.token(
-                line,
-                &field.name(),
-                TokenKind::Field,
-                value.origin,
-                Basis::Assumed,
-            );
+            self.frame_member(line, index, field, id);
             self.named_used[index] = true;
             return;
         }
@@ -3568,7 +3714,7 @@ impl Printer<'_> {
             return;
         }
         if self.inferred()
-            && !self.decls.pointer_loads.contains_key(&id)
+            && (!self.decls.pointer_loads.contains_key(&id) || self.indirect_pointer(id).is_some())
             && self.typed_dereference(line, id, bits, address)
         {
             return;
@@ -3800,6 +3946,14 @@ impl Printer<'_> {
         let mut registered = Vec::new();
         for lead in leads {
             match lead {
+                Lead::Silent(stmt) => {
+                    if self.record {
+                        line.pieces.push(Piece::Stmt {
+                            stmt: stmt.clone(),
+                            prefix: false,
+                        });
+                    }
+                }
                 Lead::Folded {
                     stmt,
                     var,
@@ -3862,9 +4016,14 @@ impl Printer<'_> {
         if !self.source_shape && !self.source_conditions {
             return None;
         }
+        // Folding an assignment into its consumer would move it past
+        // the hidden operations that depend on the assigned value.
+        if leads.iter().any(|lead| matches!(lead, Lead::Silent(_))) {
+            return None;
+        }
         let mut commas = leads.iter().filter_map(|lead| match lead {
             Lead::Comma(statement) => Some(statement),
-            Lead::Folded { .. } => None,
+            Lead::Folded { .. } | Lead::Silent(_) => None,
         });
         let (Some(statement), None) = (commas.next(), commas.next()) else {
             return None;
@@ -3880,7 +4039,10 @@ impl Printer<'_> {
                 let bits = self.bits(v);
                 if let Some((index, field, false)) = self.decls.object_field(addr, bits) {
                     let named = self.decls.named.get(index)?;
-                    let name = format!("{}.{}", named.name(), field.name());
+                    let name = match self.decls.frame_subscript(index, field.offset) {
+                        Some(i) => format!("{}[{i}]", named.name()),
+                        None => format!("{}.{}", named.name(), field.name()),
+                    };
                     (FoldTarget::Field(index, field.offset, bits), Some(name))
                 } else {
                     let (index, named) = self.decls.named_access(addr, bits)?;
@@ -4068,6 +4230,43 @@ impl Printer<'_> {
         Some((statements, &nodes[at], &nodes[at + 1..]))
     }
 
+    /// Splitting a condition into hidden and visible inputs must not
+    /// reorder its memory chain. Leave the initial hidden prefix in place
+    /// and interleave later operations with the leads in tree order.
+    fn ordered_inputs(
+        &self,
+        nodes: &[Node],
+        mut pre: Vec<Stmt>,
+        leads: Vec<Lead>,
+    ) -> (Vec<Stmt>, Vec<Lead>) {
+        if !self.revision_3 || pre.is_empty() || leads.is_empty() {
+            return (pre, leads);
+        }
+        let statements = nodes
+            .iter()
+            .take_while(|n| !matches!(n, Node::If { .. }))
+            .filter_map(|n| match n {
+                Node::Stmt(stmt) => Some(stmt),
+                _ => None,
+            });
+        let before = statements.clone().take_while(|s| self.silent(s)).count();
+        if before == pre.len() {
+            return (pre, leads);
+        }
+        let mut ordered = Vec::with_capacity(pre.len() + leads.len() - before);
+        let mut visible = leads.into_iter();
+        for stmt in statements.skip(before) {
+            if self.silent(stmt) {
+                ordered.push(Lead::Silent(stmt.clone()));
+            } else {
+                ordered.push(visible.next().expect("one lead per displayed statement"));
+            }
+        }
+        debug_assert!(visible.next().is_none());
+        pre.truncate(before);
+        (pre, ordered)
+    }
+
     /// The `Lead` each statement is, in order, or `None` when one cannot
     /// print in a condition, or when more than `MAX_COMMA_STATEMENTS` would
     /// print in a comma expression (a loop body unrolled into a test is no
@@ -4223,6 +4422,7 @@ impl Printer<'_> {
         }
         let refs: Vec<&Stmt> = statements.iter().collect();
         let leads = self.leads_of(&refs)?;
+        let (hidden, leads) = self.ordered_inputs(&body[..at], hidden, leads);
         Some((
             hidden,
             leads,
@@ -4379,7 +4579,10 @@ impl Printer<'_> {
                 // Valid C: the target is an integer the text holds, called
                 // through a function pointer of the convention's width that
                 // C does not check the arguments of.
-                let bits = if function.value(value).bits == 32 {
+                // EE pointers are 32 bits, its scalar V0 is 64 bits.
+                let bits = if function.value(value).bits == 32
+                    && call.convention != Some(crate::ir::CallConvention::R5900Scalar)
+                {
                     32
                 } else {
                     64
@@ -4796,23 +4999,86 @@ impl Printer<'_> {
         // names its results instead of selecting them from the call.
         let names: Vec<String> = results.iter().map(|&(bind, _)| written(bind)).collect();
         if let [result] = names.as_slice()
-            && (self.exact_x86_effect(line, id, effect, reads, args, result)
-                || (self.exact_division
-                    && self.exact_arm_division(
-                        line,
-                        id,
-                        effect,
-                        reads,
-                        args,
-                        results[0].0,
-                        folded,
-                    )))
+            && (self.exact_x86_effect(
+                line,
+                id,
+                effect,
+                reads,
+                args,
+                result,
+                folded.is_some_and(|min| min != TOP) && self.cut_operand != Some(results[0].0),
+            ) || (self.exact_division
+                && self.exact_arm_division(line, id, effect, reads, args, results[0].0, folded)))
         {
             return;
         }
         let suffix = self.valid_c_suffix(&names);
         let mut first = true;
-        if let Effect::Aarch64LoadTag {
+        if let Effect::R5900Merge {
+            op,
+            base,
+            offset,
+            register,
+        } = effect.as_ref()
+        {
+            // A shared base and source is one pre-instruction value.
+            // Do not print its defining expression twice.
+            let discard = *register == 0 && !op.store();
+            let alias = base == register && !discard;
+            let name = if discard { "_discard" } else { "" };
+            self.token(
+                line,
+                &format!("__r5900_{}{name}{suffix}", op.mnemonic()),
+                TokenKind::Intrinsic,
+                value.origin,
+                value.basis,
+            );
+            line.text.push('(');
+            let base_role = match (alias, op.store()) {
+                (false, _) => "base",
+                (true, true) => "base_and_value",
+                (true, false) => "base_and_previous",
+            };
+            let data_role = if op.store() { "value" } else { "previous" };
+            for (role, number) in [(base_role, *base), (data_role, *register)] {
+                if !first && (alias || discard) {
+                    break;
+                }
+                if !std::mem::replace(&mut first, false) {
+                    line.text.push_str(", ");
+                }
+                self.operand_label(line, role);
+                if number == 0 {
+                    self.token(line, "0", TokenKind::Literal, value.origin, Basis::Observed);
+                } else {
+                    let root = format!("r5900_r{number}");
+                    if let Some((_, &arg)) = reads
+                        .iter()
+                        .zip(args.iter())
+                        .find(|&(&var, _)| function.var_is(var, &root))
+                    {
+                        self.operand(line, arg, TERNARY + 1);
+                    } else {
+                        self.token(
+                            line,
+                            "__unknown",
+                            TokenKind::Intrinsic,
+                            value.origin,
+                            Basis::Unknown,
+                        );
+                    }
+                }
+            }
+            line.text.push_str(", ");
+            self.operand_label(line, "offset");
+            self.token(
+                line,
+                &offset.to_string(),
+                TokenKind::Literal,
+                value.origin,
+                Basis::Observed,
+            );
+        } else if let Effect::Aarch64LoadTag {
             base,
             offset,
             destination,
@@ -4913,7 +5179,7 @@ impl Printer<'_> {
                     continue;
                 }
                 let name = function.var_name(var);
-                let shown = (name == register.root && !op.to_integer() && !op.is_packed())
+                let shown = (name == register.root && op.reads_xmm())
                     || matches!(name.as_str(), "mxcsr" | "mxcsr_status");
                 if !shown {
                     continue;
@@ -4937,7 +5203,14 @@ impl Printer<'_> {
             // multiplicand's destination), then its explicit operand as the
             // value it reads, `src=`. Naming every register read printed
             // `mul rdx` and `mul qword ptr [rdx]` alike (issue #15).
-            let text = format!("__{}{suffix}", label(effect.as_ref()));
+            let text = if let Effect::X86WordArithmetic { op, .. } = effect.as_ref() {
+                format!(
+                    "__x86_{}{bits}{suffix}",
+                    format!("{op:?}").to_ascii_lowercase()
+                )
+            } else {
+                format!("__{}{suffix}", label(effect.as_ref()))
+            };
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             for (&var, &arg) in reads.iter().zip(args.iter()) {
@@ -4983,6 +5256,92 @@ impl Printer<'_> {
             return;
         } else {
             let text = match effect.as_ref() {
+                // The generic label sees only scalar fields. Narrowing,
+                // widening and integral rounding have nested operation
+                // parameters. Preserve their direction and rounding mode.
+                Effect::Aarch64VectorFloat {
+                    op,
+                    bits,
+                    lane_bits,
+                    ..
+                } if self.vector_operands
+                    && (*lane_bits == 16
+                        || matches!(
+                            op,
+                            crate::ir::Aarch64VectorFloatOp::WidenConvert { .. }
+                                | crate::ir::Aarch64VectorFloatOp::NarrowConvert { .. }
+                                | crate::ir::Aarch64VectorFloatOp::RoundToIntegral { .. }
+                        )) =>
+                {
+                    let lane = match lane_bits {
+                        16 => "h",
+                        32 => "s",
+                        64 => "d",
+                        _ => "unknown",
+                    };
+                    let count = bits.checked_div(*lane_bits).unwrap_or(0);
+                    format!("__aarch64_{}_{count}{lane}{suffix}", op.mnemonic())
+                }
+                Effect::X86System {
+                    op: crate::ir::X86SystemOp::DosMachine(op),
+                } => format!("{}{suffix}", op.name()),
+                Effect::X86System {
+                    op: crate::ir::X86SystemOp::DosInterrupt(int),
+                } => int.name() + &suffix,
+                Effect::X86RotateCarry {
+                    destination,
+                    count,
+                    bits,
+                    left,
+                } if self.revision_1 => {
+                    let op = if *left { "rcl" } else { "rcr" };
+                    // Inputs are the full original register roots. Distinguish
+                    // AH from AL and the CL count from an immediate even when
+                    // both operands use the same root.
+                    let high = if matches!(destination, Location::Register { slice } if slice.low_bit == 8)
+                    {
+                        "_high"
+                    } else {
+                        ""
+                    };
+                    let by = if matches!(count, IrValue::Read { .. }) {
+                        "_cl"
+                    } else {
+                        ""
+                    };
+                    format!("__x86_{op}{bits}{high}{by}{suffix}")
+                }
+                Effect::R5900Float { op, .. } => format!("__r5900_{}{suffix}", op.mnemonic()),
+                Effect::R5900VuMath { math } => format!("__r5900_{}{suffix}", math.mnemonic()),
+                Effect::R5900Accumulator { op, .. } => {
+                    format!("__r5900_{}{suffix}", op.mnemonic().replace('.', "_"))
+                }
+                Effect::MosArithmetic { cmos, subtract, .. } => {
+                    let cpu = if *cmos { "w65c02" } else { "mos6502" };
+                    let op = if *subtract { "sbc" } else { "adc" };
+                    format!("__{cpu}_{op}{suffix}")
+                }
+                Effect::X86WordString {
+                    op,
+                    element_bits,
+                    repeat,
+                    source_segment,
+                } => {
+                    let prefix = match repeat {
+                        crate::ir::X86Repeat::None => "",
+                        crate::ir::X86Repeat::Count => "rep_",
+                        crate::ir::X86Repeat::WhileEqual => "repe_",
+                        crate::ir::X86Repeat::WhileNotEqual => "repne_",
+                    };
+                    let width = if *element_bits == 8 { "b" } else { "w" };
+                    let segment = match source_segment {
+                        crate::ir::X86WordSegment::Ds => "",
+                        crate::ir::X86WordSegment::Cs => "_cs",
+                        crate::ir::X86WordSegment::Es => "_es",
+                        crate::ir::X86WordSegment::Ss => "_ss",
+                    };
+                    format!("__x86_{prefix}{}{width}{segment}{suffix}", op.name())
+                }
                 Effect::Aarch64System {
                     op,
                     name,
@@ -5043,9 +5402,51 @@ impl Printer<'_> {
             };
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
+            if let Effect::X86System {
+                op: crate::ir::X86SystemOp::DosMachine(op),
+            } = effect.as_ref()
+                && let Some((label, immediate)) = op.literal()
+            {
+                self.operand_label(line, label);
+                self.token(
+                    line,
+                    &format!("{immediate:#x}"),
+                    TokenKind::Literal,
+                    value.origin,
+                    value.basis,
+                );
+                first = false;
+            }
+            if self.revision_1
+                && let Effect::X86RotateCarry {
+                    count: IrValue::Constant { value: n, .. },
+                    ..
+                } = effect.as_ref()
+            {
+                self.operand_label(line, "count");
+                self.token(
+                    line,
+                    &n.to_string(),
+                    TokenKind::Literal,
+                    value.origin,
+                    value.basis,
+                );
+                first = false;
+            }
             // The operand-roles layer: the operands of an ARM effect in the
             // instruction's order, where the registers read do not show it.
-            if self.operand_roles
+            if (self.operand_roles
+                || (self.vector_operands
+                    && matches!(
+                        effect.as_ref(),
+                        Effect::Aarch64VectorFloat { .. } | Effect::Aarch64Float { .. }
+                    ))
+                || matches!(
+                    effect.as_ref(),
+                    Effect::R5900Float { .. }
+                        | Effect::R5900Accumulator { .. }
+                        | Effect::R5900VuMath { .. }
+                ))
                 && self.effect_operands_by_role(line, id, effect, reads, args, &status_only)
             {
                 first = false;
@@ -5810,7 +6211,21 @@ impl Printer<'_> {
             let mut note = self.line(0);
             self.operand(&mut note, value, TOP);
             let shown = note.text.replace("/*", "(").replace("*/", ")");
+            if self.revision_1 && register == "xmm1" {
+                line.text.push_str(&format!(
+                    " /* xmm1 = {shown}: may be the second half of the result */"
+                ));
+                continue;
+            }
+            if self.revision_1 && register == "r5900_f0" {
+                line.text
+                    .push_str(&format!(" /* r5900_f0 = {shown}: possible COP1 result */"));
+                continue;
+            }
             names.push(format!("{register} = {shown}"));
+        }
+        if names.is_empty() {
+            return;
         }
         // A value some paths did not write has no expression here; the
         // register is named alone.
@@ -6150,6 +6565,9 @@ impl Printer<'_> {
                 if let Some(value) = emit::float_returned(function, values)
                     && let Some(lane) = emit::float_returned_lane(function, values)
                 {
+                    if function.packed_xmm0_return {
+                        self.register_output = Some(("xmm0", 128, None));
+                    }
                     // The floating-point register's value, under the type
                     // its writer's width gives.
                     let register =
@@ -6181,6 +6599,27 @@ impl Printer<'_> {
                             self.float_operand(line, value, lane, TOP);
                         }
                     }
+                } else if let Some(call) = function.observed_rdx
+                    && let Some((first, second)) = emit::shown_pair(function, values)
+                {
+                    self.register_output = Some(("rdx", 64, Some(call)));
+                    // The expression returns its first operand and records
+                    // the second as a register output for a known reader.
+                    line.text
+                        .push_str(if target.is_some() { ", " } else { " " });
+                    self.token(
+                        line,
+                        "__with_rdx",
+                        TokenKind::Intrinsic,
+                        origin,
+                        Basis::Derived,
+                    );
+                    line.text.push('(');
+                    self.operand(line, first, TERNARY + 1);
+                    line.text.push_str(", ");
+                    self.operand(line, second, TERNARY + 1);
+                    line.text
+                        .push_str(&format!(") /* rdx read after call at 0x{call:x} */"));
                 } else if let Some((low, high)) = emit::shown_pair(function, values)
                     && self.bits(low) == 32
                 {
@@ -6277,7 +6716,12 @@ impl Printer<'_> {
                 // The explicit-returns layer: the entry value of a return
                 // register that is an argument register of the convention
                 // and that the function lists as no parameter.
-                if let Some((var, joined)) = emit::returned_entry_register(function, values)
+                let entry = if self.revision_1 && here.is_some() {
+                    emit::returned_entry_at_copy(function, values, here)
+                } else {
+                    emit::returned_entry_register(function, values)
+                };
+                if let Some((var, joined)) = entry
                     && emit::pair_returned(function, values).is_none()
                     && !self
                         .summary
@@ -6455,6 +6899,8 @@ impl Printer<'_> {
                     EMPTY_ORIGIN,
                     Basis::Unknown,
                 );
+                // Keep the public marker byte-for-byte stable. Boundary
+                // addresses belong to the associated diagnostic.
                 line.text.push_str(FUNCTION_END_NOTE);
             }
             Terminator::NoReturn if self.precise_noreturn && self.ends_in_call(block) => {
@@ -6466,6 +6912,16 @@ impl Printer<'_> {
                     Basis::Derived,
                 );
                 line.text.push_str("(); /* inferred after call */");
+            }
+            Terminator::NoReturn if self.ends_in_dos_exit(block) => {
+                self.token(
+                    line,
+                    "__no_fallthrough",
+                    TokenKind::Keyword,
+                    origin,
+                    Basis::Derived,
+                );
+                line.text.push_str("(); /* DOS termination */");
             }
             // A BIOS call that restarts the console.
             Terminator::NoReturn if self.ends_in_reset(block) => {
@@ -6638,6 +7094,35 @@ impl Printer<'_> {
             .sum()
     }
 
+    /// A copied exit may include a saved register, a folded store or a
+    /// memory join. A condition may share its execution only when we keep
+    /// the exact same nodes (including the order of hidden effects).
+    fn keeps_copy(&self, a: &[Node], b: &[Node]) -> bool {
+        self.revision_3 && a == b && !self.none_shown(a)
+    }
+
+    fn has_silent_arm(&self, arm: &[Node]) -> bool {
+        arm.iter().any(|node| match node {
+            Node::Stmt(stmt) => self.silent(stmt),
+            Node::If { then_, else_, .. } => {
+                self.has_silent_arm(then_) || self.has_silent_arm(else_)
+            }
+            _ => false,
+        })
+    }
+
+    fn compatible_arms(&self, a: &[Node], b: &[Node]) -> bool {
+        !self.revision_3
+            || self.keeps_copy(a, b)
+            || (!self.has_silent_arm(a) && !self.has_silent_arm(b))
+    }
+
+    fn merged_copy(&mut self, copy: &[Node], kept: &[Node]) {
+        if !self.keeps_copy(copy, kept) {
+            self.orphan(copy);
+        }
+    }
+
     /// Whether two arms print the same statements, so that one `if` can
     /// stand for both. Under the use-types layer an arm may hold `if`s,
     /// the same tests of the same blocks with the same arms (`same_nodes`).
@@ -6663,7 +7148,7 @@ impl Printer<'_> {
                 self.same_nodes(std::slice::from_ref(x), std::slice::from_ref(y))
             }
             _ => false,
-        })
+        }) && self.compatible_arms(a, b)
     }
 
     /// Whether two node lists are copies of one another: the same
@@ -6689,7 +7174,7 @@ impl Printer<'_> {
                 },
             ) => p == q && c == d && self.same_nodes(t, u) && self.same_nodes(e, f),
             (x, y) => x == y,
-        })
+        }) && self.compatible_arms(a, b)
     }
 
     /// Whether two operands print as the same text and mean the same.
@@ -6829,7 +7314,7 @@ impl Printer<'_> {
             {
                 // The inner `else` prints once, as the outer one.
                 let (before, after) = split_hidden(&self.condensed, then_);
-                self.orphan(other);
+                self.merged_copy(other, else_);
                 self.orphan(after);
                 pre.push(before);
                 leads.push(Vec::new());
@@ -6856,10 +7341,11 @@ impl Printer<'_> {
                 && let Some(led) = self.leads_of(&statements)
             {
                 let (before, after) = split_hidden(&self.condensed, then_);
-                self.orphan(other);
+                self.merged_copy(other, else_);
                 self.orphan(after);
+                let (before, ordered) = self.ordered_inputs(then_, before, led);
                 pre.push(before);
-                leads.push(led);
+                leads.push(ordered);
                 conds.push((*block, *cond));
                 then_ = inner;
                 continue;
@@ -6874,7 +7360,7 @@ impl Printer<'_> {
                 && self.same_nodes(other, then_)
             {
                 let (before, after) = split_hidden(&self.condensed, else_);
-                self.orphan(other);
+                self.merged_copy(other, then_);
                 self.orphan(after);
                 pre.push(before);
                 leads.push(Vec::new());
@@ -6902,13 +7388,14 @@ impl Printer<'_> {
                 && let Some(led) = self.leads_of(&statements)
             {
                 let (before, after) = split_hidden(&self.condensed, else_);
-                self.orphan(other);
+                self.merged_copy(other, then_);
                 let carried = !self.none_shown(rest);
                 if !carried {
                     self.orphan(after);
                 }
+                let (before, ordered) = self.ordered_inputs(else_, before, led);
                 pre.push(before);
-                leads.push(led);
+                leads.push(ordered);
                 joiner = "||";
                 conds.push((*block, *cond));
                 else_ = if carried { rest } else { inner };
@@ -6935,10 +7422,11 @@ impl Printer<'_> {
                 && let Some(led) = self.leads_of(&statements)
             {
                 let (before, after) = split_hidden(&self.condensed, then_);
-                self.orphan(copy);
+                self.merged_copy(copy, else_);
                 self.orphan(after);
+                let (before, ordered) = self.ordered_inputs(then_, before, led);
                 pre.push(before);
-                leads.push(led);
+                leads.push(ordered);
                 joiner = "&&";
                 conds.push((
                     *block,
@@ -6965,10 +7453,11 @@ impl Printer<'_> {
                 && let Some(led) = self.leads_of(&statements)
             {
                 let (before, after) = split_hidden(&self.condensed, else_);
-                self.orphan(copy);
+                self.merged_copy(copy, then_);
                 self.orphan(after);
+                let (before, ordered) = self.ordered_inputs(else_, before, led);
                 pre.push(before);
-                leads.push(led);
+                leads.push(ordered);
                 joiner = "||";
                 conds.push((
                     *block,
@@ -7484,7 +7973,21 @@ impl Printer<'_> {
         let number = self.block_open.len() as u32;
         self.block_open.push(true);
         self.open_blocks.push(number);
+        // In a conditional expression C converts the two arms *before*
+        // assignment. The destination cannot perform a sign extension
+        // after the other arm has already forced a conversion to uint32_t.
+        let saved_width = self.choice_arm_width;
+        self.choice_arm_width = match statement {
+            Stmt::Assign { var, .. } | Stmt::Copy { var, .. } if self.revision_1 => {
+                match self.var_dest(*var) {
+                    Dest::Unsigned(bits) if bits > 32 => Some(bits),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         self.statement(indent + 1, statement);
+        self.choice_arm_width = saved_width;
         self.open_blocks.pop();
         self.block_open[number as usize] = false;
         let after = std::mem::replace(&mut self.hidden, waiting);
@@ -7881,6 +8384,7 @@ impl Printer<'_> {
             self.leads_of(&statements)?
         };
         let (before, _) = split_hidden(&self.condensed, nodes);
+        let (before, leads) = self.ordered_inputs(&nodes[..at], before, leads);
         let mut decision = Decision {
             logic: Logic::Leaf(0),
             conds: smallvec::smallvec![(*block, *cond)],
@@ -7964,7 +8468,9 @@ impl Printer<'_> {
                 } else {
                     (inner.then_, inner.else_)
                 };
-                decision.orphans.push(copy);
+                if !self.keeps_copy(copy, decision.else_) {
+                    decision.orphans.push(copy);
+                }
                 decision.jumps.extend(jump);
                 decision.then_ = kept;
                 decision.absorb(inner, true, negate);
@@ -7978,7 +8484,9 @@ impl Printer<'_> {
                 } else {
                     (inner.else_, inner.then_)
                 };
-                decision.orphans.push(copy);
+                if !self.keeps_copy(copy, decision.then_) {
+                    decision.orphans.push(copy);
+                }
                 decision.jumps.extend(jump);
                 decision.else_ = kept;
                 decision.absorb(inner, false, negate);
@@ -8059,6 +8567,9 @@ impl Printer<'_> {
         let Some(Node::Goto { target, .. }) = self.only_shown(copy) else {
             return None;
         };
+        if self.revision_3 && self.has_silent_arm(copy) {
+            return None;
+        }
         let falls = kept.is_empty() && follow == Some(*target);
         (falls || self.starts_at(kept, *target)).then_some(Some(*target))
     }
@@ -8270,7 +8781,9 @@ impl Printer<'_> {
                     }
                 }
                 Node::Stmt(statement) => {
-                    if let Some(end) = self.store_chain(nodes, index - 1) {
+                    if self.paired_arm_store(indent, &nodes[index - 1..]) {
+                        index += 1;
+                    } else if let Some(end) = self.store_chain(nodes, index - 1) {
                         // `*a = 0; *b = 0;` is `*a = *b = 0;`.
                         self.chained_stores(indent, &nodes[index - 1..end]);
                         index = end;
@@ -8366,17 +8879,20 @@ impl Printer<'_> {
                                             None => break,
                                         }
                                     };
-                                    let mut first = std::mem::take(&mut between);
+                                    let (mut first, led) = self.ordered_inputs(
+                                        &nodes[index..next],
+                                        std::mem::take(&mut between),
+                                        led,
+                                    );
                                     first.append(&mut other.pre[0]);
                                     other.pre[0] = first;
                                     let mut first = led;
                                     first.append(&mut other.leads[0]);
                                     other.leads[0] = first;
                                     shown_between.clear();
-                                    // The second arm prints as the first;
-                                    // what it runs without printing runs on
-                                    // no line.
-                                    decision.orphans.push(other.then_);
+                                    if !self.keeps_copy(other.then_, decision.then_) {
+                                        decision.orphans.push(other.then_);
+                                    }
                                     decision.jumps.extend(jump);
                                     let other_else = other.else_;
                                     decision.absorb(other, false, false);
@@ -8444,11 +8960,13 @@ impl Printer<'_> {
                                             None => break,
                                         }
                                     };
-                                    // The second arm prints as the first;
-                                    // what it runs without printing runs
-                                    // on no line.
-                                    self.orphan(other_then);
-                                    pre.push(std::mem::take(&mut between));
+                                    self.merged_copy(other_then, then_);
+                                    let (hidden, led) = self.ordered_inputs(
+                                        &nodes[index..next],
+                                        std::mem::take(&mut between),
+                                        led,
+                                    );
+                                    pre.push(hidden);
                                     leads.push(led);
                                     shown_between.clear();
                                     conds.push((*other, *other_cond));
@@ -8557,6 +9075,34 @@ impl Printer<'_> {
                 Node::Goto { block, target } => {
                     let rest = format!(" {};", self.label_name(*target));
                     self.keyword_line(indent, "goto", *block, &rest);
+                }
+                Node::CaseReturn { block, value } => {
+                    let mut line = self.line(indent);
+                    if self.record {
+                        line.pieces.push(Piece::CaseReturn {
+                            block: *block,
+                            value: *value,
+                        });
+                    }
+                    self.token(
+                        &mut line,
+                        "return",
+                        TokenKind::Keyword,
+                        self.end_origin(*block),
+                        Basis::Derived,
+                    );
+                    line.text.push(' ');
+                    // Zero extension at the original return includes
+                    // truncating intermediates to the selected width.
+                    let bits = self.bits(*value);
+                    if bits < 64 {
+                        self.cast(&mut line, *value, &type_name(bits));
+                        self.operand(&mut line, *value, UNARY);
+                    } else {
+                        self.operand(&mut line, *value, TOP);
+                    }
+                    line.text.push(';');
+                    self.push(line);
                 }
                 Node::Exit { block } => {
                     // The landings of this exit follow it directly.
@@ -8750,6 +9296,11 @@ impl Printer<'_> {
             self.operand(&mut line, v, TERNARY);
         }
         line.text.push(';');
+        self.push_stores(line, run);
+    }
+
+    /// One rendered line may still perform several ordered stores.
+    fn push_stores(&mut self, line: Line, run: &[Node]) {
         let mark = self.lines.len();
         self.push(line);
         if self.record
@@ -8807,20 +9358,39 @@ impl Printer<'_> {
             _ => origin,
         };
         let mut line = self.line(indent);
-        self.token(
-            &mut line,
-            "switch",
-            TokenKind::Keyword,
-            origin,
-            Basis::Assumed,
+        let comparison = matches!(
+            function.blocks[block as usize].term,
+            Terminator::Branch { .. }
         );
+        let basis = if comparison {
+            function.value(sel).basis.weakest(Basis::Derived)
+        } else {
+            Basis::Assumed
+        };
+        self.token(&mut line, "switch", TokenKind::Keyword, origin, basis);
         line.text.push(' ');
-        self.token(&mut line, "(", TokenKind::Punct, computed, Basis::Assumed);
+        self.token(&mut line, "(", TokenKind::Punct, computed, basis);
         let start = line.text.len() as u32;
+        let narrow = comparison || self.tree.switch_offsets.contains_key(&block);
+        if narrow {
+            // Case values are bit patterns, including negative signed keys.
+            self.cast(&mut line, sel, &type_name(function.value(sel).bits));
+            line.text.push('(');
+        }
         self.operand(&mut line, sel, TOP);
+        if narrow {
+            line.text.push(')');
+        }
+        let residual = matches!(default, Some([Node::Exit { block: from }]) if *from == block)
+            && matches!(
+                function.blocks[block as usize].term,
+                Terminator::IndirectJump { .. }
+            );
         if self.record {
             line.pieces.push(Piece::Sel {
                 value: sel,
+                block,
+                residual,
                 start,
                 end: line.text.len() as u32,
             });
@@ -8835,7 +9405,12 @@ impl Printer<'_> {
         }
         if let Some(default) = default {
             self.plain(indent, "default:");
-            self.block(default, indent + 1);
+            if residual {
+                let landings = cases.iter().map(|case| case.target).collect::<Vec<_>>();
+                self.exit(indent + 1, block, &landings);
+            } else {
+                self.block(default, indent + 1);
+            }
         }
         self.plain(indent, "}");
     }
@@ -8885,6 +9460,21 @@ impl Printer<'_> {
 
     fn header(&mut self) {
         let function = self.function;
+        if function
+            .issues
+            .iter()
+            .any(|issue| issue.kind == super::hir::IssueKind::RegisterConventionUnknown)
+        {
+            let mut line = self.line(0);
+            self.token(
+                &mut line,
+                super::REGISTER_NOTICE,
+                TokenKind::Punct,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+            );
+            self.push(line);
+        }
         let assumed: Vec<&RecoveredCall> = self
             .calls
             .calls
@@ -9127,7 +9717,16 @@ impl Printer<'_> {
         // shown, with the evidence, as `docs/pseudocode-semantics.md`
         // promises. It joins the `// assumes:` line, which the function
         // would otherwise not have, rather than taking a line of its own.
-        if let Some(unread) = self.dropped_return {
+        if let Some(witness) = self
+            .dropped_return
+            .and_then(|types| types.swift_void.as_ref())
+        {
+            parts.push(witness.assumption());
+        }
+        if let Some(unread) = self
+            .dropped_return
+            .and_then(|types| types.void_exits().unread.as_ref())
+        {
             let sites = unread.calls.len();
             parts.push(match unread.vector {
                 Some(slot) => format!(
@@ -9247,6 +9846,24 @@ impl Printer<'_> {
                 "{register} is its result although a path leaves it as received: {evidence}"
             ));
         }
+        if let Some(role) = self.function.aapcs64_loop_v0 {
+            use super::hir::LoopV0;
+            let holds = match role {
+                LoopV0::Stored => "the packed value written to memory by the loop",
+                LoopV0::Operand => "an input loaded for the loop's packed store",
+                LoopV0::Both => {
+                    "the packed value written to memory by the loop or an input loaded for that store"
+                }
+            };
+            parts.push(format!(
+                "v0 at return is unchanged or contains {holds}. Assuming v0 is temporary under AAPCS64. A caller could use the same bits as a result"
+            ));
+        }
+        if let Some(site) = self.function.aapcs64_integer_use {
+            parts.push(format!(
+                "assuming the base AAPCS64 result convention. The code after the call at 0x{site:x} consumes x0. The untouched v0 is not an additional result"
+            ));
+        }
         // No direct call reads the floating-point return register, but
         // another function enters this one by a jump.
         if let Some(jump) = self.stats.float_result_jump {
@@ -9359,7 +9976,39 @@ impl Printer<'_> {
         }
         let mut line = self.line(0);
         // What an integer register holds.
-        let register_type = if self.summary.convention == Some(crate::ir::CallConvention::AvrGcc) {
+        let dos_ax = self.summary.convention.is_none()
+            && function.vars.iter().any(
+                |v| matches!(&v.variable,crate::ssa::Variable::Register { root } if root=="AX"),
+            );
+        let accumulator = self.summary.convention.is_none()
+            && function.vars.iter().any(|v| {
+                matches!(&v.variable,crate::ssa::Variable::Register { root }
+                if matches!(root.as_str(),crate::retro::lift::MOS_A | crate::retro::lift::M51_A))
+            });
+        let ee_width = self
+            .summary
+            .return_register
+            .as_deref()
+            .filter(|name| matches!(*name, "r5900_r2" | "r5900_f0"))
+            .and_then(|_| {
+                function
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match &block.term {
+                        Terminator::Return { values, .. } => values.iter().find_map(|(loc, id)| {
+                            matches!(loc, RetLoc::Integer(_)).then(|| function.value(*id).bits)
+                        }),
+                        _ => None,
+                    })
+                    .max()
+            });
+        let register_type = if ee_width == Some(128) {
+            "uint128_t"
+        } else if ee_width == Some(32) {
+            "uint32_t"
+        } else if accumulator {
+            "uint8_t"
+        } else if self.summary.convention == Some(crate::ir::CallConvention::AvrGcc) || dos_ax {
             "uint16_t"
         } else if matches!(
             self.summary.convention,
@@ -9434,8 +10083,30 @@ impl Printer<'_> {
         let mut float_lanes: Vec<FloatLane> =
             function.float_tails.iter().map(|&(_, lane)| lane).collect();
         let mut integer_returns = false;
+        let mut all_eax = self.revision_1
+            && self.summary.convention == Some(crate::ir::CallConvention::MicrosoftX64)
+            && self.summary.returns == Returns::Value
+            && typed_return.is_none()
+            && pair.is_none()
+            && !self.stats.undecided_result;
         for block in &function.blocks {
+            if matches!(block.term, Terminator::TailCall { .. }) {
+                all_eax = false;
+            }
             if let Terminator::Return { values, .. } = &block.term {
+                // EAX writes clear the high half of RAX. A full-width
+                // source result can do this deliberately, so the evidence
+                // cannot change the prototype or a caller's use of RAX.
+                if all_eax {
+                    all_eax = emit::returned_at(function, values).is_some_and(|(loc, id)| {
+                        matches!(loc, RetLoc::Integer(_))
+                            && match function.value(id).op {
+                                Op::Const(c) => c.get() <= u128::from(u32::MAX),
+                                Op::Ext { signed: false, v } => function.value(v).bits <= 32,
+                                _ => function.value(id).bits <= 32,
+                            }
+                    });
+                }
                 match emit::float_returned_lane(function, values) {
                     Some(lane) => float_lanes.push(lane),
                     None => integer_returns |= emit::returned(function, values).is_some(),
@@ -9501,6 +10172,8 @@ impl Printer<'_> {
                 returns
             }
         };
+        self.stats.eax_width_fallback =
+            all_eax && integer_returns && float_lanes.is_empty() && returns == "uint64_t";
         self.token(
             &mut line,
             returns,
@@ -9548,9 +10221,13 @@ impl Printer<'_> {
                 .flatten();
             let float = whole.is_some();
             let (typed, renamed) = match (self.types, param.place) {
-                (Some(types), ParamPlace::Register(var)) if !float => {
-                    (types.param_type(var), types.param_name(var))
-                }
+                (Some(types), ParamPlace::Register(var)) if !float => (
+                    self.decls
+                        .byte_view(var)
+                        .map(|(ty, _)| ty)
+                        .or_else(|| types.param_type(var)),
+                    types.param_name(var),
+                ),
                 _ => (None, None),
             };
             let inferred = match param.place {
@@ -9568,7 +10245,7 @@ impl Printer<'_> {
                             .and_then(|types| types.narrow_param_type(var, bits))
                             .map(str::to_owned)
                             .or(Some(super::inferred_types::Decl::Uint(bits).spelling())),
-                        decl => decl.map(|decl| self.decls.spelling(decl)),
+                        decl => decl.map(|decl| self.decls.parameter_spelling(var, decl)),
                     }
                 }
                 _ => None,
@@ -9590,7 +10267,30 @@ impl Printer<'_> {
                     .map(super::inferred_types::ArgumentSlot::spelling),
                 ParamPlace::Register(_) => None,
             };
-            if stack_words {
+            if input
+                && summary.convention.is_none()
+                && let Some(bits) = crate::retro::lift::bits(&param.name)
+            {
+                line.text
+                    .push_str(if bits <= 8 { "uint8_t" } else { "uint16_t" });
+            } else if input
+                && summary.convention.is_none()
+                && param.name.starts_with("r5900_")
+                && inferred.is_none()
+            {
+                line.text
+                    .push_str(match crate::ir::register_root_bits(&param.name) {
+                        16 => "uint16_t",
+                        32 => "uint32_t",
+                        128 => "uint128_t",
+                        _ => "uint64_t",
+                    });
+            } else if input
+                && summary.convention.is_none()
+                && crate::ir::register_root_bits(&param.name) == 16
+            {
+                line.text.push_str("uint16_t");
+            } else if stack_words {
                 // Give the word its own assumed type token. No change
                 // to the function's return or the width of expressions.
                 self.token(
@@ -9701,6 +10401,7 @@ impl Printer<'_> {
         let typed = |var: usize| -> Option<String> {
             scalar
                 .and_then(|plan| plan.local(var as VarIx))
+                .or_else(|| decls.byte_cursor_spelling(var as VarIx))
                 .or_else(|| types.and_then(|types| types.var_type(var as VarIx)))
                 .or_else(|| narrow_result_type(types, decls, var as VarIx))
                 .map(str::to_owned)
@@ -9711,7 +10412,7 @@ impl Printer<'_> {
                         | super::inferred_types::Decl::Int32
                         | super::inferred_types::Decl::Int64
                         | super::inferred_types::Decl::String),
-                    ) => Some(decls.spelling(decl)),
+                    ) => Some(decls.local_spelling(var as VarIx, decl)),
                     _ => None,
                 })
         };
@@ -9879,6 +10580,27 @@ impl Printer<'_> {
             line.text.push(';');
             lines.push(line);
         }
+        // The size belongs to the declarator. Keep the local's token
+        // separate so renaming it leaves the bounds intact.
+        for (&index, array) in &self.decls.frame_arrays {
+            if !self.named_used[index] {
+                continue;
+            }
+            let named = &self.decls.named[index];
+            let mut line = self.line(1);
+            line.text.push_str(&format!("uint{}_t ", array.bits));
+            self.token_with(
+                &mut line,
+                &named.name(),
+                TokenKind::Local,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+                place_entity(named.place),
+                None,
+            );
+            line.text.push_str(&format!("[{}];", array.count));
+            lines.push(line);
+        }
         // The propagated-types layer: the slots and globals of a library
         // type or `const char *`, by type; a pointer spelled with `*` on a
         // line of its own (`T *a, b` would not make `b` a pointer).
@@ -9889,6 +10611,7 @@ impl Printer<'_> {
                     continue;
                 };
                 if !self.named_used[index]
+                    || self.decls.frame_arrays.contains_key(&index)
                     || (!global && self.decls.library_slots.contains_key(&index))
                     || matches!(named.place, super::inferred_types::Place::Global(_)) != global
                 {
@@ -10133,7 +10856,7 @@ fn frame_declarations_fit(body: usize, bytes: usize, lines: usize, wanted: usize
 /// A rendered constant (`literals`) without the `(uintN_t)` cast it carries
 /// where its value is used as an integer: `"..."` or `&name`. An address
 /// inside an object (`((uint64_t)&name + 0x10)`) keeps its form.
-fn without_integer_cast(text: &str, bits: u16) -> Option<&str> {
+pub(super) fn without_integer_cast(text: &str, bits: u16) -> Option<&str> {
     let bare = text.strip_prefix(&format!("(uint{bits}_t)"))?;
     (bare.starts_with('"') || bare.starts_with("L\"") || bare.starts_with('&')).then_some(bare)
 }
@@ -10889,14 +11612,27 @@ fn emit_with(
         earlier
     });
     let summary = earlier.as_deref().unwrap_or(summary);
-    let mut switches = switch::recover_with(
+    let mut switches = switch::recover_for_output(
         function,
         jump_tables,
         profile.has_unoptimized_switches(),
         profile.has_guarded_clamps(),
+        profile.has_revision_3(),
     );
-    for switch in switches.values_mut() {
+    if !profile.has_revision_3() {
+        switches.retain(|_, switch| switch.residual.is_none());
+    }
+    let mut switch_offsets = std::collections::BTreeMap::new();
+    for (&dispatch, switch) in &mut switches {
         switch.read_at_jump = profile.has_outputs_026();
+        if profile.has_revision_3() {
+            switch.separate_default_inputs(function, dispatch);
+            if profile.has_readable_structure()
+                && let Some(offset) = switch.restore_keys(function)
+            {
+                switch_offsets.insert(dispatch, offset);
+            }
+        }
     }
     // The source-returns layer applies to a frame with the evidence of
     // unoptimized code.
@@ -10973,6 +11709,7 @@ fn emit_with(
         saves.as_ref(),
         profile.has_frame_index_aliases(),
     )?;
+    tree.switch_offsets = switch_offsets;
     // The source-conditions layer: a rotated loop of an optimized frame
     // whose test holds where it is entered is the `while` it runs as. An
     // unoptimized frame's `do` is a source `do`.
@@ -10990,6 +11727,13 @@ fn emit_with(
         .and_then(|types| {
             super::readable_declarations::void_return(function, summary, types.void_exits())
         });
+    if profile.has_revision_3() && profile.has_readable_structure() {
+        let scalar = void_return.is_none()
+            && !function.shared_result
+            && function.narrow_result.is_none()
+            && summary.returns == Returns::Value;
+        super::decision_switch::recover(function, &mut tree, scalar);
+    }
     let void_tail_calls = !function.shared_result
         && (void_return.is_some()
             || profile.has_readable_declarations() && matches!(summary.returns, Returns::Nothing));
@@ -11004,11 +11748,10 @@ fn emit_with(
     {
         super::structure_merge::hoist_shared_void_exit(&mut tree.nodes, function, &tree.label_used);
     }
-    // The return-types layer dropped the function's result because every
-    // caller in the image overwrites it: the text says so.
-    let dropped_return = types
-        .filter(|_| profile.has_return_types())
-        .and_then(|types| types.void_exits().unread.as_ref());
+    let dropped_return = types.filter(|types| {
+        profile.has_return_types()
+            && (types.void_exits().unread.is_some() || types.swift_void.is_some())
+    });
     let mut coverage = Coverage {
         blocks: ir.blocks.len(),
         recorded_instructions: ir.blocks.iter().map(|block| block.instructions.len()).sum(),
@@ -11113,6 +11856,13 @@ fn emit_with(
     // Only an untyped parameter the header declares can take a type.
     // Other registers are the entry values declared in include/zword.h.
     let infer_param = |register| {
+        if summary.convention.is_none()
+            && summary.inputs.iter().any(|input| {
+                input.place == ParamPlace::Register(register) && input.name.starts_with("r5900_r")
+            })
+        {
+            return true;
+        }
         plain_entry(register)
             && summary.params.iter().any(|param| {
                 param.place == ParamPlace::Register(register)
@@ -11153,7 +11903,7 @@ fn emit_with(
             .and_then(|rendered| rendered.library_slot(offset))
     };
     let mut decls = if profile.has_readable_text() && profile.has_inferred_types() {
-        super::inferred_types::infer(
+        super::inferred_types::infer_with_views(
             function,
             calls,
             &tree,
@@ -11163,83 +11913,100 @@ fn emit_with(
                     .is_some_and(|rendered| rendered.var_type(var).is_some())
             },
             |register| !infer_param(register),
-            // A pointer of big-endian code would read in the target's byte
-            // order, which the text's loads do not.
-            !emit::big_endian_memory(summary.convention),
-            Some(super::inferred_types::FrameInputs {
-                in_buffer: &in_buffer,
-                buffers: rendered
-                    .as_ref()
-                    .map(|rendered| rendered.buffer_extents())
-                    .unwrap_or_default(),
-                objects: rendered
-                    .as_ref()
-                    .map(|rendered| {
-                        rendered
-                            .objects()
-                            .map(|object| (object.offset, object.end()))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                typed_slot: &typed_slot,
-                slot_type: &slot_type,
-                home_space: summary.convention == Some(crate::ir::CallConvention::MicrosoftX64),
-                plain_entry: &plain_entry,
-                infer_spill: profile.has_spill_pointers().then_some(&infer_param),
-                infer_cursor: profile.infers_frame_cursors().then_some(&infer_param),
-                joined_spill: &joined_spill,
-                aggregate: &aggregate,
-                arm32_stack: profile.names_arm32_frame(),
-                library_slot: profile
-                    .has_slot_types()
-                    .then_some(&library_slot as &dyn Fn(i64) -> Option<_>),
-                effect_operands: profile.has_frame_effect_operands(),
-                whole_places: profile.has_outputs_025_later(),
-            }),
-            profile.has_exact_casts(),
-            // The struct-types layer names its structures after the entry.
-            profile.has_struct_types().then_some(ir.entry),
-            // The propagated-types layer reads the fold plan the text is
-            // printed with (a second printing only folds less).
-            (profile.has_exact_casts() && profile.has_propagated_types()).then_some(
-                super::inferred_types::PropagateInputs {
-                    folded: &folded,
-                    var_type: &var_type,
-                    var_unsigned: &var_unsigned,
-                    var_word_type: &var_word_type,
-                    integer_argument: &integer_argument,
-                    argument_type: &argument_type,
-                    uses: profile.has_cast_types() && profile.has_use_types(),
-                },
-            ),
-            // The array-types layer: scaled indexes print as subscripts.
-            profile.has_exact_casts() && profile.has_array_types(),
-            // The cast-types layer: 64-bit signed variables.
-            profile.has_exact_casts() && profile.has_cast_types(),
-            // The use-types layer: signed parameters.
-            profile.has_exact_casts() && profile.has_cast_types() && profile.has_use_types(),
-            // The entry-spill-types layer: a library pointer's offset is
-            // no pointer.
-            profile
-                .has_entry_spill_types()
-                .then_some(&library_pointer as &dyn Fn(ValueId) -> bool),
-            rendered.as_ref().filter(|_| {
-                profile.has_prototype_widths()
+            super::inferred_types::ViewInputs {
+                // A pointer of big-endian code would read in the target's byte
+                // order, which the text's loads do not.
+                pointers: !emit::big_endian_memory(summary.convention),
+                frame: Some(super::inferred_types::FrameInputs {
+                    in_buffer: &in_buffer,
+                    buffers: rendered
+                        .as_ref()
+                        .map(|rendered| rendered.buffer_extents())
+                        .unwrap_or_default(),
+                    objects: rendered
+                        .as_ref()
+                        .map(|rendered| {
+                            rendered
+                                .objects()
+                                .map(|object| (object.offset, object.end()))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    typed_slot: &typed_slot,
+                    slot_type: &slot_type,
+                    home_space: summary.convention == Some(crate::ir::CallConvention::MicrosoftX64),
+                    plain_entry: &plain_entry,
+                    infer_spill: profile.has_spill_pointers().then_some(&infer_param),
+                    infer_cursor: profile.infers_frame_cursors().then_some(&infer_param),
+                    joined_spill: &joined_spill,
+                    aggregate: &aggregate,
+                    arm32_stack: profile.names_arm32_frame(),
+                    library_slot: profile
+                        .has_slot_types()
+                        .then_some(&library_slot as &dyn Fn(i64) -> Option<_>),
+                    effect_operands: profile.has_frame_effect_operands(),
+                    whole_places: profile.has_outputs_025_later(),
+                    array_stack_origin: profile.has_revision_1().then_some(
+                        match summary.convention {
+                            Some(
+                                crate::ir::CallConvention::SysvAmd64
+                                | crate::ir::CallConvention::MicrosoftX64,
+                            ) => 8,
+                            _ => 0,
+                        },
+                    ),
+                }),
+                exact: profile.has_exact_casts(),
+                // The struct-types layer names its structures after the entry.
+                structs: profile.has_struct_types().then_some(ir.entry),
+                // The propagated-types layer reads the fold plan the text is
+                // printed with (a second printing only folds less).
+                propagate: (profile.has_exact_casts() && profile.has_propagated_types()).then_some(
+                    super::inferred_types::PropagateInputs {
+                        folded: &folded,
+                        var_type: &var_type,
+                        var_unsigned: &var_unsigned,
+                        var_word_type: &var_word_type,
+                        integer_argument: &integer_argument,
+                        argument_type: &argument_type,
+                        uses: profile.has_cast_types() && profile.has_use_types(),
+                    },
+                ),
+                // The array-types layer: scaled indexes print as subscripts.
+                arrays: profile.has_exact_casts() && profile.has_array_types(),
+                // The cast-types layer: 64-bit signed variables.
+                casts: profile.has_exact_casts() && profile.has_cast_types(),
+                // The use-types layer: signed parameters.
+                uses: profile.has_exact_casts()
+                    && profile.has_cast_types()
+                    && profile.has_use_types(),
+                // The entry-spill-types layer: a library pointer's offset is
+                // no pointer.
+                library_pointer: profile
+                    .has_entry_spill_types()
+                    .then_some(&library_pointer as &dyn Fn(ValueId) -> bool),
+                prototype_widths: rendered.as_ref().filter(|_| {
+                    profile.has_prototype_widths()
+                        && profile.has_exact_casts()
+                        && profile.has_use_types()
+                }),
+                byte_runs: profile.has_byte_runs()
+                    && profile.has_exact_casts()
+                    && profile.has_array_types(),
+                // Bit 127 reads code that keeps a frame pointer, as code built
+                // without optimization does.
+                spill_widths: profile.has_spill_widths()
                     && profile.has_exact_casts()
                     && profile.has_use_types()
-            }),
-            profile.has_byte_runs() && profile.has_exact_casts() && profile.has_array_types(),
-            // Bit 127 reads code that keeps a frame pointer, as code built
-            // without optimization does.
-            profile.has_spill_widths()
-                && profile.has_exact_casts()
-                && profile.has_use_types()
-                && emit::source_returns::sets_rbp(ir),
-            ((call_widths | caller_widths) != 0).then_some(&call_width),
-            profile
-                .has_argument_slots()
-                .then(|| super::inferred_types::ArgumentInputs::of(function, summary))
-                .flatten(),
+                    && emit::source_returns::sets_rbp(ir),
+                call_width: ((call_widths | caller_widths) != 0).then_some(&call_width),
+                arguments: profile
+                    .has_argument_slots()
+                    .then(|| super::inferred_types::ArgumentInputs::of(function, summary))
+                    .flatten(),
+                arithmetic_widths: x64 && profile.has_revision_1(),
+                pointer_views: x64 && profile.has_revision_3() && coverage.rendered_opaque == 0,
+            },
         )
     } else {
         super::inferred_types::Inferred::default()
@@ -11397,7 +12164,7 @@ fn emit_with(
         && coverage.rendered_partial == 0
         && coverage.rendered_opaque == 0
     {
-        scalar_float::Plan::prove(function, &tree, summary)
+        scalar_float::Plan::prove(function, &tree, summary, profile.has_revision_1())
     } else {
         None
     };
@@ -11451,6 +12218,8 @@ fn emit_with(
             arm32_s0,
             scalar_inputs: ScalarInputs::default(),
             lines: Vec::new(),
+            field_uses: Default::default(),
+            register_output: None,
             spare_lines: Vec::new(),
             bytes: 0,
             limited: false,
@@ -11482,6 +12251,8 @@ fn emit_with(
                 tree: tree.stats,
                 undecided_value: function.undecided_value,
                 result_read: function.result_read.map(|read| read.call),
+                abi_result_assumed: function.aapcs64_integer_use.is_some()
+                    || function.aapcs64_loop_v0.is_some(),
                 result_declared: function.result_declared && integer_left == function.integer_left,
                 integer_left,
                 float_result_jump: function.float_result_jump,
@@ -11565,6 +12336,10 @@ fn emit_with(
                 .unwrap_or_default(),
             valid_c: profile.has_valid_c(),
             outputs_025: profile.has_outputs_025_later(),
+            revision_1: profile.has_revision_1(),
+            revision_3: profile.has_revision_3() && x64,
+            choice_arm_width: None,
+            cut_operand: None,
             // AArch64 by the graph's architecture; ARM32 SDIV and UDIV, the
             // same effect, under the operand-roles layer.
             exact_division: profile.has_exact_division()
@@ -11583,6 +12358,7 @@ fn emit_with(
                     || profile.id & super::profile::ARM_CALL_ARGUMENT_OFFSETS
                         == super::profile::AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET),
             operand_roles: profile.has_operand_roles(),
+            vector_operands: profile.output_revision() >= 2,
             explicit_operands: profile.has_explicit_operands(),
             source_expressions: profile.has_source_expressions(),
             source_conditions: profile.has_source_conditions(),
@@ -11673,6 +12449,8 @@ fn emit_with(
     }
     let Printer {
         mut lines,
+        register_output,
+        mut field_uses,
         scalar_inputs,
         limited,
         cited,
@@ -11711,6 +12489,42 @@ fn emit_with(
         .collect();
     if let Some(report) = library_types.as_mut() {
         rename_counters(report, &counter_names);
+        for &var in decls.read_only_cursors.keys() {
+            if let Some(ty) = decls.byte_cursor_spelling(var)
+                && let Some(&number) = names.get(var as usize).filter(|&&n| n != 0)
+            {
+                let name = counters
+                    .iter()
+                    .find(|&&(v, _)| v == var)
+                    .map_or_else(|| format!("v{number}"), |&(_, s)| s.to_owned());
+                if let Some(row) = report
+                    .inferred
+                    .iter_mut()
+                    .find(|row| row.kind == "local" && row.name == name)
+                {
+                    row.ty = ty.to_owned();
+                    row.c_type = ty.to_owned();
+                    row.role =
+                        "the loop advances a read-only byte pointer without storing or escaping it"
+                            .to_owned();
+                }
+            }
+        }
+        if !decls.pointer_views.is_empty() {
+            for param in &summary.params {
+                if let ParamPlace::Register(reg) = param.place
+                    && let Some((ty, view)) = decls.byte_view(reg)
+                    && let Some(row) = report
+                        .inferred
+                        .iter_mut()
+                        .find(|row| row.kind == "parameter" && row.name == param.name)
+                {
+                    row.ty = ty.to_owned();
+                    row.c_type = ty.to_owned();
+                    row.role = view.evidence().to_owned();
+                }
+            }
+        }
     }
     // The types the inferred-types layer printed, each labelled inferred.
     let mut inferred = Vec::new();
@@ -11723,7 +12537,7 @@ fn emit_with(
                 .iter()
                 .find(|&&(counter, _)| counter == var as VarIx)
                 .map_or_else(|| format!("v{number}"), |&(_, name)| name.to_owned());
-            inferred.push((name, "local", decl));
+            inferred.push((name, "local", decl, Some(var as VarIx)));
         }
     }
     for slot in &decls.argument_slots {
@@ -11731,7 +12545,7 @@ fn emit_with(
             break;
         }
         if let Some(decl) = slot.decl {
-            inferred.push((slot.name.clone(), "parameter", decl));
+            inferred.push((slot.name.clone(), "parameter", decl, None));
         }
     }
     for param in &summary.params {
@@ -11776,7 +12590,7 @@ fn emit_with(
                     }
                 }
                 None if inferred.len() < super::library_types::MAX_REPORTED => {
-                    inferred.push((param.name.clone(), "parameter", decl));
+                    inferred.push((param.name.clone(), "parameter", decl, None));
                 }
                 None => {}
             }
@@ -11794,6 +12608,7 @@ fn emit_with(
                     named.name(),
                     "local",
                     super::inferred_types::Decl::Pointer(8),
+                    None,
                 ));
             }
         }
@@ -11840,12 +12655,40 @@ fn emit_with(
             basis: "inferred".to_owned(),
             ..super::library_types::LibraryTypes::default()
         });
-        for (name, kind, decl) in inferred
+        for (name, kind, decl, local) in inferred
             .into_iter()
             .take(super::library_types::MAX_REPORTED)
         {
-            let ty = decls.spelling(decl);
-            let role = if translated_applied != 0
+            let view = (kind == "parameter"
+                && matches!(
+                    decl,
+                    super::inferred_types::Decl::Pointer(_)
+                        | super::inferred_types::Decl::Struct(_)
+                )
+                && !decls.pointer_views.is_empty())
+            .then(|| {
+                summary.params.iter().find_map(|param| match param.place {
+                    ParamPlace::Register(reg) if param.name == name => {
+                        Some((reg, *decls.pointer_views.get(&reg)?))
+                    }
+                    _ => None,
+                })
+            })
+            .flatten();
+            let ty = view.map_or_else(
+                || {
+                    local.map_or_else(
+                        || decls.spelling(decl),
+                        |var| decls.local_spelling(var, decl),
+                    )
+                },
+                |(reg, _)| decls.parameter_spelling(reg, decl),
+            );
+            let role = if let Some((_, view)) = view {
+                view.evidence()
+            } else if local.is_some_and(|var| decls.cursor_view(var, decl)) {
+                "a loop cursor derived only from a read-only parameter by whole-element steps"
+            } else if translated_applied != 0
                 && kind == "parameter"
                 && super::calls::argument_registers(crate::ir::CallConvention::SysvAmd64)
                     .iter()
@@ -11876,6 +12719,28 @@ fn emit_with(
                 role: role.to_owned(),
             });
         }
+    }
+    for (&index, array) in &decls.frame_arrays {
+        let report = library_types.get_or_insert_with(|| super::library_types::LibraryTypes {
+            basis: "inferred".to_owned(),
+            ..super::library_types::LibraryTypes::default()
+        });
+        if report.inferred.len() >= super::library_types::MAX_REPORTED {
+            break;
+        }
+        let ty = format!("uint{}_t[{}]", array.bits, array.count);
+        report.inferred.push(super::library_types::TypedName {
+            name: decls.named[index].name(),
+            kind: "local".to_owned(),
+            c_type: ty.clone(),
+            ty,
+            source: "inferred_from_use".to_owned(),
+            via: Vec::new(),
+            role: format!(
+                "stack array with {} contiguous {}-bit elements passed by address",
+                array.count, array.bits
+            ),
+        });
     }
     // The use-types layer: the frame objects declared as structures, each
     // labelled inferred with its extent (`inferred_types/frame.rs`).
@@ -11909,6 +12774,30 @@ fn emit_with(
                 "a frame object of {:#x} bytes whose address is let go of; every access inside it is a field at a constant offset",
                 layout.size
             ),
+        });
+    }
+    // Scalar fields with a more specific interpretation than the
+    // storage width. Preserve deterministic structure and offset order.
+    for (&(index, offset), &view) in &decls.field_views {
+        let Some(layout) = decls.structs.get(index) else {
+            continue;
+        };
+        let report = library_types.get_or_insert_with(|| super::library_types::LibraryTypes {
+            basis: "inferred".to_owned(),
+            ..super::library_types::LibraryTypes::default()
+        });
+        if report.inferred.len() >= super::library_types::MAX_REPORTED {
+            break;
+        }
+        let ty = view.spelling();
+        report.inferred.push(super::library_types::TypedName {
+            name: format!("{}.field_{offset:x}", layout.name),
+            kind: "field".to_owned(),
+            c_type: ty.clone(),
+            ty,
+            source: "inferred_from_use".to_owned(),
+            via: Vec::new(),
+            role: view.evidence().to_owned(),
         });
     }
     // The readable-declarations layer's `void`, with its evidence: the
@@ -11968,17 +12857,26 @@ fn emit_with(
             role,
         });
     }
-    // The return-types layer's `void`, with its evidence: the call sites of
-    // the image, every one of which ignores the result.
-    if let Some(unread) = types
-        .filter(|_| profile.has_return_types())
-        .and_then(|types| types.void_exits().unread.as_ref())
-    {
+    // Put the same reason in the typed result and the displayed text.
+    if let Some(returns) = dropped_return.and_then(super::library_types::Typing::unread_return) {
         let report = library_types.get_or_insert_with(|| super::library_types::LibraryTypes {
             basis: "inferred".to_owned(),
             ..super::library_types::LibraryTypes::default()
         });
-        report.returns = Some(super::library_types::callers_return(unread));
+        report.returns = Some(returns);
+    }
+    if let Some((register, bits, read_after_call)) = register_output.filter(|_| !limited) {
+        let report = library_types.get_or_insert_with(|| super::library_types::LibraryTypes {
+            basis: "inferred".to_owned(),
+            ..super::library_types::LibraryTypes::default()
+        });
+        report
+            .register_outputs
+            .push(super::library_types::RegisterOutput {
+                register: register.to_owned(),
+                bits,
+                read_after_call,
+            });
     }
     let recorded = record.then(|| Recorded {
         lines: lines.clone(),
@@ -12033,6 +12931,16 @@ fn emit_with(
             })
             .flatten()
             .map(|insn| insn.address);
+        if profile.output_revision() >= 2
+            && let Some((call, next)) = function_end_site(function, block)
+        {
+            result.unknown(
+                Some(call),
+                format!(
+                    "call at the function boundary may not return here. Possible continuation at 0x{next:x} is outside the recovered graph"
+                ),
+            );
+        }
         match &block.term {
             Terminator::IndirectJump { targets, .. } if !targets.is_empty() && !switched => result
                 .unknown(
@@ -12092,13 +13000,25 @@ fn emit_with(
     let definitions = decls
         .structs
         .iter()
-        .filter(|structure| {
+        .enumerate()
+        .filter(|(_, structure)| {
             // A pointer to it (`struct s_1 *v1`), or a frame object of
             // it (`struct s_1 local_48`, the use-types layer).
             let spelled = format!("struct {} ", structure.name);
             lines.iter().any(|line| line.text.contains(&spelled))
         })
-        .flat_map(|structure| decls.definition(structure));
+        .flat_map(|(index, structure)| {
+            if profile.has_revision_3() && x64 && !limited {
+                let report = result.library_types.get_or_insert_with(|| {
+                    super::library_types::LibraryTypes {
+                        basis: "inferred".to_owned(),
+                        ..super::library_types::LibraryTypes::default()
+                    }
+                });
+                field_uses.publish(report, function, &decls, index, structure);
+            }
+            decls.definition(structure)
+        });
     let definitions: Vec<SourceLine> = library
         .into_iter()
         .chain(definitions)

@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::analysis::{AnalysisStatus, Block, FunctionGraph, InstructionRecord};
-use crate::decompile::calls::Prototype;
+use crate::decompile::calls::{Callee, Prototype};
 use crate::decompile::literals::LiteralSource;
 use crate::decompile::pipeline::{self, Context};
 use crate::decompile::profile;

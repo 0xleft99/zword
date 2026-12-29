@@ -8,8 +8,43 @@ use iced_x86::FlowControl;
 
 use crate::mips::{self, BranchCondition, Control, Decoded, Operation};
 
+// Integer MMI operations use the same mnemonic and operand form in
+// disassembly, the IR and its evaluators. Keep one row per encoding.
+macro_rules! ee_ops {
+    ($ty:ident, $form:ident, $shape:ident; $($code:literal $op:ident $name:literal $kind:ident)+) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $ty { $($op,)+ }
+
+        impl $ty {
+            pub(crate) fn mnemonic(self) -> &'static str {
+                match self { $(Self::$op => $name,)+ }
+            }
+            pub(crate) fn $form(self) -> $shape {
+                match self { $(Self::$op => $shape::$kind,)+ }
+            }
+            fn from_code(code: u32) -> Option<Self> {
+                match code { $($code => Some(Self::$op),)+ _ => None }
+            }
+            #[cfg(test)]
+            pub(crate) const CASES: &[(u32, Self)] = &[$(($code,Self::$op),)+];
+        }
+    }
+}
+
+#[path = "r5900/accumulator.rs"]
+pub(crate) mod accumulator;
+#[path = "r5900/packed.rs"]
+pub(crate) mod packed;
 #[path = "r5900/vector.rs"]
 mod vector;
+
+pub(crate) fn vector_channels(mask: u8) -> &'static str {
+    vector::CHANNELS
+        .get(usize::from(mask))
+        .copied()
+        .unwrap_or("invalid")
+}
 
 const OPAQUE: Operation = Operation::Opaque("R5900 instruction effects are not modeled");
 

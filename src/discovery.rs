@@ -25,6 +25,7 @@ mod gba;
 pub(crate) use gba::PoolRegisters;
 mod hybrid_code;
 mod macho_inline_data;
+mod pe_tables;
 pub(crate) mod prelinked;
 mod thumb_calls;
 pub(crate) use elf_plt::is_orbis_elf_file;
@@ -205,6 +206,20 @@ pub enum CandidateEvidence {
     /// (`GuardCFFunctionTable`): the linker lists every function whose
     /// address the image takes, the valid indirect call targets.
     PeControlFlowGuard {
+        table_entry_file_offset: u64,
+    },
+    /// A PE32 MSVC vftable slot, identified via its complete object
+    /// locator. The slot address is a VA, as is the stored pointer.
+    PeMsvcVtable {
+        slot: u64,
+    },
+    /// A relocated pointer in a table identified by its typeinfo header.
+    /// The end of the slot array is inferred.
+    ItaniumVtable {
+        slot: u64,
+    },
+    /// A validated row of the x86 load configuration's exception table.
+    PeSafeSeh {
         table_entry_file_offset: u64,
     },
     DirectCall {
@@ -619,6 +634,8 @@ pub(crate) struct DiscoveryPolicy {
     /// after their start instead of skipping the whole table (sweep v129
     /// on). Every other image reads its rows as before.
     pub pe_any_size_runtime_table: bool,
+    /// Traverse destinations of independently rechecked PE x64 tables.
+    pub pe_x64_table_cases: bool,
     /// Read the exception directory of every PE32+ x64 image as
     /// `pe_any_size_runtime_table` reads a large one, whatever its row
     /// count: a row whose end is not after its start, or that starts where
@@ -637,6 +654,11 @@ pub(crate) struct DiscoveryPolicy {
     /// metadata (`Image::arm32_elf_core_mode`) as the mode of its function
     /// seeds and call targets (sweep v134 on).
     pub arm32_elf_core: bool,
+    /// Also take interworking function pointers from validated APS2 and
+    /// RELR tables. Absent on sweeps pinned before output revision 1.
+    pub arm32_packed_pointers: bool,
+    /// Relocated Itanium C++ virtual methods in ELF64 and Mach-O.
+    pub itanium_vtable_starts: bool,
     /// Read the valid A32 extra loads and stores the instruction decoder
     /// refuses (`arm32::decode_with_extra_loads`), as the current analysis
     /// of ARM32 ELF images and raw views does.
@@ -727,6 +749,8 @@ pub(crate) struct DiscoveryPolicy {
     /// Two bytes in front of a multiple of 16 they are alignment, unless the
     /// room for the patch stands before them.
     pub pe_i386_hotpatch_starts: bool,
+    /// PE32 i386 dispatch and exception tables, as of output revision 1.
+    pub pe_i386_table_starts: bool,
 }
 
 impl DiscoveryPolicy {
@@ -739,9 +763,12 @@ impl DiscoveryPolicy {
         stub_sections_and_padding: true,
         user_starts: Vec::new(),
         pe_any_size_runtime_table: true,
+        pe_x64_table_cases: true,
         pe_tolerant_runtime_table: false,
         pe_bounded_guard_config: false,
         arm32_elf_core: true,
+        arm32_packed_pointers: true,
+        itanium_vtable_starts: true,
         arm32_extra_loads: true,
         own_address_reads: true,
         arm32_thumb_calls: false,
@@ -756,6 +783,7 @@ impl DiscoveryPolicy {
         frame_starts: true,
         elf_header_starts: false,
         pe_i386_hotpatch_starts: true,
+        pe_i386_table_starts: true,
     };
 
     /// How this policy reads a Mach-O compact unwind index.
@@ -1117,6 +1145,12 @@ fn discover_core(
         warnings: BTreeSet::new(),
         code_references: BTreeMap::new(),
         jump_references: BTreeMap::new(),
+        pe_register_jumps: (policy.pe_x64_table_cases
+            && !overlaps
+            && hybrid.is_none()
+            && image.info.format == "pe"
+            && image.info.architecture == "x86_64")
+            .then(Vec::new),
         objc_tail_stubs,
         strict_padding: policy.stub_sections_and_padding,
         frame_starts,
@@ -1399,6 +1433,7 @@ fn discover_core(
     if policy.macho_metadata_starts && image.info.format == "macho" {
         match crate::macho_meta_query::read_image(image) {
             Ok(Some(metadata)) => {
+                discovery.warnings.extend(metadata.incomplete_note());
                 for (address, name, named_by) in metadata.named_functions() {
                     if !state.is_code_address(address) {
                         continue;
@@ -1476,6 +1511,42 @@ fn discover_core(
             Err(error) => discovery
                 .warnings
                 .push(format!("PE export discovery skipped: {error:#}")),
+        }
+        if policy.pe_i386_table_starts && image.info.architecture == "i386" {
+            match image.pe32_safe_seh(limits.max_candidates) {
+                Ok((handlers, truncated)) => {
+                    if truncated {
+                        state
+                            .warnings
+                            .insert("PE32 exception handler discovery limit reached");
+                    }
+                    for (address, table_entry_file_offset) in handlers {
+                        state.candidate(
+                            address,
+                            CandidateConfidence::RuntimeTable,
+                            CandidateEvidence::PeSafeSeh {
+                                table_entry_file_offset,
+                            },
+                        );
+                    }
+                }
+                Err(error) => discovery
+                    .warnings
+                    .push(format!("PE32 exception handler table skipped: {error:#}")),
+            }
+            let (entries, cut) = crate::classes::pe32_virtual_entries(image, limits.max_candidates);
+            if cut {
+                state
+                    .warnings
+                    .insert("PE32 MSVC virtual table discovery incomplete");
+            }
+            for (address, slot) in entries {
+                state.candidate(
+                    address,
+                    CandidateConfidence::RuntimeTable,
+                    CandidateEvidence::PeMsvcVtable { slot },
+                );
+            }
         }
         let guard_functions = if policy.pe_bounded_guard_config {
             image.pe_guard_cf_functions_bounded(limits.max_candidates)
@@ -1573,12 +1644,31 @@ fn discover_core(
                 .push(format!("ELF PLT import stub discovery skipped: {error:#}")),
         }
     }
+    if policy.itanium_vtable_starts && !overlaps {
+        let (entries, cut) = crate::classes::discovery::entries(image, limits.max_candidates);
+        if cut {
+            state
+                .warnings
+                .insert("Itanium virtual table discovery incomplete");
+        }
+        for (address, slot) in entries {
+            if state.is_code_address(address) {
+                state.candidate(
+                    address,
+                    CandidateConfidence::Inferred,
+                    CandidateEvidence::ItaniumVtable { slot },
+                );
+            }
+        }
+    }
     // v134 discovery of an ARM32 ELF: interworking code pointers in
     // relocated words seed the functions reached only through tables, and
     // an A32 exception vector table at the entry point the handlers its
     // `LDR PC` vectors load.
     if policy.arm32_elf_core && isa.arm_mode().is_some() && image.info.format == "elf" {
-        for (address, mode, slot) in image.arm32_relocated_pointer_starts() {
+        for (address, mode, slot) in
+            image.arm32_relocated_pointer_starts(policy.arm32_packed_pointers)
+        {
             if state.is_code_address(address) {
                 state.inferred_arm_candidate(
                     address,
@@ -1597,13 +1687,25 @@ fn discover_core(
     // tables relocated through VTOR: a Nordic BLE dump holds an MBR, a
     // SoftDevice and the application, each reached only through its own. Seed
     // every table found in a readable segment (sweep v192).
-    let raw_thumb_tables = policy.arm32_raw_tables
-        && image.info.format == "raw_firmware"
-        && image.info.architecture == "arm"
-        && image.arm32_entry_mode() == Some(ArmMode::Thumb);
+    let declared = image.has_declared_arm32_ranges();
+    let raw_thumb_tables = if declared {
+        image.info.segments.iter().any(|segment| {
+            image.arm32_location(segment.address) == Some(ArmLocation::Code(ArmMode::Thumb))
+        })
+    } else {
+        policy.arm32_raw_tables
+            && image.info.format == "raw_firmware"
+            && image.info.architecture == "arm"
+            && image.arm32_entry_mode() == Some(ArmMode::Thumb)
+    };
     if raw_thumb_tables {
-        state.seed_cortex_m_vector_tables();
-        state.seed_arm32_pointer_tables();
+        if !declared {
+            state.seed_cortex_m_vector_tables();
+        }
+        let scanned = state.seed_arm32_pointer_tables();
+        if declared {
+            discovery.scanned_bytes += scanned;
+        }
     }
     // The user's starts, after every seed the image gives: callers
     // validated each one against the image (crate::function_definitions);
@@ -1634,6 +1736,7 @@ fn discover_core(
             .insert("image has no supported executable entry or function metadata seed");
     }
     state.traverse();
+    state.follow_pe_tables();
 
     if bounded_macho {
         let seed_ranges = if scope == Some(DiscoveryScope::MachoInstructionSections) {
@@ -1690,7 +1793,11 @@ fn discover_core(
             state.traverse();
         }
     }
-    if limits.max_scan_bytes > 0 && isa.arm_mode().is_none() {
+    if limits.max_scan_bytes > 0
+        && isa.arm_mode().is_none()
+        && !crate::dos::is_real_mode(&image.info.format)
+        && !matches!(isa, InstructionSet::Retro(_))
+    {
         if overlaps {
             state
                 .warnings
@@ -1752,8 +1859,24 @@ fn discover_core(
     // Thumb prologue that decodes cleanly to a return, and re-walk: each new
     // function closes further gaps.
     if raw_thumb_tables && limits.max_scan_bytes > 0 && !overlaps {
+        // Executable ranges may have been coalesced across changes of
+        // instruction set. Never test an A32 word as a Thumb prologue.
+        let thumb_ranges = declared.then(|| {
+            image
+                .info
+                .segments
+                .iter()
+                .filter(|s| {
+                    image.arm32_location(s.address) == Some(ArmLocation::Code(ArmMode::Thumb))
+                })
+                .map(|s| ExecutableRange {
+                    start: s.address,
+                    end: s.address + s.file_size,
+                })
+                .collect::<Vec<_>>()
+        });
         for _ in 0..4 {
-            let gaps = unexplored(&ranges, &state.decoded);
+            let gaps = unexplored(thumb_ranges.as_deref().unwrap_or(&ranges), &state.decoded);
             let budget = limits
                 .max_scan_bytes
                 .saturating_sub(discovery.scanned_bytes);
@@ -2033,6 +2156,8 @@ fn attribute_rows<'a>(
                     | CandidateEvidence::PeExport { .. }
                     | CandidateEvidence::XbeExport { .. }
                     | CandidateEvidence::PeControlFlowGuard { .. }
+                    | CandidateEvidence::PeMsvcVtable { .. }
+                    | CandidateEvidence::PeSafeSeh { .. }
             )
         })
     };
@@ -2163,6 +2288,8 @@ struct Traversal<'a> {
     /// Direct jump targets of PE x86-64 code, with the jumps reaching each
     /// (at most a few per target).
     jump_references: BTreeMap<u64, Vec<u64>>,
+    /// Register jumps from the initial walk only.
+    pe_register_jumps: Option<Vec<u64>>,
     objc_tail_stubs: Option<ObjcTailStubs>,
     /// Refuse a PE x86-64 padding-aligned start whose bytes are themselves
     /// padding (sweep v125 on, [`DiscoveryPolicy::stub_sections_and_padding`]).
@@ -2427,6 +2554,8 @@ impl Traversal<'_> {
             let code_end = self.code_range_end(cursor);
             let mut lifecycle_landing_pad: Option<u64> = None;
             let mut thumb_it = ThumbItState::default();
+            let dos = crate::dos::is_real_mode(&self.image.info.format);
+            let mut services = crate::dos::Services::default();
             let mut previous = None;
             // The previous instruction of this run popped LR (and not the
             // PC) from the stack outside an IT block: v134 ARM32 ELF
@@ -2510,7 +2639,7 @@ impl Traversal<'_> {
                     // still reached in an IT slot.
                     self.thumb_it_slots.insert(cursor);
                 }
-                let decoded = self.decode(cursor, read_end, isa, &mut thumb_it);
+                let decoded = self.decode(cursor, read_end, isa, &mut thumb_it, &mut services);
                 if in_slot
                     && self.thumb_it_slots.contains(&(cursor + 2))
                     && self.decoded.is_start(cursor + 2)
@@ -2599,7 +2728,7 @@ impl Traversal<'_> {
                     }
                     self.attempts += 1;
                     let Some((slot_instruction, FlowControl::Next, _)) =
-                        self.decode(slot, read_end, isa, &mut thumb_it)
+                        self.decode(slot, read_end, isa, &mut thumb_it, &mut services)
                     else {
                         self.warnings.insert(if r5900 {
                             "R5900 delay slot has unsupported control flow"
@@ -2654,6 +2783,11 @@ impl Traversal<'_> {
                 }
                 let direct_target = instruction
                     .direct_target(cursor)
+                    .or_else(|| {
+                        (dos && instruction.len() == 5)
+                            .then(|| self.image.dos_far_target(cursor))
+                            .flatten()
+                    })
                     .filter(|target| Some(*target) != slot);
                 let discovery_flow = if instruction.is_r5900_conditional_call() {
                     FlowControl::Call
@@ -2806,6 +2940,18 @@ impl Traversal<'_> {
                         }
                     }
                     FlowControl::IndirectBranch | FlowControl::XbeginXabortXend => {
+                        if let Some(jumps) = &mut self.pe_register_jumps
+                            && matches!(&instruction, DecodedInstruction::X86(op)
+                                if op.code()==iced_x86::Code::Jmp_rm64
+                                && op.op0_kind()==iced_x86::OpKind::Register)
+                        {
+                            if jumps.len() < pe_tables::MAX_JUMPS {
+                                jumps.push(cursor);
+                            } else {
+                                self.warnings
+                                    .insert("PE x64 dispatch discovery jump limit reached");
+                            }
+                        }
                         if let Some((target, mode, slot)) = self.arm32_literal_branch(cursor, isa) {
                             self.inferred_arm_candidate(
                                 target,
@@ -3018,6 +3164,9 @@ impl Traversal<'_> {
         }
         // push.w {registers, lr}: STMDB sp! with lr (bit 14) in the list.
         first == 0xe92d
+            && (!self.image.has_declared_arm32_ranges()
+                || self.image.arm32_location(address + 2)
+                    == Some(ArmLocation::Code(ArmMode::Thumb)))
             && window
                 .get(address + 2, 2)
                 .is_some_and(|second| second[1] & 0x40 != 0)
@@ -3029,47 +3178,57 @@ impl Traversal<'_> {
     /// word is not taken, and each seeded target must open with a Thumb
     /// prologue: on a flat image the whole span is executable, so a code
     /// address alone does not tell a pointer from a small data integer.
-    fn seed_arm32_pointer_tables(&mut self) {
-        const MIN_RUN: usize = 2;
+    fn seed_arm32_pointer_tables(&mut self) -> usize {
+        let declared = self.image.has_declared_arm32_ranges();
+        let mut scanned = 0;
         let mut window = MappedWindow::new(self.image);
-        let mut seeds: Vec<(u64, u64)> = Vec::new();
+        let mut code = MappedWindow::new(self.image);
         for (start, end) in readable_spans(self.image) {
-            let mut run: Vec<(u64, u64)> = Vec::new();
+            // A pending first pointer becomes a seed only when followed
+            // by another one. Even a whole file of pointers uses O(1)
+            // scratch space.
+            let mut first = None;
+            let mut in_run = false;
             let Some(mut address) = start.checked_add(3).map(|start| start & !3) else {
                 continue;
             };
             while address.saturating_add(4) <= end {
-                let word = window.word(address);
-                match word.map(|word| (word, u64::from(word & !1))) {
-                    Some((word, target)) if word & 1 == 1 && self.is_code_address(target) => {
-                        run.push((address, target));
-                    }
-                    _ => {
-                        if run.len() >= MIN_RUN {
-                            seeds.append(&mut run);
+                if declared && scanned + 4 > self.limits.max_scan_bytes {
+                    return scanned;
+                }
+                scanned += 4;
+                if let Some(word) = window.word(address).filter(|word| word & 1 != 0)
+                    && let target = u64::from(word & !1)
+                    && self.is_code_address(target)
+                    && (!declared
+                        || self.image.arm32_location(target)
+                            == Some(ArmLocation::Code(ArmMode::Thumb)))
+                {
+                    if in_run {
+                        for (slot, target) in first.take().into_iter().chain([(address, target)]) {
+                            if self.candidates.len() >= self.limits.max_candidates {
+                                return scanned;
+                            }
+                            if self.thumb_entry_prologue(&mut code, target) {
+                                self.inferred_arm_candidate(
+                                    target,
+                                    ArmMode::Thumb,
+                                    CandidateEvidence::DataPointer { slot },
+                                );
+                            }
                         }
-                        run.clear();
+                    } else {
+                        first = Some((address, target));
+                        in_run = true;
                     }
+                } else {
+                    first = None;
+                    in_run = false;
                 }
                 address += 4;
             }
-            if run.len() >= MIN_RUN {
-                seeds.append(&mut run);
-            }
         }
-        for (slot, target) in seeds {
-            if self.candidates.len() >= self.limits.max_candidates {
-                break;
-            }
-            if !self.thumb_entry_prologue(&mut window, target) {
-                continue;
-            }
-            self.inferred_arm_candidate(
-                target,
-                ArmMode::Thumb,
-                CandidateEvidence::DataPointer { slot },
-            );
-        }
+        scanned
     }
 
     /// Where a Thumb run from `start` reaches its first unconditional
@@ -3090,11 +3249,12 @@ impl Traversal<'_> {
         let mut offset = 0;
         while offset + 2 <= bytes.len() {
             let address = start + offset as u64;
-            let instruction = InstructionDecoder::new(
-                InstructionSet::Arm32(ArmMode::Thumb),
-                &bytes[offset..],
-                address,
-            )
+            let isa = InstructionSet::Arm32(ArmMode::Thumb);
+            let instruction = if self.image.has_declared_arm32_ranges() {
+                InstructionDecoder::for_listing(self.image, isa, &bytes[offset..], address)
+            } else {
+                InstructionDecoder::new(isa, &bytes[offset..], address)
+            }
             .decode();
             let length = instruction.len();
             if length == 0 || offset + length > bytes.len() {
@@ -3107,8 +3267,12 @@ impl Traversal<'_> {
                 }
                 FlowControl::UnconditionalBranch => {
                     let target = instruction.direct_target(address)?;
-                    return (target & 1 == 0 && self.is_code_address(target))
-                        .then_some(start + offset as u64);
+                    return (target & 1 == 0
+                        && self.is_code_address(target)
+                        && (!self.image.has_declared_arm32_ranges()
+                            || self.image.arm32_location(target)
+                                == Some(ArmLocation::Code(ArmMode::Thumb))))
+                    .then_some(start + offset as u64);
                 }
                 _ => {}
             }
@@ -3507,6 +3671,7 @@ impl Traversal<'_> {
         code_end: Option<u64>,
         isa: InstructionSet,
         thumb_it: &mut ThumbItState,
+        services: &mut crate::dos::Services,
     ) -> Option<(DecodedInstruction, FlowControl, Option<u64>)> {
         if !isa.is_aligned(address) {
             self.warnings.insert(if isa.arm_mode().is_some() {
@@ -3583,7 +3748,9 @@ impl Traversal<'_> {
         let end = offset + bytes_to_boundary.min(bytes[offset..].len() as u64) as usize;
         // v134 discovery of an ARM32 ELF decodes A32 as the current analysis
         // does (`DecodeProfile::System`).
-        let profile = if self.arm32_elf_core && self.image.info.format == "elf" || self.gba {
+        let profile = if self.image.uses_raw_arm32_decoder() {
+            crate::arm32::DecodeProfile::Raw
+        } else if self.arm32_elf_core && self.image.info.format == "elf" || self.gba {
             crate::arm32::DecodeProfile::System
         } else {
             crate::arm32::DecodeProfile::Parallel
@@ -3592,8 +3759,31 @@ impl Traversal<'_> {
             InstructionDecoder::with_arm32_profile(isa, &bytes[offset..end], address, profile);
         decoder.set_arm64e_x1(self.image.uses_arm64e_x1_decoder());
         decoder.set_arm32_extra_loads(self.arm32_extra_loads);
-        let instruction = decoder.decode();
+        let mut instruction = decoder.decode();
         let mut flow = instruction.flow();
+        if isa == InstructionSet::X86_16
+            && crate::dos::is_real_mode(&self.image.info.format)
+            && let DecodedInstruction::X86(insn) = &mut instruction
+        {
+            // Consume the same bytes as the graph builder, in the same
+            // bounded decode window. The discovery bitmap needs the full
+            // span even when the first two bytes look like a trap.
+            if bytes.get(offset) == Some(&0xcd)
+                && let InstructionDecoder::X86(cpu) = &mut decoder
+                && let Some(emu) =
+                    crate::dos::Emulated::consume(self.image, cpu, &bytes[offset..end], 0, address)
+            {
+                services.step(&emu.instruction, address);
+                insn.set_len(emu.size);
+                insn.set_next_ip(cpu.ip());
+                flow = Some(FlowControl::Next);
+            } else if services
+                .observe(self.image, insn, address)
+                .is_some_and(crate::dos::Interrupt::resumes)
+            {
+                flow = Some(FlowControl::Next);
+            }
+        }
         if isa == InstructionSet::Arm32(crate::arm32::ArmMode::Thumb) && instruction.len() != 0 {
             if thumb_it.slot_at(address).is_some() && instruction.len() == 4 {
                 self.thumb_it_slots.insert(address + 2);
@@ -4177,6 +4367,7 @@ impl Traversal<'_> {
             | InstructionSet::Power(_)
             | InstructionSet::Sparc(_)
             | InstructionSet::Avr
+            | InstructionSet::Retro(_)
             | InstructionSet::Xtensa => return 0,
             InstructionSet::Mips(_) => return 0,
             // 68000-family code is found from entries, vectors and direct
@@ -6034,6 +6225,7 @@ mod tests {
         ));
         fs::write(&path, code).unwrap();
         let view = RawFirmwareView {
+            keil: None,
             version: 1,
             parent_binary_id: "0".repeat(64),
             label: label.to_owned(),
@@ -6045,6 +6237,7 @@ mod tests {
             base_confidence: "user".to_owned(),
             layout_state: "declared".to_owned(),
             segments: vec![ViewSegment {
+                mode: None,
                 name: "flash".to_owned(),
                 address: 0,
                 file_offset: 0,
@@ -6317,6 +6510,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("zword-raw-noscan-{}", std::process::id()));
         fs::write(&path, &code).unwrap();
         let view = RawFirmwareView {
+            keil: None,
             version: 1,
             parent_binary_id: "0".repeat(64),
             label: "noscan".to_owned(),
@@ -6328,6 +6522,7 @@ mod tests {
             base_confidence: "user".to_owned(),
             layout_state: "declared".to_owned(),
             segments: vec![ViewSegment {
+                mode: None,
                 name: "flash".to_owned(),
                 address: 0,
                 file_offset: 0,

@@ -369,7 +369,7 @@ fn write_vector(rd: u32, value: Value) -> (LiftStatus, Vec<Effect>) {
     )
 }
 
-fn expand_immediate(imm8: u64, bits: u8) -> u64 {
+pub(in crate::ir) fn expand_immediate(imm8: u64, bits: u8) -> u64 {
     // VFPExpandImm forms the exponent from NOT(imm8[6]), copies of imm8[6],
     // and imm8[5:4]. The high four fraction bits are imm8[3:0].
     let exponent_bits = if bits == 32 { 8 } else { 11 };

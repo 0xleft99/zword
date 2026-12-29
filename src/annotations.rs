@@ -115,6 +115,7 @@ fn verify_annotation_directory(path: &Path, held: &File) -> Result<()> {
     Ok(())
 }
 
+#[cfg(zword_commands)]
 pub mod cli;
 pub mod present;
 pub mod tools;
@@ -152,6 +153,7 @@ pub const MAX_SET_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_REVISION_BYTES: u64 = MAX_SNAPSHOT_BYTES;
 const MAX_SNAPSHOT_BYTES: u64 = 2 * MAX_SET_BYTES as u64;
 /// Bytes of a JSON document that is read as a tree in memory.
+#[cfg(zword_commands)]
 const MAX_TREE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_KIND_BYTES: usize = 48;
 pub const MAX_KEY_BYTES: usize = 512;

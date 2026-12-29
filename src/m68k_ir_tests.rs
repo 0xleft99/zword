@@ -43,6 +43,7 @@ fn signed(value: u64, bits: u16) -> i64 {
 fn bits_of(value: &Value) -> u16 {
     match value {
         Value::Read { location } => match location.as_ref() {
+            Location::ComputedByte { .. } => panic!("unexpected computed byte in 68000 fixture"),
             Location::Register { slice } => u16::from(slice.bits),
             Location::Memory { bits, .. } => *bits,
         },
@@ -130,6 +131,9 @@ impl Machine {
     fn value(&self, value: &Value) -> u64 {
         match value {
             Value::Read { location } => match location.as_ref() {
+                Location::ComputedByte { .. } => {
+                    panic!("unexpected computed byte in 68000 fixture")
+                }
                 Location::Register { slice } => self.slice(slice),
                 // IR memory is little-endian.
                 Location::Memory { address, bits } => {
@@ -285,6 +289,9 @@ impl Machine {
                 } => {
                     let new = before.value(value);
                     match destination {
+                        Location::ComputedByte { .. } => {
+                            panic!("unexpected computed byte in 68000 fixture")
+                        }
                         Location::Register { slice } => {
                             assert_eq!(bits_of(value), u16::from(slice.bits), "{effect:?}");
                             assert!(

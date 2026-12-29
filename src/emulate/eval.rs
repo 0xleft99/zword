@@ -18,6 +18,11 @@ use crate::ir::{
 
 use super::memory::{Access, Memory, MemoryError};
 
+#[path = "aarch64_half.rs"]
+mod aarch64_half;
+#[path = "aarch64_vectors.rs"]
+mod aarch64_vectors;
+
 /// x86 arithmetic flags and DF. `None` is undefined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct X86Flags {
@@ -466,6 +471,10 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
 
     fn read(&mut self, location: &Location) -> Result<u128, Stop> {
         match location {
+            Location::ComputedByte { address } => {
+                let at = self.value(address)?;
+                self.load(at as u64, 8)
+            }
             Location::Register { slice } => Ok(self.machine.read_slice(slice)),
             Location::Memory { address, bits } => {
                 let address = self.address(address)?;
@@ -477,6 +486,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
     fn width(value: &Value) -> Result<u16, Stop> {
         Ok(match value {
             Value::Read { location } => match location.as_ref() {
+                Location::ComputedByte { .. } => 8,
                 Location::Register { slice } => u16::from(slice.bits),
                 Location::Memory { bits, .. } => *bits,
             },
@@ -493,6 +503,8 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             | Value::Select { bits, .. } => *bits,
             Value::MultiplyHigh { .. } => 64,
             Value::Aarch64Intrinsic { op, .. } => op.result_bits(),
+            Value::R5900Packed { op, .. } => op.result_bits(),
+            Value::R5900Vector { op, .. } => op.result_bits(),
             other => {
                 return Err(Stop::Unmodeled(format!(
                     "value {} is not evaluated",
@@ -644,9 +656,31 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 let no = self.value(when_false)?;
                 if self.condition(condition)? { yes } else { no }
             }
+            Value::R5900Packed { op, operands } => {
+                if !op.valid_operands(operands) {
+                    return Err(Stop::Unmodeled("invalid R5900 packed operands".to_owned()));
+                }
+                let mut args = [0u128; 3];
+                for (i, operand) in operands.iter().enumerate() {
+                    args[i] = self.value(operand)?;
+                }
+                op.evaluate(&args[..operands.len()])
+                    .ok_or_else(|| Stop::Unmodeled("invalid R5900 shift amount".to_owned()))?
+            }
+            Value::R5900Vector { op, operands } => {
+                if !op.valid_operands(operands) {
+                    return Err(Stop::Unmodeled("invalid R5900 vector operands".to_owned()));
+                }
+                let mut args = [0u128; 2];
+                for (i, operand) in operands.iter().enumerate() {
+                    args[i] = self.value(operand)?;
+                }
+                op.evaluate(&args[..operands.len()])
+                    .ok_or_else(|| Stop::Unmodeled("invalid VU0 mask".to_owned()))?
+            }
             Value::Aarch64Intrinsic { op, operands } => {
                 let widths = op.operand_bits();
-                if operands.len() != widths.len() {
+                if !op.valid_inputs(operands, &widths) {
                     return Err(Stop::Unmodeled("malformed AArch64 intrinsic".to_owned()));
                 }
                 let mut values = Vec::with_capacity(operands.len());
@@ -688,6 +722,10 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         zero_upper: bool,
     ) -> Result<(), Stop> {
         match destination {
+            Location::ComputedByte { address } => {
+                let at = self.value(address)?;
+                self.store(at as u64, 8, value)?;
+            }
             Location::Register { slice } => {
                 self.pending.push(Pending::Register {
                     root: slice.root.clone(),
@@ -764,6 +802,20 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
     /// Evaluate one instruction's effects. Calls and returns set
     /// `control`; nothing is committed.
     pub(crate) fn run(&mut self, effects: &[Effect]) -> Result<(), Stop> {
+        if let Some((dst, source)) = crate::ir::x86_string_read(effects) {
+            let v = self.value(source)?;
+            self.write_location(dst, v, true)?;
+            let f = self.x86_flags(FlagRule::X86StringIndex, BinaryOp::Or, v, 0, 64)?;
+            self.pending.push(Pending::Flags(f));
+            return Ok(());
+        }
+        if let Some((destinations, source)) = crate::ir::x86_broadcast_read(effects) {
+            let value = self.value(source)?;
+            for destination in destinations {
+                self.write_location(destination, value, false)?;
+            }
+            return Ok(());
+        }
         let call = effects
             .iter()
             .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }));
@@ -1165,6 +1217,41 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     self.control = Control::Jump(*target);
                 }
             }
+            Effect::R5900Sync { .. } => {
+                return Err(Stop::Unmodeled(
+                    "EE pipeline and memory synchronization".into(),
+                ));
+            }
+            Effect::R5900Merge { .. } => {
+                return Err(Stop::Unmodeled(
+                    "EE byte merges require a 128-bit GPR file".into(),
+                ));
+            }
+            Effect::R5900Accumulator { .. } => {
+                return Err(Stop::Unmodeled(
+                    "EE packed accumulators require an EE register file".into(),
+                ));
+            }
+            Effect::R5900VuMath { .. } => {
+                return Err(Stop::Unmodeled(
+                    "VU0 floating-point arithmetic and status flags are symbolic".into(),
+                ));
+            }
+            Effect::R5900Float { .. } => {
+                return Err(Stop::Unmodeled(
+                    "EE floating-point effects require a COP1 register file".into(),
+                ));
+            }
+            Effect::MosArithmetic { .. } => {
+                return Err(Stop::Unmodeled(
+                    "6502 arithmetic requires a MOS register file".into(),
+                ));
+            }
+            Effect::X86WordString { .. } | Effect::X86WordArithmetic { .. } => {
+                return Err(Stop::Unmodeled(
+                    "DOS word effects require a real-mode register file".into(),
+                ));
+            }
             Effect::X86String {
                 op,
                 element_bits,
@@ -1173,6 +1260,8 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             } => self.string(*op, *element_bits, *repeat, *ia32)?,
             Effect::X86System { op } => {
                 return Err(match op {
+                    X86SystemOp::DosMachine(op) => Stop::Unmodeled(op.name()),
+                    X86SystemOp::DosInterrupt(int) => Stop::SystemCall(int.name()),
                     X86SystemOp::Syscall
                     | X86SystemOp::LinuxSystemCall
                     | X86SystemOp::WindowsSystemCall => Stop::SystemCall(format!("{op:?}")),
@@ -1313,6 +1402,13 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 }
                 self.write_slice(destination, out);
             }
+            Effect::Aarch64VectorFloat {
+                op,
+                bits,
+                lane_bits,
+                operands,
+                destination,
+            } => self.aarch64_vector(*op, *bits, *lane_bits, operands, destination)?,
             Effect::Aarch64Float {
                 op,
                 bits,
@@ -1696,6 +1792,35 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             FlagRule::X86Add => add_flags(previous, left, right, false, bits),
             FlagRule::X86Subtract => subtract_flags(previous, left, right, false, bits),
             FlagRule::X86AddCarry => add_flags(previous, left, right, carry()?, bits),
+            FlagRule::X86StringIndex => {
+                let f = (left | right) >> 32;
+                X86Flags {
+                    cf: Some(f & 1 != 0),
+                    zf: Some(f & 64 != 0),
+                    af: Some(false),
+                    pf: Some(false),
+                    sf: Some(f & 128 != 0),
+                    of: Some(f & 2048 != 0),
+                    df: previous.df,
+                }
+            }
+            FlagRule::X86PackedTest => X86Flags {
+                cf: Some((left | right) & 2 == 0),
+                zf: Some((left | right) & 1 == 0),
+                af: Some(false),
+                pf: Some(false),
+                sf: Some(false),
+                of: Some(false),
+                df: previous.df,
+            },
+            FlagRule::X86Adcx => X86Flags {
+                cf: add_flags(previous, left, right, carry()?, bits).cf,
+                ..previous
+            },
+            FlagRule::X86Adox => X86Flags {
+                of: add_flags(previous, left, right, defined(previous.of, "OF")?, bits).cf,
+                ..previous
+            },
             FlagRule::X86SubtractBorrow => subtract_flags(previous, left, right, carry()?, bits),
             FlagRule::X86Increment => X86Flags {
                 cf: previous.cf,
@@ -1878,103 +2003,26 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             ));
         }
         let source = self.value(source)?;
-        if op.is_packed() {
-            // The whole register is replaced; its earlier value is not read.
-            self.write_root(&register.root, x86_packed_convert(op, bits, source));
-            return Ok(());
-        }
-        let left = self.machine.register_of(&register.root);
-        let float = |value: u128, bits: u16| Float::new(value, bits);
-        let result: Option<u128> = match op {
-            X86FloatOp::Add
-            | X86FloatOp::Subtract
-            | X86FloatOp::Multiply
-            | X86FloatOp::Divide
-            | X86FloatOp::Minimum
-            | X86FloatOp::Maximum => {
-                let (a, b) = (float(left, bits), float(source, bits));
-                Some(match op {
-                    X86FloatOp::Add => a.op(b, |x, y| x + y),
-                    X86FloatOp::Subtract => a.op(b, |x, y| x - y),
-                    X86FloatOp::Multiply => a.op(b, |x, y| x * y),
-                    X86FloatOp::Divide => a.op(b, |x, y| x / y),
-                    // MINSS/MAXSS: the source when either is NaN or both are zero.
-                    X86FloatOp::Minimum => {
-                        if a.value() < b.value() {
-                            a.bits
-                        } else {
-                            b.bits
-                        }
-                    }
-                    _ => {
-                        if a.value() > b.value() {
-                            a.bits
-                        } else {
-                            b.bits
-                        }
-                    }
-                })
-            }
-            X86FloatOp::SquareRoot => Some(float(source, bits).unary(f64::sqrt)),
-            X86FloatOp::CompareOrdered | X86FloatOp::CompareUnordered => {
-                let (a, b) = (float(left, bits).value(), float(source, bits).value());
-                let (zf, pf, cf) = if a.is_nan() || b.is_nan() {
-                    (true, true, true)
-                } else if a < b {
-                    (false, false, true)
-                } else if a == b {
-                    (true, false, false)
-                } else {
-                    (false, false, false)
-                };
-                self.pending.push(Pending::Flags(X86Flags {
-                    cf: Some(cf),
-                    pf: Some(pf),
-                    af: Some(false),
-                    zf: Some(zf),
-                    sf: Some(false),
-                    of: Some(false),
-                    df: self.machine.flags.df,
-                }));
-                None
-            }
-            X86FloatOp::FromSigned => {
-                let integer = signed(source, integer_bits.unwrap_or(64));
-                Some(Float::from_f64(integer as f64, bits, integer))
-            }
-            X86FloatOp::ToSigned | X86FloatOp::ToSignedTruncate => {
-                let width = integer_bits.unwrap_or(32);
-                let value = float(source, bits).value();
-                let rounded = if op == X86FloatOp::ToSigned {
-                    value.round_ties_even()
-                } else {
-                    value.trunc()
-                };
-                let limit = 2f64.powi(i32::from(width) - 1);
-                let integer = if rounded.is_nan() || rounded >= limit || rounded < -limit {
-                    1u128 << (width - 1)
-                } else {
-                    (rounded as i128) as u128 & mask(width)
-                };
-                self.write_slice(register, integer);
-                None
-            }
-            X86FloatOp::Widen => {
-                Some(f64::to_bits(f64::from(f32::from_bits(source as u32))).into())
-            }
-            X86FloatOp::Narrow => {
-                Some(u128::from((f64::from_bits(source as u64) as f32).to_bits()))
-            }
-            // Evaluated above: a packed conversion replaces the register.
-            X86FloatOp::PackedFromSigned
-            | X86FloatOp::PackedWiden
-            | X86FloatOp::PackedNarrow
-            | X86FloatOp::PackedToSigned
-            | X86FloatOp::PackedToSignedTruncate => None,
+        use crate::ir::x86_float_eval::{Output, evaluate};
+        let left = if op.reads_xmm() {
+            self.machine.register_of(&register.root)
+        } else {
+            0
         };
-        if let Some(result) = result {
-            let merged = (left & !mask(bits)) | (result & mask(bits));
-            self.write_root(&register.root, merged);
+        match evaluate(op, bits, integer_bits, left, source)
+            .ok_or_else(|| Stop::Unmodeled("invalid x86 floating-point operation".into()))?
+        {
+            Output::Flags { cf, pf, zf } => self.pending.push(Pending::Flags(X86Flags {
+                cf: Some(cf),
+                pf: Some(pf),
+                af: Some(false),
+                zf: Some(zf),
+                sf: Some(false),
+                of: Some(false),
+                df: self.machine.flags.df,
+            })),
+            Output::Data(value) if op.to_integer() => self.write_slice(register, value),
+            Output::Data(value) => self.write_root(&register.root, value),
         }
         Ok(())
     }
@@ -1998,6 +2046,16 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             let width = Self::width(operand)?;
             values.push((self.value(operand)?, width));
         }
+        if op == Aarch64FloatOp::PairAdd {
+            let [(pair, width)] = values.as_slice() else {
+                return Err(Stop::Unmodeled("invalid FADDP operand count".to_owned()));
+            };
+            if !matches!(bits, 32 | 64) || *width != bits * 2 {
+                return Err(Stop::Unmodeled("invalid FADDP source width".to_owned()));
+            }
+            let pair = *pair;
+            values = vec![(pair & ((1u128 << bits) - 1), bits), (pair >> bits, bits)];
+        }
         let input_bits = values.first().map_or(bits, |(_, width)| *width);
         if !matches!(bits, 32 | 64) || !matches!(input_bits, 32 | 64) {
             return Err(Stop::Unmodeled(format!(
@@ -2012,14 +2070,19 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 .ok_or_else(|| Stop::Unmodeled("missing floating-point operand".to_owned()))
         };
         let result = match op {
-            Aarch64FloatOp::Add => f(0)? + f(1)?,
+            Aarch64FloatOp::Add | Aarch64FloatOp::PairAdd => f(0)? + f(1)?,
             Aarch64FloatOp::Subtract => f(0)? - f(1)?,
-            Aarch64FloatOp::Multiply => f(0)? * f(1)?,
+            Aarch64FloatOp::Multiply | Aarch64FloatOp::MultiplyElement => f(0)? * f(1)?,
+            Aarch64FloatOp::NegatedMultiply => -(f(0)? * f(1)?),
             Aarch64FloatOp::Divide => f(0)? / f(1)?,
-            Aarch64FloatOp::FusedMultiplyAdd => fused(bits, f(0)?, f(1)?, f(2)?),
-            Aarch64FloatOp::FusedMultiplySubtract => fused(bits, -f(0)?, f(1)?, f(2)?),
-            Aarch64FloatOp::NegatedFusedMultiplyAdd => fused(bits, -f(0)?, f(1)?, -f(2)?),
-            Aarch64FloatOp::NegatedFusedMultiplySubtract => fused(bits, f(0)?, f(1)?, -f(2)?),
+            // A64 scalar operands are Rn, Rm, Ra. fused takes the addend first.
+            Aarch64FloatOp::FusedMultiplyAdd | Aarch64FloatOp::FusedMultiplyAddElement => {
+                fused(bits, f(2)?, f(0)?, f(1)?)
+            }
+            Aarch64FloatOp::FusedMultiplySubtract
+            | Aarch64FloatOp::FusedMultiplySubtractElement => fused(bits, f(2)?, -f(0)?, f(1)?),
+            Aarch64FloatOp::NegatedFusedMultiplyAdd => fused(bits, -f(2)?, -f(0)?, f(1)?),
+            Aarch64FloatOp::NegatedFusedMultiplySubtract => fused(bits, -f(2)?, f(0)?, f(1)?),
             Aarch64FloatOp::Abs | Aarch64FloatOp::Negate => {
                 let (value, width) = values
                     .first()
@@ -2263,15 +2326,6 @@ impl Float {
         }
     }
 
-    fn from_f64(value: f64, width: u16, exact: i128) -> u128 {
-        if width == 32 {
-            // Round the integer directly to f32 (f64 first would round twice).
-            u128::from((exact as f32).to_bits())
-        } else {
-            Self::encode(value, width)
-        }
-    }
-
     fn op(self, other: Self, f: impl Fn(f64, f64) -> f64) -> u128 {
         if self.width == 32 {
             let (a, b) = (
@@ -2283,84 +2337,6 @@ impl Float {
         } else {
             Self::encode(f(self.value(), other.value()), 64)
         }
-    }
-
-    fn unary(self, f: impl Fn(f64) -> f64) -> u128 {
-        Self::encode(f(self.value()), self.width)
-    }
-}
-
-/// The 128-bit result of an SSE2 packed conversion
-/// ([`X86FloatOp::is_packed`]) of `source` under the default MXCSR: round
-/// to nearest even, exceptions masked. Lanes are numbered from the least
-/// significant bit; `bits` is the floating-point lane width. Any other
-/// operation gives zero.
-pub(crate) fn x86_packed_convert(op: X86FloatOp, bits: u16, source: u128) -> u128 {
-    let dword = |lane: u32| (source >> (32 * lane)) as u32;
-    let qword = |lane: u32| (source >> (64 * lane)) as u64;
-    // A single-precision lane as a double: exact, and a NaN keeps its sign
-    // and the high payload bits and becomes quiet.
-    let widen = |lane: u32| -> u64 {
-        let single = dword(lane);
-        if f32::from_bits(single).is_nan() {
-            (u64::from(single >> 31) << 63)
-                | (0x7ff << 52)
-                | (1 << 51)
-                | (u64::from(single & 0x007f_ffff) << 29)
-        } else {
-            f64::from(f32::from_bits(single)).to_bits()
-        }
-    };
-    let narrow = |lane: u32| -> u32 {
-        let double = qword(lane);
-        if f64::from_bits(double).is_nan() {
-            (((double >> 63) as u32) << 31)
-                | (0xff << 23)
-                | (1 << 22)
-                | ((double >> 29) as u32 & 0x007f_ffff)
-        } else {
-            // Rounds to nearest even; overflows to infinity.
-            (f64::from_bits(double) as f32).to_bits()
-        }
-    };
-    // A signed doubleword, or the integer indefinite value when the
-    // rounded value does not fit or the lane is a NaN.
-    let to_signed = |value: f64| -> u32 {
-        let rounded = if op == X86FloatOp::PackedToSigned {
-            value.round_ties_even()
-        } else {
-            value.trunc()
-        };
-        if rounded.is_nan() || rounded >= 2_147_483_648.0 || rounded < -2_147_483_648.0 {
-            0x8000_0000
-        } else {
-            rounded as i32 as u32
-        }
-    };
-    let lanes32 = |lane: &dyn Fn(u32) -> u32, count: u32| -> u128 {
-        (0..count).fold(0, |result, index| {
-            result | (u128::from(lane(index)) << (32 * index))
-        })
-    };
-    let lanes64 =
-        |lane: &dyn Fn(u32) -> u64| -> u128 { u128::from(lane(0)) | (u128::from(lane(1)) << 64) };
-    match (op, bits) {
-        (X86FloatOp::PackedFromSigned, 64) => {
-            lanes64(&|index| f64::from(dword(index) as i32).to_bits())
-        }
-        (X86FloatOp::PackedFromSigned, 32) => {
-            lanes32(&|index| (dword(index) as i32 as f32).to_bits(), 4)
-        }
-        (X86FloatOp::PackedWiden, 64) => lanes64(&widen),
-        (X86FloatOp::PackedNarrow, 32) => lanes32(&narrow, 2),
-        (X86FloatOp::PackedToSigned | X86FloatOp::PackedToSignedTruncate, 32) => lanes32(
-            &|index| to_signed(f64::from(f32::from_bits(dword(index)))),
-            4,
-        ),
-        (X86FloatOp::PackedToSigned | X86FloatOp::PackedToSignedTruncate, 64) => {
-            lanes32(&|index| to_signed(f64::from_bits(qword(index))), 2)
-        }
-        _ => 0,
     }
 }
 
@@ -2585,6 +2561,14 @@ fn packed(op: PackedBinaryOp, left: u128, right: u128, bits: u16, lane: u16) -> 
     let lanes = bits / lane;
     let get = |value: u128, index: u16| (value >> (index * lane)) & mask(lane);
     let mut out = 0u128;
+    if let PackedBinaryOp::X86(op) = op {
+        if bits == 128
+            && let Some(value) = op.evaluate(left, right, lane)
+        {
+            return Ok(value);
+        }
+        return Err(Stop::Unmodeled("packed XMM lane width".to_owned()));
+    }
     if op == PackedBinaryOp::AddPairs {
         let half = lanes / 2;
         for index in 0..lanes {
@@ -2610,7 +2594,7 @@ fn packed(op: PackedBinaryOp, left: u128, right: u128, bits: u16, lane: u16) -> 
                     0
                 }
             }
-            PackedBinaryOp::AddPairs => unreachable!("handled above"),
+            PackedBinaryOp::AddPairs | PackedBinaryOp::X86(_) => unreachable!("handled above"),
         } & mask(lane);
         out |= value << (index * lane);
     }
@@ -2636,6 +2620,8 @@ fn value_name(value: &Value) -> &'static str {
         Value::PackedBinary { .. } => "packed_binary",
         Value::Aarch64Aes { .. } => "aarch64_aes",
         Value::Aarch64Intrinsic { .. } => "aarch64_intrinsic",
+        Value::R5900Packed { .. } => "r5900_packed",
+        Value::R5900Vector { .. } => "r5900_vector",
         Value::Select { .. } => "select",
     }
 }

@@ -427,12 +427,13 @@ fn static_mingw_typeinfos_are_found_from_the_names_they_state() {
         fixups: None,
         word: 8,
         rebased: None,
+        pointer_slots: None,
         merged: Vec::new(),
         code: vec![(base + 0x1000, base + 0x1020)],
         complete: true,
         unread: None,
     };
-    let (found, truncated) = itanium::defined_typeinfos(&data);
+    let (found, truncated) = itanium::defined_typeinfos(&data, None);
     assert!(!truncated);
     assert_eq!(found.get(&(base + 0x20a0)), Some(&"class"), "Shape");
     assert_eq!(found.get(&(base + 0x20b0)), Some(&"si_class"), "Circle");
@@ -464,7 +465,7 @@ fn static_mingw_typeinfos_are_found_from_the_names_they_state() {
         blocks: Vec::new(),
         ..data
     };
-    assert!(itanium::defined_typeinfos(&unnamed).0.is_empty());
+    assert!(itanium::defined_typeinfos(&unnamed, None).0.is_empty());
 }
 
 /// A bound on the typeinfo classes' names is reported, not silently
@@ -486,12 +487,13 @@ fn static_mingw_typeinfos_report_a_name_scan_bound() {
         fixups: None,
         word: 8,
         rebased: None,
+        pointer_slots: None,
         merged: Vec::new(),
         code: Vec::new(),
         complete: true,
         unread: None,
     };
-    let (found, truncated) = itanium::defined_typeinfos(&data);
+    let (found, truncated) = itanium::defined_typeinfos(&data, None);
     assert!(found.is_empty());
     assert!(truncated);
 }
@@ -818,6 +820,7 @@ fn a_block_at_the_top_of_the_address_space_is_scanned_without_overflow() {
         fixups: None,
         word: 8,
         rebased: None,
+        pointer_slots: None,
         merged: Vec::new(),
         code: vec![(start, start + 15)],
         complete: true,

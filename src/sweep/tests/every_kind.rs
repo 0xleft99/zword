@@ -420,7 +420,9 @@ fn stored(kind: &Kind) -> Result<(Fixture, String)> {
             let options = crate::raw_firmware::SelectOptions {
                 base: Some(base),
                 arch: Some(arch),
+                #[cfg(feature = "full")]
                 child: None,
+                #[cfg(feature = "full")]
                 iv_key: None,
             };
             let view = crate::raw_firmware::select(root, &parent, id, &options)?;
@@ -694,10 +696,8 @@ fn key_before(key: &ProfileKey) -> Option<ProfileKey> {
 
 /// A plan that was made before its kind shared the rules goes on by its own,
 /// beside a new plan in the same store. Neither takes a graph of the other:
-/// they have two analyzer names wherever the rules of the graphs differ. In
-/// x86-64 Mach-O code and in split kernelcaches they do not, and there the
-/// graphs are the same ones; only those of a program that proves its stack
-/// failure have a name of their own since.
+/// they have two analyzer names wherever the rules of the graphs differ.
+/// The selected-table marker versions the graph rules of both CPUs.
 #[test]
 fn a_plan_made_before_goes_on_by_its_own_rules_and_shares_no_graph() -> Result<()> {
     let mut plans = BTreeSet::new();
@@ -723,25 +723,22 @@ fn a_plan_made_before_goes_on_by_its_own_rules_and_shares_no_graph() -> Result<(
             Ok(runner.context.analysis_profile)
         };
         assert!(graphs(&new)? == AnalysisProfile::Current, "{name}");
-        // The rules of the graphs were the same ones already: `Current` in
-        // x86-64 Mach-O code, and for a split kernelcache `PreOutputs026`,
-        // which is `Current` but for x86-64 Mach-O code.
-        let same = match key.name.as_str() {
-            MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE => {
-                assert!(graphs(&old)? == AnalysisProfile::Current, "{name}");
-                false
-            }
-            MACHO_VIEW_SWEEP_PROFILE | MACHO_SLICE_SWEEP_PROFILE => {
-                assert!(graphs(&old)? == AnalysisProfile::Current, "{name}");
-                true
+        // The earlier split kernelcache had the 0.2.5 AArch64 rules,
+        // which both 0.2.5 and 0.2.6 kept before the new dispatch proof.
+        match key.name.as_str() {
+            MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE
+            | MACHO_VIEW_SWEEP_PROFILE
+            | MACHO_SLICE_SWEEP_PROFILE => {
+                assert!(graphs(&old)? == AnalysisProfile::PreSelectedX64, "{name}");
+                assert!(key.selected_tables);
             }
             MACHO_BRANCH_PROOFS_SWEEP_PROFILE => {
                 assert!(graphs(&old)? == AnalysisProfile::PreOutputs026, "{name}");
                 assert!(!crate::analysis::takes_outputs_026("macho", "aarch64"));
-                true
+                assert!(key.selected_tables);
             }
-            _ => false,
-        };
+            _ => {}
+        }
 
         let (rows, old_rows) = (swept(root, &id, &new)?, swept(root, &id, &old)?);
         assert_eq!(rows.len(), old_rows.len(), "{name}");
@@ -760,10 +757,10 @@ fn a_plan_made_before_goes_on_by_its_own_rules_and_shares_no_graph() -> Result<(
                 Ok((page.analyzer_version, pin))
             };
             let (new, old) = (graph(entry)?, graph(earlier)?);
-            assert_eq!(new.0 == old.0, same, "{name} 0x{at:x}: {} {}", new.0, old.0);
-            assert_eq!(new.1 == old.1, same, "{name} 0x{at:x}");
+            assert_ne!(new.0, old.0, "{name} 0x{at:x}");
+            assert_ne!(new.1, old.1, "{name} 0x{at:x}");
             if key.name == MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE {
-                assert!(new.0.ends_with("-outputs-026-stack-failure-v1"));
+                assert!(new.0.ends_with("-x64-selected-stack-failure-v1"));
                 assert!(old.0.ends_with("-outputs-026-v1"), "{}", old.0);
             }
             differ += usize::from(now != then);
@@ -1050,7 +1047,7 @@ fn a_proven_stack_check_ends_a_path_before_tables_are_read() -> Result<()> {
 
 /// The analyzer and the pin of the graph that one function alone has used.
 fn graph_alone(root: &Path, id: &str) -> Result<Option<(String, String)>> {
-    let found = crate::store::cached_function(root, id, TABLE, FUNCTION_LIMITS)?;
+    let found = crate::store::cached_function(root, id, TABLE, crate::lookup::GRAPH_LOAD_LIMITS)?;
     Ok(found.map(|graph| (graph.analyzer_version, graph.artifact_id)))
 }
 
@@ -1086,8 +1083,9 @@ fn earlier_graphs_of_a_program_with_a_proven_stack_check_are_not_read() -> Resul
         let wanted = alone(&fresh.root, &id, TABLE, None)?;
         assert_eq!(wanted.status, DecompilationStatus::Complete);
         assert_eq!(wanted.text.matches("case ").count(), 6, "{}", wanted.text);
-        let (name, own) = graph_alone(&fresh.root, &id)?.context("no graph")?;
-        assert!(name.ends_with("-outputs-026-stack-failure-v1"), "{name}");
+        let (name, own) =
+            graph_alone(&fresh.root, &id)?.context("missing graph: direct on fresh input")?;
+        assert!(name.ends_with("-x64-selected-stack-failure-v1"), "{name}");
         let sweep = |root: &Path| -> Result<(String, Vec<(SweepEntry, Answer)>)> {
             let plan = prepare_sweep(root, &id, DiscoveryLimits::default())?.sweep_id;
             let rows = swept(root, &id, &plan)?;
@@ -1097,7 +1095,10 @@ fn earlier_graphs_of_a_program_with_a_proven_stack_check_are_not_read() -> Resul
             let row = rows.iter().find(|row| row.0.candidate.address == TABLE);
             let (entry, answer) = row.context("no `table`")?;
             let result = entry.result.as_ref().context("no row")?;
-            let pin = result.graph_artifact_id.clone().context("no graph")?;
+            let pin = result
+                .graph_artifact_id
+                .clone()
+                .context("sweep has no graph pin")?;
             Ok((pin, answer.text.clone()))
         };
         let (_, all) = sweep(&fresh.root)?;
@@ -1121,7 +1122,8 @@ fn earlier_graphs_of_a_program_with_a_proven_stack_check_are_not_read() -> Resul
         let swept_pin = table(&rows)?.0;
         assert_ne!(swept_pin, earlier);
         assert_eq!(alone(&store.root, &id, TABLE, None)?, wanted);
-        let shared = graph_alone(&store.root, &id)?.context("no graph")?;
+        let shared =
+            graph_alone(&store.root, &id)?.context("missing graph after old graph then sweep")?;
         assert_eq!(shared.1, swept_pin);
 
         // A sweep, then an earlier build, then one function alone.
@@ -1129,18 +1131,30 @@ fn earlier_graphs_of_a_program_with_a_proven_stack_check_are_not_read() -> Resul
         sweep(&store.root)?;
         leave_earlier_answer(&store.root, &id, &unproven)?;
         assert_eq!(alone(&store.root, &id, TABLE, None)?, wanted);
-        let shared = graph_alone(&store.root, &id)?.context("no graph")?;
+        let shared =
+            graph_alone(&store.root, &id)?.context("missing graph after sweep then old graph")?;
         assert_eq!(shared.1, swept_pin);
     }
 
-    // Without the proof the name is the one it was, and the graph is read.
+    // Without the stack proof the selected-table graph still has a
+    // new name. The old graph remains addressable by its digest.
     let bytes = weak_import(&stack_check());
     let (store, id) = stored(&kind("stack check", &bytes, View::File))?;
     let earlier = leave_earlier_answer(&store.root, &id, &bytes)?;
     alone(&store.root, &id, TABLE, None)?;
-    let (name, pin) = graph_alone(&store.root, &id)?.context("no graph")?;
-    assert!(name.ends_with("-outputs-026-v1"), "{name}");
-    assert_eq!(pin, earlier);
+    let (name, pin) =
+        graph_alone(&store.root, &id)?.context("missing direct graph without stack proof")?;
+    assert!(name.ends_with("-x64-selected-v1"), "{name}");
+    assert_ne!(pin, earlier);
+    // The direct graph is partial. A request for the smaller sweep
+    // budget cannot use either it or the graph of the old analyzer.
+    assert!(crate::store::cached_function(&store.root, &id, TABLE, FUNCTION_LIMITS)?.is_none());
+    let page =
+        crate::store::read_function_page_artifact(&store.root, &id, TABLE, 0, 1, Some(&earlier))?;
+    assert_eq!(page.artifact_id, earlier);
+    assert!(page.analyzer_version.ends_with("-outputs-026-v1"));
+    alone(&store.root, &id, TABLE, None)?;
+    assert_eq!(graph_alone(&store.root, &id)?.context("no graph")?.1, pin);
     Ok(())
 }
 
@@ -1183,5 +1197,42 @@ fn a_half_finished_sweep_of_a_large_program_goes_on_under_the_new_name() -> Resu
         names.push(page.analyzer_version.ends_with("-stack-failure-v1"));
     }
     assert_eq!(names.iter().filter(|new| !**new).count(), first);
+    Ok(())
+}
+
+/// The v206 key of a large executable predates selected tables. The
+/// whole-image proof of a no-return stack check was already in force.
+/// Only a still older, explicitly unmarked profile can use the graph
+/// from before that proof.
+#[test]
+fn pre_selection_intel_plans_keep_the_existing_stack_check_proof() -> Result<()> {
+    let bytes = large(&stack_check());
+    let (fixture, id) = stored(&kind("legacy stack check", &bytes, View::File))?;
+    let root = &fixture.root;
+    let image = Image::open(&open_snapshot(root, &id)?)?;
+    let graph = crate::analysis::analyze_function(&image, TABLE, FUNCTION_LIMITS)?;
+    assert_eq!(graph.status, AnalysisStatus::Complete);
+    let unproven = leave_earlier_answer(root, &id, &weak_import(&bytes))?;
+    let old = AnalysisProfile::PreSelectedX64;
+    let load = |profile| cached_graph_with_profile(root, &id, TABLE, FUNCTION_LIMITS, profile);
+    assert!(load(old)?.is_none());
+    let saved = crate::store::stage_function(root, &id, &graph, old)?.publish()?;
+    assert!(
+        saved
+            .analyzer_version
+            .ends_with("-outputs-026-stack-failure-v1")
+    );
+    assert_ne!(saved.artifact_id, unproven);
+    assert!(load(AnalysisProfile::Current)?.is_none());
+    let latest =
+        crate::store::stage_function(root, &id, &graph, AnalysisProfile::Current)?.publish()?;
+    assert_ne!(saved.artifact_id, latest.artifact_id);
+    for (profile, pin) in [
+        (old, saved.artifact_id),
+        (AnalysisProfile::Current, latest.artifact_id),
+        (AnalysisProfile::PreMachoStackFailure, unproven),
+    ] {
+        assert_eq!(load(profile)?.context("graph missing")?.artifact_id()?, pin);
+    }
     Ok(())
 }

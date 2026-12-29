@@ -86,6 +86,7 @@ fn a_parameter_compared_with_a_byte_pointer_takes_its_type() {
             | profile::FORWARDED_POINTERS_PROFILE_OFFSET
             | profile::ITANIUM_NAMES_PROFILE_OFFSET
             | profile::OUTPUTS_025_PROFILE_OFFSET
+            | profile::OUTPUT_REVISION_3
             | profile::OUTPUTS_026_PROFILE_OFFSET
     );
     let (before, text) = (old.decompilation.text(), new.decompilation.text());
@@ -196,8 +197,10 @@ fn an_array_read_only_as_strings_is_an_array_of_strings() {
         0xc3, // ret
     ];
     let before = run_strlen(&bytes, profile::before_pointer_evidence());
-    assert_eq!(run_strlen(&bytes, profile::current()), before);
-    assert!(!before.contains("char **"), "{before}");
+    assert_eq!(run_strlen(&bytes, profile::revision_2()), before);
+    let now = run_strlen(&bytes, profile::current());
+    assert_eq!(now, before.replace("uint64_t *rdi", "const uint64_t *rdi"));
+    assert!(!now.contains("char **"), "{now}");
     // `struct { long id; char *name; }`: the other word is an integer.
     let bytes = [
         0x48, 0x8b, 0x07, // mov rax,[rdi]
@@ -217,8 +220,13 @@ fn an_array_read_only_as_strings_is_an_array_of_strings() {
         0xc3, // ret
     ];
     let before = run_strlen(&bytes, profile::before_pointer_evidence());
-    assert_eq!(run_strlen(&bytes, profile::current()), before);
-    assert!(!before.contains("char **"), "{before}");
+    assert_eq!(run_strlen(&bytes, profile::revision_2()), before);
+    let current = run_strlen(&bytes, profile::current());
+    assert_eq!(
+        current,
+        before.replace("uint64_t *rdi", "const uint64_t *rdi")
+    );
+    assert!(!current.contains("char **"), "{current}");
     // Another word read through it is itself a pointer the code reaches
     // memory through: a structure, as a list node is.
     let bytes = [

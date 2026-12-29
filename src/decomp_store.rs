@@ -1851,64 +1851,108 @@ pub fn read_decompilation_page_with_tokens(
     limit: usize,
     include_tokens: bool,
 ) -> Result<DecompilationPage> {
+    check_page_limit(limit)?;
+    PinnedDocument::open(root, binary_id, address, artifact_id)?.page(offset, limit, include_tokens)
+}
+
+fn check_page_limit(limit: usize) -> Result<()> {
     ensure!(
         (1..=MAX_DECOMPILATION_PAGE_LINES).contains(&limit),
         "line page limit must be between 1 and {MAX_DECOMPILATION_PAGE_LINES}"
     );
-    let (mut storage, manifest) = read_manifest(root, binary_id, address, artifact_id)?;
-    ensure!(
-        offset <= manifest.line_count,
-        "line offset is beyond the end of the artifact"
-    );
+    Ok(())
+}
 
-    let mut lines = Vec::with_capacity(limit.min(manifest.line_count - offset));
-    let mut encoded_bytes = 2;
-    let chunk_index = manifest
-        .chunks
-        .partition_point(|chunk| chunk.offset + chunk.line_count <= offset);
-    'chunks: for chunk in &manifest.chunks[chunk_index..] {
-        let decoded = storage.read_line_chunk(&chunk.blob, manifest.line_encoding)?;
-        ensure!(
-            decoded.len() == chunk.line_count,
-            "pseudocode chunk has an unexpected line count"
-        );
-        for line in decoded.iter().skip(offset.saturating_sub(chunk.offset)) {
-            if lines.len() == limit {
-                break 'chunks;
-            }
-            let line_bytes = line.encoded_bytes()? + usize::from(!lines.is_empty());
-            if encoded_bytes + line_bytes > MAX_CHUNK_BYTES {
-                break 'chunks;
-            }
-            encoded_bytes += line_bytes;
-            let source = &line.source;
-            lines.push(if include_tokens {
-                source.clone()
-            } else {
-                SourceLine {
-                    text: source.text.clone(),
-                    source: source.source.clone(),
-                    call_sites: source.call_sites.clone(),
-                    stack_accesses: source.stack_accesses.clone(),
-                    tokens: Vec::new(),
-                }
-            });
-        }
-        if lines.len() == limit {
-            break;
-        }
+/// A single authenticated native document. Reuse its manifest and open
+/// pack handle within one stream. Each chunk is still verified on read.
+/// No process-global cache or lookup by a bare function address.
+pub(crate) struct PinnedDocument<'a> {
+    root: &'a Path,
+    artifact_id: &'a str,
+    manifest: Arc<Manifest>,
+    storage: BlobStorage,
+}
+
+impl<'a> PinnedDocument<'a> {
+    pub(crate) fn open(
+        root: &'a Path,
+        binary_id: &str,
+        address: u64,
+        artifact_id: &'a str,
+    ) -> Result<Self> {
+        let (storage, manifest) = read_manifest(root, binary_id, address, artifact_id)?;
+        Ok(Self {
+            root,
+            artifact_id,
+            manifest,
+            storage,
+        })
     }
-    let end = offset + lines.len();
-    ensure!(
-        end > offset || end == manifest.line_count,
-        "pseudocode line exceeds page byte limit"
-    );
-    Ok(DecompilationPage {
-        artifact: manifest.summary(artifact_id),
-        offset,
-        lines,
-        next_offset: (end < manifest.line_count).then_some(end),
-    })
+
+    pub(crate) fn page(
+        &mut self,
+        offset: usize,
+        limit: usize,
+        include_tokens: bool,
+    ) -> Result<DecompilationPage> {
+        check_page_limit(limit)?;
+        let storage = &mut self.storage;
+        let manifest = self.manifest.as_ref();
+        let artifact_id = self.artifact_id;
+        ensure!(
+            offset <= manifest.line_count,
+            "line offset is beyond the end of the artifact"
+        );
+
+        let mut lines = Vec::with_capacity(limit.min(manifest.line_count - offset));
+        let mut encoded_bytes = 2;
+        let chunk_index = manifest
+            .chunks
+            .partition_point(|chunk| chunk.offset + chunk.line_count <= offset);
+        'chunks: for chunk in &manifest.chunks[chunk_index..] {
+            let decoded = storage.read_line_chunk(&chunk.blob, manifest.line_encoding)?;
+            ensure!(
+                decoded.len() == chunk.line_count,
+                "pseudocode chunk has an unexpected line count"
+            );
+            for line in decoded.iter().skip(offset.saturating_sub(chunk.offset)) {
+                if lines.len() == limit {
+                    break 'chunks;
+                }
+                let line_bytes = line.encoded_bytes()? + usize::from(!lines.is_empty());
+                if encoded_bytes + line_bytes > MAX_CHUNK_BYTES {
+                    break 'chunks;
+                }
+                encoded_bytes += line_bytes;
+                let source = &line.source;
+                lines.push(if include_tokens {
+                    source.clone()
+                } else {
+                    SourceLine {
+                        text: source.text.clone(),
+                        source: source.source.clone(),
+                        call_sites: source.call_sites.clone(),
+                        stack_accesses: source.stack_accesses.clone(),
+                        tokens: Vec::new(),
+                    }
+                });
+            }
+            if lines.len() == limit {
+                break;
+            }
+        }
+        let end = offset + lines.len();
+        ensure!(
+            end > offset || end == manifest.line_count,
+            "pseudocode line exceeds page byte limit"
+        );
+        Ok(DecompilationPage {
+            artifact: manifest.summary(artifact_id),
+            offset,
+            lines,
+            next_offset: (end < manifest.line_count).then_some(end),
+        })
+    }
 }
 
 /// Stream text for a whole export from one verified manifest and one read of
@@ -2471,49 +2515,67 @@ pub(crate) fn read_provenance_for_evidence(
     artifact_id: &str,
     max_bytes: u64,
 ) -> Result<Option<crate::decompile::provenance::Provenance>> {
-    let (mut storage, manifest) = read_manifest(root, binary_id, address, artifact_id)?;
-    let Some(profile) = profile::profile(manifest.semantic_profile) else {
-        return Ok(None);
-    };
-    if !profile.passes.contains(profile::PassSet::EMIT)
-        || manifest.ssa_schema_version != profile.ssa_schema
-        || manifest.ssa.bytes > max_bytes
-    {
-        return Ok(None);
+    PinnedDocument::open(root, binary_id, address, artifact_id)?.provenance(max_bytes)
+}
+
+impl PinnedDocument<'_> {
+    pub(crate) fn may_have_memory_flows(&self) -> bool {
+        profile::profile(self.manifest.semantic_profile).is_some_and(|p| p.has_revision_5())
     }
-    let bytes = if manifest.ssa.derived {
-        derive_document(
-            root,
-            artifact_id,
-            &mut storage,
-            &manifest,
-            SemanticDocument::Ssa,
-            false,
-        )?
-        .0
-        .to_vec()
-    } else {
-        let bytes = storage.read_blob(&manifest.ssa)?;
-        ensure!(
-            format!("{:x}", Sha256::digest(&bytes)) == manifest.ssa.sha256,
-            "SHA-256 verification failed for saved provenance"
-        );
-        bytes
-    };
-    // A native profile may fall back before emission and store ordinary SSA
-    // under the same slot. Its verified JSON then has no origin table.
-    let Ok(provenance) =
-        serde_json::from_slice::<Option<Box<crate::decompile::provenance::Provenance>>>(&bytes)
-    else {
-        return Ok(None);
-    };
-    if let Some(provenance) = provenance.as_ref() {
-        ensure!(
-            provenance.entry == address && provenance.schema_version == manifest.ssa_schema_version,
-            "provenance does not match the pinned decompilation"
-        );
+
+    pub(crate) fn provenance(
+        &mut self,
+        max_bytes: u64,
+    ) -> Result<Option<crate::decompile::provenance::Provenance>> {
+        let root = self.root;
+        let artifact_id = self.artifact_id;
+        let storage = &mut self.storage;
+        let manifest = self.manifest.as_ref();
+        let address = manifest.address;
+        let Some(profile) = profile::profile(manifest.semantic_profile) else {
+            return Ok(None);
+        };
+        if !profile.passes.contains(profile::PassSet::EMIT)
+            || manifest.ssa_schema_version != profile.ssa_schema
+            || manifest.ssa.bytes > max_bytes
+        {
+            return Ok(None);
+        }
+        let bytes = if manifest.ssa.derived {
+            derive_document(
+                root,
+                artifact_id,
+                storage,
+                manifest,
+                SemanticDocument::Ssa,
+                false,
+            )?
+            .0
+            .to_vec()
+        } else {
+            let bytes = storage.read_blob(&manifest.ssa)?;
+            ensure!(
+                format!("{:x}", Sha256::digest(&bytes)) == manifest.ssa.sha256,
+                "SHA-256 verification failed for saved provenance"
+            );
+            bytes
+        };
+        // A native profile may fall back before emission and store ordinary SSA
+        // under the same slot. Its verified JSON then has no origin table.
+        let Ok(provenance) =
+            serde_json::from_slice::<Option<Box<crate::decompile::provenance::Provenance>>>(&bytes)
+        else {
+            return Ok(None);
+        };
+        if let Some(provenance) = provenance.as_ref() {
+            ensure!(
+                provenance.entry == address
+                    && provenance.schema_version == manifest.ssa_schema_version,
+                "provenance does not match the pinned decompilation"
+            );
+        }
+        Ok(provenance.map(|provenance| *provenance))
     }
-    Ok(provenance.map(|provenance| *provenance))
 }
 
 /// Semantic profiles whose output may still change in place before the
@@ -3440,6 +3502,8 @@ mod callee_log {
     const PE_X64_RETRY_VERSION: u8 = 11;
     // Scalar Mach-O x64 uses the full sparse body, without ARM64 stack checks.
     const MACHO_X64_LITERAL_VERSION: u8 = 12;
+    const ELF_ARM32_LITERAL_VERSION: u8 = 13;
+    const MACHO_X64_BODY_VERSION: u8 = 14;
 
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     #[repr(u8)]
@@ -3451,6 +3515,8 @@ mod callee_log {
         PeX64 = PE_X64_LITERAL_VERSION,
         PeX64Retry = PE_X64_RETRY_VERSION,
         MachoX64 = MACHO_X64_LITERAL_VERSION,
+        ElfArm32 = ELF_ARM32_LITERAL_VERSION,
+        MachoX64Body = MACHO_X64_BODY_VERSION,
     }
 
     impl LiteralVersion {
@@ -3462,6 +3528,8 @@ mod callee_log {
                 PE_X64_LITERAL_VERSION => Some(Self::PeX64),
                 PE_X64_RETRY_VERSION => Some(Self::PeX64Retry),
                 MACHO_X64_LITERAL_VERSION => Some(Self::MachoX64),
+                ELF_ARM32_LITERAL_VERSION => Some(Self::ElfArm32),
+                MACHO_X64_BODY_VERSION => Some(Self::MachoX64Body),
                 _ => None,
             }
         }
@@ -3470,10 +3538,10 @@ mod callee_log {
             if count != 0 {
                 match self {
                     Self::MachoAarch64 => {}
-                    Self::MachoX64 => {
+                    Self::MachoX64 | Self::MachoX64Body => {
                         bail!("Mach-O x64 literal answers cannot include Darwin stack checks")
                     }
-                    Self::ElfX64 | Self::ElfAarch64 => {
+                    Self::ElfX64 | Self::ElfAarch64 | Self::ElfArm32 => {
                         bail!("ELF literal answers cannot include Darwin stack checks")
                     }
                     Self::PeX64 | Self::PeX64Retry => {
@@ -3615,6 +3683,8 @@ mod callee_log {
         data_names: BTreeMap<u64, String>,
         handed_on: BTreeMap<u64, String>,
         vfp_arguments: bool,
+        /// Bit 4, a positive base PCS finding only under revision 1.
+        arm32_base_pcs: bool,
         /// Only recorded with a positive VFP answer under bit 116.
         /// Flags 0 and 1 keep their previous meaning on every profile.
         arm32_output_layout: bool,
@@ -3721,6 +3791,19 @@ mod callee_log {
         /// of `argument_reads`. Written after the used arguments, which are
         /// then written even when empty.
         reads_from: BTreeMap<u64, u32>,
+        /// Nonzero allowed register counts for direct Itanium calls.
+        /// Appended in revision 1 so old records remain byte-identical.
+        itanium_counts: BTreeMap<u64, u8>,
+        /// Nonzero all-return PE integer writes used by another call.
+        /// Revision 4 appends this section only when a proof was recorded.
+        pe_register_outputs: BTreeMap<u64, u8>,
+        /// Local PE input prefixes with only self-zeroing tail registers.
+        pe_zeroed_prefixes: BTreeMap<u64, u8>,
+        pe_catch_types: BTreeMap<u64, String>,
+        pe_code_pointers: BTreeMap<u64, u64>,
+        pe_throw_types: BTreeMap<u64, Vec<u64>>,
+        pe_saved_vectors: BTreeMap<u64, u8>,
+        pe_throw_stubs: BTreeMap<u64, u8>,
     }
 
     /// Of a packed vector-read answer: the function was asked about by
@@ -3868,6 +3951,7 @@ mod callee_log {
                 && self.data_names.is_empty()
                 && self.handed_on.is_empty()
                 && !self.vfp_arguments
+                && !self.arm32_base_pcs
                 && !self.names_globals
                 && self.arm32_tail_entries.is_empty()
                 && self.stack_widths.is_empty()
@@ -3890,6 +3974,14 @@ mod callee_log {
                 && self.guarded_reads.is_empty()
                 && self.used_reads.is_empty()
                 && self.reads_from.is_empty()
+                && self.itanium_counts.is_empty()
+                && self.pe_register_outputs.is_empty()
+                && self.pe_zeroed_prefixes.is_empty()
+                && self.pe_catch_types.is_empty()
+                && self.pe_code_pointers.is_empty()
+                && self.pe_throw_types.is_empty()
+                && self.pe_saved_vectors.is_empty()
+                && self.pe_throw_stubs.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3912,7 +4004,15 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let from = !self.reads_from.is_empty();
+            let image_facts = !self.pe_throw_stubs.is_empty()
+                || !self.pe_saved_vectors.is_empty()
+                || !self.pe_throw_types.is_empty()
+                || !self.pe_code_pointers.is_empty()
+                || !self.pe_catch_types.is_empty();
+            let zeroed = !self.pe_zeroed_prefixes.is_empty() || image_facts;
+            let outputs = !self.pe_register_outputs.is_empty() || zeroed;
+            let counts = !self.itanium_counts.is_empty() || outputs;
+            let from = !self.reads_from.is_empty() || counts;
             let used = !self.used_reads.is_empty() || from;
             let guarded = !self.guarded_reads.is_empty() || used;
             let most = !self.reads_at_most.is_empty() || guarded;
@@ -3936,6 +4036,7 @@ mod callee_log {
                 || !self.data_names.is_empty()
                 || !self.handed_on.is_empty()
                 || self.vfp_arguments
+                || self.arm32_base_pcs
                 || self.names_globals
                 || !self.arm32_tail_entries.is_empty()
                 || widths;
@@ -4092,7 +4193,8 @@ mod callee_log {
                     u8::from(self.vfp_arguments)
                         | (u8::from(self.arm32_output_layout) << 1)
                         | (u8::from(self.names_globals) << 2)
-                        | (u8::from(self.assumes_vfp) << 3),
+                        | (u8::from(self.assumes_vfp) << 3)
+                        | (u8::from(self.arm32_base_pcs) << 4),
                 );
             }
             if !self.arm32_tail_entries.is_empty() || widths {
@@ -4209,6 +4311,31 @@ mod callee_log {
             }
             if from {
                 push_masks(out, entry, &self.reads_from);
+            }
+            if counts {
+                push_masks(out, entry, &self.itanium_counts);
+            }
+            if outputs {
+                push_masks(out, entry, &self.pe_register_outputs);
+            }
+            if zeroed {
+                push_masks(out, entry, &self.pe_zeroed_prefixes);
+            }
+            if image_facts {
+                push_names(out, &self.pe_catch_types, entry);
+                push_masks(out, entry, &self.pe_code_pointers);
+                push_varint(out, self.pe_throw_types.len() as u64);
+                let mut previous = entry;
+                for (&address, descriptors) in &self.pe_throw_types {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    previous = address;
+                    push_varint(out, descriptors.len() as u64);
+                    for &descriptor in descriptors {
+                        push_varint(out, descriptor);
+                    }
+                }
+                push_masks(out, entry, &self.pe_saved_vectors);
+                push_masks(out, entry, &self.pe_throw_stubs);
             }
         }
 
@@ -4458,14 +4585,14 @@ mod callee_log {
                 strings,
                 data_names,
                 handed_on,
-                [vfp_arguments, layout, globals, assumes_vfp],
+                [vfp_arguments, layout, globals, assumes_vfp, base_pcs],
             ) = if input.0.is_empty() {
                 (
                     BTreeMap::new(),
                     BTreeMap::new(),
                     BTreeMap::new(),
                     BTreeMap::new(),
-                    [false; 4],
+                    [false; 5],
                 )
             } else {
                 let voids = read_keyed(input, entry, |input| {
@@ -4493,12 +4620,13 @@ mod callee_log {
                     Ok(json)
                 })?;
                 let flags = match input.byte()? {
-                    flags @ (0 | 1) => [flags == 1, false, false, false],
+                    flags @ (0 | 1) => [flags == 1, false, false, false, false],
+                    16 if positions == 4 => [false, false, false, false, true],
                     // Four positions require a matching ARM32 ELF graph.
                     // The selected profile is checked below as well. The
                     // layout and the assumption need the VFP answer.
                     flags @ (3..=5 | 7 | 9 | 11 | 13 | 15) if positions == 4 => {
-                        [1, 2, 4, 8].map(|bit| flags & bit != 0)
+                        [1, 2, 4, 8, 16].map(|bit| flags & bit != 0)
                     }
                     _ => bail!("callee answer has an invalid VFP argument flag"),
                 };
@@ -4509,6 +4637,7 @@ mod callee_log {
                         || !handed_on.is_empty()
                         || flags[0]
                         || flags[2]
+                        || flags[4]
                         || !input.0.is_empty(),
                     "callee answers have an empty same-answers section"
                 );
@@ -4860,10 +4989,119 @@ mod callee_log {
                         .context("callee answer has an invalid argument mask")
                 })?;
                 ensure!(
-                    !answers.is_empty() && answers.values().all(|&places| places != 0),
+                    (!answers.is_empty() || !input.0.is_empty())
+                        && answers.values().all(|&places| places != 0),
                     "callee answers have an invalid section of reads from a place on"
                 );
                 answers
+            };
+            let itanium_counts = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    let bits = u8::try_from(input.varint()?)
+                        .context("callee answer has an invalid Itanium count")?;
+                    ensure!(
+                        bits != 0
+                            && bits & 1 == 0
+                            && matches!(bits >> bits.trailing_zeros(), 1 | 3),
+                        "callee answer has invalid Itanium register counts"
+                    );
+                    Ok(bits)
+                })?;
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "empty section of Itanium counts"
+                );
+                answers
+            };
+            let pe_register_outputs = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    let mask = input.varint()?;
+                    ensure!((1..=15).contains(&mask), "invalid PE register output mask");
+                    Ok(mask as u8)
+                })?;
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "empty section of PE register outputs"
+                );
+                answers
+            };
+            let pe_zeroed_prefixes = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    let mask = input.varint()?;
+                    ensure!(matches!(mask, 1 | 3 | 7), "invalid PE input prefix");
+                    Ok(mask as u8)
+                })?;
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "empty section of PE input prefixes"
+                );
+                answers
+            };
+            let (
+                pe_catch_types,
+                pe_code_pointers,
+                pe_throw_types,
+                pe_saved_vectors,
+                pe_throw_stubs,
+            ) = if input.0.is_empty() {
+                Default::default()
+            } else {
+                let types = read_keyed(input, entry, Reader::string)?;
+                let slots = read_keyed(input, entry, Reader::varint)?;
+                let throws = read_keyed(input, entry, |input| {
+                    let n = input.varint()?;
+                    ensure!((1..=16).contains(&n), "invalid PE throw count");
+                    let mut descriptors = Vec::new();
+                    for _ in 0..n {
+                        let d = input.varint()?;
+                        ensure!(
+                            d != 0 && d.is_multiple_of(8) && !descriptors.contains(&d),
+                            "invalid PE throw type"
+                        );
+                        descriptors.push(d);
+                    }
+                    Ok(descriptors)
+                })?;
+                ensure!(
+                    throws.keys().all(|&a| a != 0 && a.is_multiple_of(4)),
+                    "invalid PE ThrowInfo"
+                );
+                let vectors = read_keyed(input, entry, |input| {
+                    let mask = input.varint()?;
+                    ensure!(mask != 0 && mask & !14 == 0, "invalid PE vector mask");
+                    Ok(mask as u8)
+                })?;
+                let stubs = read_keyed(input, entry, |input| {
+                    ensure!(input.varint()? == 1, "invalid PE throw stub");
+                    Ok(1u8)
+                })?;
+                ensure!(
+                    !stubs.is_empty()
+                        || !vectors.is_empty()
+                        || !types.is_empty()
+                        || !slots.is_empty()
+                        || !throws.is_empty(),
+                    "empty PE image evidence"
+                );
+                ensure!(
+                    types.iter().all(|(&a, s)| a != 0
+                        && a.is_multiple_of(8)
+                        && crate::decompile::pe_evidence::qualified(s).is_some()),
+                    "invalid PE catch type"
+                );
+                ensure!(
+                    slots
+                        .iter()
+                        .all(|(&a, &t)| a != 0 && a.is_multiple_of(8) && t != 0),
+                    "invalid PE code pointer"
+                );
+                (types, slots, throws, vectors, stubs)
             };
             let extension = Self {
                 defined_names,
@@ -4893,6 +5131,7 @@ mod callee_log {
                 handed_on,
                 vfp_arguments,
                 arm32_output_layout: layout,
+                arm32_base_pcs: base_pcs,
                 names_globals: globals,
                 assumes_vfp,
                 arm32_tail_entries,
@@ -4917,6 +5156,14 @@ mod callee_log {
                 guarded_reads,
                 used_reads,
                 reads_from,
+                itanium_counts,
+                pe_register_outputs,
+                pe_zeroed_prefixes,
+                pe_catch_types,
+                pe_code_pointers,
+                pe_throw_types,
+                pe_saved_vectors,
+                pe_throw_stubs,
             };
             ensure!(
                 !extension.is_empty(),
@@ -5329,7 +5576,7 @@ mod callee_log {
                         || (version == LiteralVersion::PeX64Retry
                             && selected == Some(LiteralVersion::PeX64)
                             && crate::decompile::profile::profile(profile)
-                                .is_some_and(|p| p.has_readable_structure())),
+                                .is_some_and(|p| p.has_readable_structure() && !p.has_revision_3())),
                     match version {
                         LiteralVersion::MachoAarch64 => {
                             "literal answers require the Mach-O AArch64 argument profile"
@@ -5337,7 +5584,12 @@ mod callee_log {
                         LiteralVersion::MachoX64 => {
                             "literal answers require the Mach-O x64 scalar profile"
                         }
-                        LiteralVersion::ElfX64 | LiteralVersion::ElfAarch64 => {
+                        LiteralVersion::MachoX64Body => {
+                            "literal answers require the revised Mach-O x64 profile"
+                        }
+                        LiteralVersion::ElfX64
+                        | LiteralVersion::ElfAarch64
+                        | LiteralVersion::ElfArm32 => {
                             "ELF literal answers require the matching graph and profile"
                         }
                         LiteralVersion::PeX64 | LiteralVersion::PeX64Retry => {
@@ -5356,6 +5608,27 @@ mod callee_log {
                 _ => 6,
             };
             let log = Self::decode_with_positions(bytes, entry, positions)?;
+            if log
+                .literals
+                .as_ref()
+                .is_some_and(|answers| !answers.cf_slots.is_empty())
+            {
+                ensure!(
+                    format == "macho"
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_revision_1() && p.has_use_types()),
+                    "CFString slots require a revised Mach-O profile"
+                );
+            }
+            ensure!(
+                !log.extension.arm32_base_pcs
+                    || architecture == "arm"
+                        && format == "elf"
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_revision_1()
+                                && crate::decompile::callees::arm32_output_profile(p)),
+                "ARM32 base PCS evidence requires a revised ARM ELF profile"
+            );
             ensure!(
                 !(log.extension.arm32_output_layout
                     || log.extension.names_globals
@@ -5403,13 +5676,46 @@ mod callee_log {
                             .is_some_and(|p| p.has_forwarded_pointers())),
                 "forwarded pointer answers require the ELF x86-64 forwarded-pointer profile"
             );
+            let itanium = crate::decompile::profile::profile(profile).is_some_and(|p| {
+                p.has_itanium_names()
+                    && if p.has_revision_1() {
+                        crate::decompile::itanium_names::printed_for(format, architecture)
+                    } else {
+                        architecture == "x86_64" && format == "elf"
+                    }
+            });
             ensure!(
-                log.extension.itanium_names.is_empty()
-                    || (architecture == "x86_64"
-                        && format == "elf"
+                log.extension.itanium_names.is_empty() || itanium,
+                "Itanium name answers require an Itanium-names profile for this image"
+            );
+            ensure!(
+                log.extension.itanium_counts.is_empty()
+                    || (matches!(architecture, "aarch64" | "x86_64")
+                        && matches!(format, "elf" | "macho")
                         && crate::decompile::profile::profile(profile)
-                            .is_some_and(|p| p.has_itanium_names())),
-                "Itanium name answers require the ELF x86-64 Itanium-names profile"
+                            .is_some_and(|p| p.has_revision_1() && p.has_use_types())),
+                "Itanium register counts require a revised 64-bit ELF or Mach-O profile"
+            );
+            ensure!(
+                (log.extension.pe_code_pointers.is_empty()
+                    && log.extension.pe_catch_types.is_empty()
+                    && log.extension.pe_throw_types.is_empty()
+                    && log.extension.pe_saved_vectors.is_empty()
+                    && log.extension.pe_throw_stubs.is_empty())
+                    || (format == "pe"
+                        && architecture == "x86_64"
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_revision_7() && p.has_outputs_025_later())),
+                "PE image evidence requires a revision 7 PE x64 profile"
+            );
+            ensure!(
+                (log.extension.pe_register_outputs.is_empty()
+                    && log.extension.pe_zeroed_prefixes.is_empty())
+                    || (format == "pe"
+                        && architecture == "x86_64"
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_revision_4() && p.has_outputs_025_later())),
+                "PE register answers require a revision 4 PE x64 profile"
             );
             ensure!(
                 log.extension.fixed_prototypes.is_empty()
@@ -5497,6 +5803,14 @@ mod callee_log {
                 guarded_reads,
                 used_reads,
                 reads_from,
+                itanium_counts,
+                pe_register_outputs,
+                pe_zeroed_prefixes,
+                pe_catch_types,
+                pe_code_pointers,
+                pe_throw_types,
+                pe_saved_vectors,
+                pe_throw_stubs,
                 ..
             } = &self.extension;
             let fixed = fixed.addresses.len() + fixed.slots.len() + fixed.imports.len();
@@ -5509,7 +5823,15 @@ mod callee_log {
                 + reads_at_most.len()
                 + guarded_reads.len()
                 + used_reads.len()
-                + reads_from.len();
+                + reads_from.len()
+                + itanium_counts.len()
+                + pe_register_outputs.len()
+                + pe_zeroed_prefixes.len()
+                + pe_catch_types.len()
+                + pe_code_pointers.len()
+                + pe_throw_types.len()
+                + pe_saved_vectors.len()
+                + pe_throw_stubs.len();
             (itanium_names.len(), fixed + later)
         }
 
@@ -5761,6 +6083,14 @@ mod callee_log {
             self.extension.closed_argument_reads.get(&address).copied()
         }
 
+        fn itanium_register_counts(&self, address: u64) -> u8 {
+            self.extension
+                .itanium_counts
+                .get(&address)
+                .copied()
+                .unwrap_or(0)
+        }
+
         fn argument_reads_at_most(&self, address: u64, _convention: CallConvention) -> Option<u32> {
             self.extension.reads_at_most.get(&address).copied()
         }
@@ -5938,6 +6268,42 @@ mod callee_log {
             self.extension.vector_saves.get(&entry).copied()
         }
 
+        fn pe_register_outputs(&self, entry: u64) -> u8 {
+            self.extension
+                .pe_register_outputs
+                .get(&entry)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn pe_throw_stub(&self, address: u64) -> bool {
+            self.extension.pe_throw_stubs.contains_key(&address)
+        }
+        fn pe_saved_vectors(&self, address: u64) -> u8 {
+            self.extension
+                .pe_saved_vectors
+                .get(&address)
+                .copied()
+                .unwrap_or(0)
+        }
+        fn pe_throw_types(&self, address: u64) -> Option<Vec<u64>> {
+            self.extension.pe_throw_types.get(&address).cloned()
+        }
+        fn pe_catch_type(&self, address: u64) -> Option<String> {
+            self.extension.pe_catch_types.get(&address).cloned()
+        }
+        fn pe_code_pointer(&self, address: u64) -> Option<u64> {
+            self.extension.pe_code_pointers.get(&address).copied()
+        }
+
+        fn pe_zeroed_prefix(&self, entry: u64) -> u8 {
+            self.extension
+                .pe_zeroed_prefixes
+                .get(&entry)
+                .copied()
+                .unwrap_or(0)
+        }
+
         fn result_address(&self, address: u64, own: bool) -> Option<Answer> {
             let answer = *self.extension.result_addresses.get(&address)?;
             let result_read = own && answer.result_read;
@@ -6017,6 +6383,10 @@ mod callee_log {
             self.extension.vfp_arguments
         }
 
+        fn arm32_base_pcs(&self) -> bool {
+            self.extension.arm32_base_pcs
+        }
+
         fn arm32_output_layout(&self) -> bool {
             self.extension.arm32_output_layout
         }
@@ -6038,6 +6408,7 @@ mod callee_log {
         /// told no to each, and keeps that text.
         same_answers: bool,
         arm32_output: bool,
+        base_pcs: bool,
         elf_i386_stack_words: bool,
     }
 
@@ -6049,6 +6420,7 @@ mod callee_log {
                 literals: None,
                 same_answers: false,
                 arm32_output: false,
+                base_pcs: false,
                 elf_i386_stack_words: false,
             }
         }
@@ -6064,6 +6436,7 @@ mod callee_log {
             Self {
                 same_answers: profile.has_same_callee_answers(),
                 arm32_output: crate::decompile::callees::arm32_output_profile(profile),
+                base_pcs: profile.has_revision_1(),
                 elf_i386_stack_words: profile.has_elf_i386_stack_words(),
                 ..Self::new(inner)
             }
@@ -6084,7 +6457,13 @@ mod callee_log {
                 // Only the readable-structure layer issues layered retries.
                 // Keep v10 if this run needs no compact answers.
                 let version =
-                    if version == LiteralVersion::PeX64 && profile.has_readable_structure() {
+                    // A declared wide input can contain a zero byte in its
+                    // first non-ASCII code unit. The older compaction proof
+                    // sees a narrow terminator and could erase the required
+                    // retry. Revision 3 avoids redundant probes at the source
+                    // and retains any remaining windows in full.
+                    if version == LiteralVersion::PeX64 && profile.has_readable_structure()
+                        && !profile.has_revision_3() {
                         LiteralVersion::PeX64Retry
                     } else {
                         version
@@ -6474,6 +6853,18 @@ mod callee_log {
                     .insert(address, mask);
             }
             answer
+        }
+
+        fn itanium_register_counts(&self, address: u64) -> u8 {
+            let allowed = self.inner.itanium_register_counts(address);
+            if allowed != 0 {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .itanium_counts
+                    .insert(address, allowed);
+            }
+            allowed
         }
 
         fn argument_reads_at_most(&self, address: u64, convention: CallConvention) -> Option<u32> {
@@ -6903,6 +7294,98 @@ mod callee_log {
             answer
         }
 
+        fn pe_register_outputs(&self, entry: u64) -> u8 {
+            let mask = self.inner.pe_register_outputs(entry) & 15;
+            if mask != 0 {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .pe_register_outputs
+                    .insert(entry, mask);
+            }
+            mask
+        }
+
+        fn pe_throw_stub(&self, address: u64) -> bool {
+            if !self.inner.pe_throw_stub(address) {
+                return false;
+            }
+            self.log
+                .borrow_mut()
+                .extension
+                .pe_throw_stubs
+                .insert(address, 1);
+            true
+        }
+        fn pe_saved_vectors(&self, address: u64) -> u8 {
+            let mask = self.inner.pe_saved_vectors(address) & 14;
+            if mask != 0 {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .pe_saved_vectors
+                    .insert(address, mask);
+            }
+            mask
+        }
+        fn pe_throw_types(&self, address: u64) -> Option<Vec<u64>> {
+            if address == 0 || !address.is_multiple_of(4) {
+                return None;
+            }
+            let rows = self.inner.pe_throw_types(address)?;
+            if !(1..=16).contains(&rows.len())
+                || rows
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &d)| d == 0 || !d.is_multiple_of(8) || rows[..i].contains(&d))
+            {
+                return None;
+            }
+            self.log
+                .borrow_mut()
+                .extension
+                .pe_throw_types
+                .insert(address, rows.clone());
+            Some(rows)
+        }
+        fn pe_catch_type(&self, address: u64) -> Option<String> {
+            if address == 0 || !address.is_multiple_of(8) {
+                return None;
+            }
+            let name = self.inner.pe_catch_type(address)?;
+            crate::decompile::pe_evidence::qualified(&name)?;
+            self.log
+                .borrow_mut()
+                .extension
+                .pe_catch_types
+                .insert(address, name.clone());
+            Some(name)
+        }
+        fn pe_code_pointer(&self, address: u64) -> Option<u64> {
+            if address == 0 || !address.is_multiple_of(8) {
+                return None;
+            }
+            let target = self.inner.pe_code_pointer(address).filter(|&n| n != 0)?;
+            self.log
+                .borrow_mut()
+                .extension
+                .pe_code_pointers
+                .insert(address, target);
+            Some(target)
+        }
+        fn pe_zeroed_prefix(&self, entry: u64) -> u8 {
+            let mask = self.inner.pe_zeroed_prefix(entry);
+            if !matches!(mask, 1 | 3 | 7) {
+                return 0;
+            }
+            self.log
+                .borrow_mut()
+                .extension
+                .pe_zeroed_prefixes
+                .insert(entry, mask);
+            mask
+        }
+
         fn result_address(&self, address: u64, own: bool) -> Option<Answer> {
             let answer = self.inner.result_address(address, own);
             if let Some(answer) = answer {
@@ -7065,6 +7548,18 @@ mod callee_log {
                 self.log.borrow_mut().extension.vfp_arguments = true;
             }
             answer
+        }
+
+        fn arm32_base_pcs(&self) -> bool {
+            if !self.arm32_output
+                || !self.base_pcs
+                || self.log.borrow().extension.vfp_arguments
+                || !self.inner.arm32_base_pcs()
+            {
+                return false;
+            }
+            self.log.borrow_mut().extension.arm32_base_pcs = true;
+            true
         }
 
         fn arm32_output_layout(&self) -> bool {
@@ -7316,6 +7811,7 @@ mod callee_log {
                 selected.id ^ old.id,
                 profile::SSA_PROVENANCE_PROFILE_OFFSET
                     | profile::OUTPUTS_025_PROFILE_OFFSET
+                    | profile::OUTPUT_REVISION_7
                     | profile::OUTPUTS_026_PROFILE_OFFSET
             );
             let previous = Recording::for_graph(&image, old, &graph);
@@ -7343,6 +7839,86 @@ mod callee_log {
     }
 
     #[test]
+    fn pe_wide_input_replays_an_embedded_zero_and_a_long_window() -> Result<()> {
+        use crate::decompile::{
+            calls::{Callee, Prototype},
+            literals::{LiteralSource, StringWindow, WindowAnswer},
+            pipeline::{self, Context},
+            profile, protos,
+        };
+        struct Wide(Vec<u8>);
+        impl LiteralSource for Wide {
+            fn string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+                (address == 0x3000).then(|| StringWindow {
+                    previous: Some(0),
+                    pure: false,
+                    wide: true,
+                    bytes: self.0[..max.min(self.0.len())].to_vec(),
+                })
+            }
+            fn data_symbol(&self, _: u64) -> Option<(u64, String)> {
+                None
+            }
+        }
+        impl CalleeSource for Wide {
+            fn constant_literals(&self) -> Option<&dyn LiteralSource> {
+                Some(self)
+            }
+            fn name(&self, address: u64) -> Option<String> {
+                (address == 0x2000).then(|| "GetFileAttributesW".into())
+            }
+            fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+                if !matches!(callee, Callee::Address(0x2000)) {
+                    return None;
+                }
+                let p = protos::lookup(
+                    protos::Family::for_format("pe")?,
+                    Some("kernel32.dll"),
+                    "GetFileAttributesW",
+                )?;
+                crate::decompile::callees::convert(p.prototype, "pe", "x86_64")
+            }
+        }
+        const ENTRY: u64 = 0x1000;
+        let mut graph = crate::analysis::test_x64_graph(
+            &[
+                0x48, 0x8d, 0x0d, 0xf9, 0x1f, 0, 0, 0xe8, 0xf4, 0x0f, 0, 0, 0xc3,
+            ],
+            ENTRY,
+            ENTRY,
+        );
+        graph.format = "pe".into();
+        let selected = profile::for_graph(profile::current(), &graph);
+        let mut data: Vec<_> = format!("{}终\0", "一座山".repeat(80))
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        data.resize(4098, 0);
+        let image = Wide(data);
+        let recording = Recording::for_graph(&image, selected, &graph);
+        let run = |s: &dyn CalleeSource| {
+            pipeline::run_with(&graph, &Context::current(), s)
+                .decompilation
+                .text()
+        };
+        let text = run(&recording);
+        assert!(
+            text.contains("L\"一座山") && text.contains("truncated"),
+            "{text}"
+        );
+        let bytes = recording.into_log().encode(ENTRY)?;
+        let replay = CalleeLog::decode_for_profile(&bytes, ENTRY, selected.id, "x86_64", "pe")?;
+        let windows = &replay.literals.as_ref().unwrap().windows;
+        assert!(
+            matches!(windows.get(&(0x3000,true,4098)),Some(WindowAnswer::Bytes(w)) if w.bytes.len()==4098)
+        );
+        let again = Recording::for_graph(&replay, selected, &graph);
+        assert_eq!(run(&again), text);
+        assert_eq!(again.into_log().encode(ENTRY)?, bytes);
+        Ok(())
+    }
+
+    #[test]
     fn pe_literal_retries_keep_the_exact_read_budget_and_log_limit() -> Result<()> {
         use crate::decompile::{
             literals::{
@@ -7356,7 +7932,8 @@ mod callee_log {
         const ENTRY: u64 = 0x1000;
         let mut graph = crate::analysis::test_x64_graph(&[0xc3], ENTRY, ENTRY);
         graph.format = "pe".to_owned();
-        let selected = profile::for_graph(profile::current(), &graph);
+        // The compact retry wire format belongs to the earlier rows.
+        let selected = profile::for_graph(profile::revision_2(), &graph);
         let decode =
             |bytes: &[u8]| CalleeLog::decode_for_profile(bytes, ENTRY, selected.id, "x86_64", "pe");
         let mut image = CalleeLog {
@@ -7534,7 +8111,8 @@ mod callee_log {
 
         let mut graph = crate::analysis::test_x64_graph(&[0xc3], ENTRY, ENTRY);
         graph.format = "pe".to_owned();
-        let selected = profile::for_graph(profile::current(), &graph);
+        // The compact retry wire format belongs to the earlier rows.
+        let selected = profile::for_graph(profile::revision_2(), &graph);
         let mut sketch = Sketch::new();
         let values: Vec<_> = (1_u64..=33)
             .map(|i| sketch.k(u128::from(i * STEP), 64))
@@ -7552,11 +8130,17 @@ mod callee_log {
             (515, &[256, 257], &wide),
             (516, &[256, 258], &wide),
         ];
-        for active in [selected, profile::without_readable_structure(selected)] {
+        let released = profile::for_graph(profile::outputs_026(), &graph);
+        for active in [
+            released,
+            profile::without_readable_structure(released),
+            selected,
+            profile::without_readable_structure(selected),
+        ] {
             assert!(active.has_ssa_provenance());
             let layered = active.has_readable_structure();
             let resolve = |source: &dyn CalleeSource| {
-                literals::resolve_layered(&function, source, layered, None, Some(active))
+                literals::resolve_layered(&function, source, layered, None, Some(active), None)
             };
             for &(left, requests, tail) in cases {
                 let image = Image {
@@ -7568,7 +8152,10 @@ mod callee_log {
                 let fresh = resolve(&recording);
                 assert_eq!(image.requests.borrow().as_slice(), requests);
                 assert_eq!(fresh.stats.bytes_read as usize, literals::MAX_BYTES);
-                assert_eq!(fresh.stats.examined, 32);
+                assert_eq!(
+                    fresh.stats.examined,
+                    if active.has_revision_1() { 33 } else { 32 }
+                );
                 assert!(fresh.stats.limited);
                 let shown = fresh.get(values[31]).unwrap();
                 if left == 258 + tail.len() {
@@ -8610,6 +9197,173 @@ mod callee_log_tests {
     /// Bit 98's answers follow the forwarded pointers, which are then
     /// written even when empty; logs without them keep their bytes.
     #[test]
+    fn itanium_register_counts_replay_only_in_matching_revised_logs() -> Result<()> {
+        const ENTRY: u64 = 0x4000;
+        struct Source;
+        impl CalleeSource for Source {
+            fn itanium_register_counts(&self, address: u64) -> u8 {
+                if address == ENTRY { 6 } else { 0 }
+            }
+        }
+        let now = profile::current();
+        let recorder = Recording::for_profile(&Source, now);
+        assert_eq!(recorder.itanium_register_counts(ENTRY + 1), 0);
+        assert_eq!(recorder.itanium_register_counts(ENTRY), 6);
+        let original = recorder.into_log();
+        let mut bytes = original.encode(ENTRY)?;
+        for (arch, format) in [
+            ("aarch64", "elf"),
+            ("x86_64", "elf"),
+            ("aarch64", "macho"),
+            ("x86_64", "macho"),
+        ] {
+            let log = CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, arch, format)?;
+            assert_eq!(log, original);
+            assert_eq!(log.itanium_register_counts(ENTRY), 6);
+            assert_eq!(log.itanium_register_counts(ENTRY + 1), 0);
+            assert_eq!(log.encode(ENTRY)?, bytes);
+            assert!(
+                CalleeLog::decode_for_profile(
+                    &bytes,
+                    ENTRY,
+                    profile::outputs_026().id,
+                    arch,
+                    format
+                )
+                .is_err()
+            );
+        }
+        for (arch, format) in [("arm", "elf"), ("x86_64", "pe"), ("i386", "elf")] {
+            assert!(CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, arch, format).is_err());
+        }
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], ENTRY).is_err());
+        for invalid in [0, 1, 0b1010, 0b1110, 0x80] {
+            *bytes.last_mut().unwrap() = invalid;
+            assert!(CalleeLog::decode(&bytes, ENTRY).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pe_image_facts_require_the_matching_profile_and_clean_names() -> Result<()> {
+        const ENTRY: u64 = 0x4000;
+        struct Source;
+        impl CalleeSource for Source {
+            fn pe_catch_type(&self, address: u64) -> Option<String> {
+                Some(
+                    if address == ENTRY {
+                        ".?AVError@demo@@"
+                    } else {
+                        ".?AV*/@@"
+                    }
+                    .to_owned(),
+                )
+            }
+            fn pe_saved_vectors(&self, _: u64) -> u8 {
+                6
+            }
+            fn pe_throw_types(&self, _: u64) -> Option<Vec<u64>> {
+                Some(vec![ENTRY])
+            }
+            fn pe_code_pointer(&self, _: u64) -> Option<u64> {
+                Some(0x2100)
+            }
+        }
+        let now = profile::current();
+        let recorder = Recording::for_profile(&Source, now);
+        assert_eq!(
+            recorder.pe_catch_type(ENTRY).as_deref(),
+            Some(".?AVError@demo@@")
+        );
+        assert!(recorder.pe_catch_type(ENTRY + 8).is_none());
+        assert_eq!(recorder.pe_code_pointer(ENTRY + 16), Some(0x2100));
+        assert!(recorder.pe_code_pointer(ENTRY + 1).is_none());
+        assert_eq!(recorder.pe_throw_types(ENTRY + 24), Some(vec![ENTRY]));
+        assert_eq!(recorder.pe_saved_vectors(ENTRY + 32), 6);
+        let original = recorder.into_log();
+        let bytes = original.encode(ENTRY)?;
+        let log = CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, "x86_64", "pe")?;
+        assert_eq!(log, original);
+        assert_eq!(log.pe_code_pointer(ENTRY + 16), Some(0x2100));
+        assert_eq!(
+            log.pe_catch_type(ENTRY).as_deref(),
+            Some(".?AVError@demo@@")
+        );
+        assert!(
+            CalleeLog::decode_for_profile(&bytes, ENTRY, profile::revision_6().id, "x86_64", "pe")
+                .is_err()
+        );
+        assert!(CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, "x86_64", "elf").is_err());
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], ENTRY).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_pe_input_prefixes_reject_a_gap_or_an_old_reader() -> Result<()> {
+        const ENTRY: u64 = 0x4000;
+        struct Source;
+        impl CalleeSource for Source {
+            fn pe_zeroed_prefix(&self, address: u64) -> u8 {
+                if address == ENTRY { 1 } else { 0 }
+            }
+        }
+        let now = profile::current();
+        let recorder = Recording::for_profile(&Source, now);
+        assert_eq!(recorder.pe_zeroed_prefix(ENTRY), 1);
+        let original = recorder.into_log();
+        let mut bytes = original.encode(ENTRY)?;
+        let log = CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, "x86_64", "pe")?;
+        assert_eq!(log, original);
+        assert_eq!(log.pe_zeroed_prefix(ENTRY), 1);
+        assert_eq!(log.pe_zeroed_prefix(ENTRY + 1), 0);
+        assert_eq!(log.encode(ENTRY)?, bytes);
+        assert!(
+            CalleeLog::decode_for_profile(&bytes, ENTRY, profile::revision_3().id, "x86_64", "pe")
+                .is_err()
+        );
+        for invalid in [0, 2, 5, 15, 0x80] {
+            *bytes.last_mut().unwrap() = invalid;
+            assert!(CalleeLog::decode(&bytes, ENTRY).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pe_register_outputs_replay_only_for_the_matching_image_and_revision() -> Result<()> {
+        const ENTRY: u64 = 0x4000;
+        struct Source;
+        impl CalleeSource for Source {
+            fn pe_register_outputs(&self, address: u64) -> u8 {
+                if address == ENTRY { 2 } else { 0 }
+            }
+        }
+        let now = profile::current();
+        let recorder = Recording::for_profile(&Source, now);
+        assert_eq!(recorder.pe_register_outputs(ENTRY + 1), 0);
+        assert_eq!(recorder.pe_register_outputs(ENTRY), 2);
+        let original = recorder.into_log();
+        let mut bytes = original.encode(ENTRY)?;
+        let log = CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, "x86_64", "pe")?;
+        assert_eq!(log, original);
+        assert_eq!(log.pe_register_outputs(ENTRY), 2);
+        assert_eq!(log.pe_register_outputs(ENTRY + 1), 0);
+        assert_eq!(log.encode(ENTRY)?, bytes);
+        for (p, arch, format) in [
+            (profile::revision_3(), "x86_64", "pe"),
+            (now, "x86_64", "elf"),
+            (now, "aarch64", "pe"),
+        ] {
+            assert!(CalleeLog::decode_for_profile(&bytes, ENTRY, p.id, arch, format).is_err());
+        }
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], ENTRY).is_err());
+        for invalid in [0, 16, 0x80] {
+            *bytes.last_mut().unwrap() = invalid;
+            assert!(CalleeLog::decode(&bytes, ENTRY).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn itanium_names_are_a_record_after_the_forwarded_pointers() -> Result<()> {
         use crate::decompile::calls::{CallerStructs, TableName};
         const ENTRY: u64 = 0x4000;
@@ -8714,11 +9468,36 @@ mod callee_log_tests {
                 CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, "x86_64", "elf")?,
                 replay
             );
-            // Only the Itanium-names profile on an ELF x86-64 graph reads it.
+            // The names alone are portable to the other revision 1
+            // targets. A second section can still bind the log to SysV ELF.
+            for (arch, format) in [
+                ("aarch64", "elf"),
+                ("arm", "elf"),
+                ("aarch64", "macho"),
+                ("x86_64", "macho"),
+            ] {
+                let current = CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, arch, format);
+                if with_pointers {
+                    assert!(current.is_err());
+                } else {
+                    assert_eq!(current?, replay);
+                }
+                assert!(
+                    CalleeLog::decode_for_profile(
+                        &bytes,
+                        ENTRY,
+                        profile::outputs_026().id,
+                        arch,
+                        format
+                    )
+                    .is_err()
+                );
+            }
             for (id, arch, format) in [
                 (old.id, "x86_64", "elf"),
                 (now.id, "x86_64", "pe"),
-                (now.id, "aarch64", "elf"),
+                (now.id, "arm", "macho"),
+                (now.id, "i386", "elf"),
             ] {
                 assert!(
                     CalleeLog::decode_for_profile(&bytes, ENTRY, id, arch, format).is_err(),
@@ -9445,6 +10224,34 @@ mod callee_log_tests {
             recording.into_log().encode(0)?,
             vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn arm32_base_pcs_is_versioned_and_excludes_the_hard_float_flag() -> Result<()> {
+        struct Base;
+        impl CalleeSource for Base {
+            fn arm32_base_pcs(&self) -> bool {
+                true
+            }
+        }
+        let mut graph = crate::analysis::test_x64_graph(&[0xc3], 0x8000, 0x8000);
+        graph.format = "elf".into();
+        graph.architecture = "arm".into();
+        graph.arm_mode = Some(crate::arm32::ArmMode::Arm);
+        let now = profile::for_graph(profile::current(), &graph);
+        let before = profile::for_graph(profile::outputs_026(), &graph);
+        let rec = Recording::for_profile(&Base, now);
+        assert!(rec.arm32_base_pcs());
+        let mut bytes = rec.into_log().encode(0)?;
+        assert_eq!(bytes.last(), Some(&16));
+        let replay = CalleeLog::decode_for_profile(&bytes, 0, now.id, "arm", "elf")?;
+        assert!(replay.arm32_base_pcs() && !replay.arm32_vfp_arguments());
+        assert!(CalleeLog::decode_for_profile(&bytes, 0, now.id, "arm", "raw_firmware").is_err());
+        assert!(CalleeLog::decode_for_profile(&bytes, 0, before.id, "arm", "elf").is_err());
+        assert!(!Recording::for_profile(&Base, before).arm32_base_pcs());
+        *bytes.last_mut().unwrap() |= 1;
+        assert!(CalleeLog::decode_for_profile(&bytes, 0, now.id, "arm", "elf").is_err());
         Ok(())
     }
 
@@ -13466,6 +14273,72 @@ mod tests {
     }
 
     #[test]
+    fn packed_xmm_profiles_reopen_their_original_ir_in_both_cache_orders() -> Result<()> {
+        use crate::decompile::pipeline;
+        let graph = crate::analysis::test_x64_graph(
+            &[
+                0xf3, 0x0f, 0x6f, 0x07, // movdqu xmm0,[rdi]
+                0x66, 0x0f, 0x38, 0x00, 0x06, // pshufb xmm0,[rsi]
+                0xf3, 0x0f, 0x7f, 0x02, // movdqu [rdx],xmm0
+                0xc3,
+            ],
+            ENTRY,
+            ENTRY,
+        );
+        let prior = pipeline::run(
+            &graph,
+            &pipeline::Context::for_profile(profile::revision_2()),
+        );
+        let current = pipeline::run(&graph, &pipeline::Context::current());
+        assert_eq!(prior.ir.opaque_count, 1);
+        assert_eq!(current.ir.opaque_count, 0);
+        assert_eq!(
+            current.ir.schema_version,
+            crate::ir::X86_PACKED_IR_SCHEMA_VERSION
+        );
+        assert_ne!(prior.ir.schema_version, current.ir.schema_version);
+        assert_ne!(prior.profile.id, current.profile.id);
+        for outputs in [[&prior, &current], [&current, &prior]] {
+            let root = TestStore::new()?;
+            let graph_id = crate::store::save_function(&root.0, BINARY_ID, &graph)?.artifact_id;
+            let mut pins = Vec::new();
+            for output in outputs {
+                let saved = save_output_for_sweep(
+                    &root.0,
+                    BINARY_ID,
+                    &graph_id,
+                    output,
+                    Some(&CalleeLog::default()),
+                )?;
+                pins.push(saved.artifact_id);
+            }
+            assert_ne!(pins[0], pins[1]);
+            for (pin, expected) in pins.iter().zip(outputs) {
+                assert_eq!(
+                    stored_semantic_profile(&root.0, BINARY_ID, ENTRY, pin)?,
+                    expected.profile.id
+                );
+                let page = read_semantic_document_page(
+                    &root.0,
+                    BINARY_ID,
+                    ENTRY,
+                    pin,
+                    SemanticDocument::Ir,
+                    0,
+                    MAX_SEMANTIC_PAGE_BYTES,
+                )?;
+                assert_eq!(page.schema_version, u128::from(expected.ir.schema_version));
+                assert!(page.next_offset.is_none());
+                assert_eq!(
+                    STANDARD.decode(page.data_base64)?,
+                    serde_json::to_vec(&expected.ir)?
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn leavew_profile_supersedes_the_previous_cache_and_reopens_both_pins() -> Result<()> {
         use crate::decompile::pipeline;
 
@@ -13563,6 +14436,7 @@ mod tests {
             after.profile.id ^ status.id,
             (1 << 60)
                 | (1 << 89)
+                | profile::OUTPUT_REVISION_3
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 96)
@@ -13717,6 +14591,7 @@ mod tests {
             profile::current().id ^ now.id,
             (1 << 60)
                 | (1 << 89)
+                | profile::OUTPUT_REVISION_7
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 95)
@@ -14576,7 +15451,7 @@ mod tests {
         );
         assert_eq!(
             profile::current().id,
-            profile::before_outputs_026().id | (1 << 89)
+            profile::before_outputs_026().id | (1 << 89) | profile::OUTPUT_REVISION_7
         );
         let name = cache_path(&directory, GRAPH_ID, profile::current());
         assert!(

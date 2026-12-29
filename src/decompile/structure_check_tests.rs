@@ -182,7 +182,7 @@ fn mutated(ir: &FunctionIr, output: &Output, from: &str, to: &str) -> Option<Str
     };
     for seed in 1..17 {
         let expected = eval::run_ir(ir, seed, 16).unwrap();
-        match run(function, output, &program, seed, 10_000) {
+        match run(function, output, &program, seed, 10_000, None) {
             Ok(actual) => {
                 if let Err(error) = eval::check_refines_tree(&expected, &actual) {
                     return Some(error);
@@ -556,4 +556,181 @@ fn case_lines_list_their_values() {
     );
     assert_eq!(case_values("case 5 ... 3:"), None);
     assert_eq!(case_values("case x:"), None);
+}
+
+#[test]
+fn abi_check_still_rejects_a_changed_low_byte_and_strict_checks_the_entire_register() {
+    use crate::decompile::pipeline::{self, Context};
+    let output = |byte| {
+        pipeline::run(
+            &crate::analysis::test_x64_graph(&[0xb0, byte, 0xc3], 0x1000, 0x1000),
+            &Context::current(),
+        )
+    };
+    let one = output(1);
+    let two = output(2);
+    assert_eq!(one.ssa.hir().unwrap().narrow_result.unwrap().bits, 8);
+    assert!(matches!(check(&one.ir, &one, 0..16), TextCheck::Failed(_)));
+    assert_eq!(
+        check_abi(&one.ir, &one, 0..16),
+        TextCheck::Passed { compared: 16 }
+    );
+    assert!(matches!(
+        check_abi(&two.ir, &one, 0..16),
+        TextCheck::Failed(_)
+    ));
+}
+
+#[test]
+fn explicit_register_inputs_preserve_repeat_limits_and_detect_wrong_counts() {
+    use crate::decompile::pipeline;
+    let make = |repeat: &'static str| {
+        super::super::tail_paths_tests::graph_of(
+            "elf",
+            "x86_64",
+            &[(
+                0x1000,
+                &[
+                    ("4889d1", "next", &[]),
+                    (repeat, "next", &[]),
+                    ("c3", "return", &[]),
+                ],
+            )],
+        )
+    };
+    for op in ["f3a4", "f3aa"] {
+        let graph = make(op);
+        let out = pipeline::run(&graph, &pipeline::Context::current());
+        let check_count = |count| check_with_registers(&out.ir, &out, 0..4, &[("rdx", count)]);
+        for count in [0, 1, 16, 129, 4096] {
+            assert_eq!(
+                check_count(count),
+                TextCheck::Passed { compared: 4 },
+                "{op} {count}"
+            );
+        }
+        assert!(matches!(check_count(4097), TextCheck::Skipped(_)));
+        for bad in [
+            &[("dx", 1)][..],
+            &[("rdx", 1), ("rdx", 2)][..],
+            &[("rdx", u128::MAX)][..],
+        ] {
+            assert!(matches!(
+                check_with_registers(&out.ir, &out, 0..1, bad),
+                TextCheck::Failed(_)
+            ));
+        }
+        let other = make(if op == "f3a4" { "f3aa" } else { "f3a4" });
+        let altered = pipeline::run(&other, &pipeline::Context::current());
+        assert!(matches!(
+            check_with_registers(&altered.ir, &out, 0..1, &[("rdx", 16)]),
+            TextCheck::Failed(_)
+        ));
+    }
+}
+
+#[test]
+fn explicit_xmm_width_checks_preserve_the_low_lane_and_full_register_mode() {
+    use crate::decompile::pipeline::{self, Context};
+    let output = |prefix, reg| {
+        // Convert a signed integer to a scalar in XMM0. Legacy SSE
+        // preserves the other lanes, which a scalar return does not show.
+        let mut graph =
+            crate::analysis::test_x64_graph(&[prefix, 0x0f, 0x2a, reg, 0xc3], 0x1000, 0x1000);
+        graph.format = "pe".into();
+        pipeline::run(&graph, &Context::current())
+    };
+    for (prefix, bits) in [(0xf3, 32), (0xf2, 64)] {
+        let one = output(prefix, 0xc1);
+        let other = output(prefix, 0xc2);
+        let text = one.decompilation.text();
+        assert_eq!(
+            one.ssa.hir().unwrap().float_width.map(|w| w.bits()),
+            Some(bits),
+            "{text}"
+        );
+        assert!(
+            matches!(check(&one.ir, &one, 0..16), TextCheck::Failed(_)),
+            "{text}"
+        );
+        assert_eq!(
+            check_abi(&one.ir, &one, 0..16),
+            TextCheck::Passed { compared: 16 },
+            "{text}"
+        );
+        assert!(
+            matches!(check_abi(&other.ir, &one, 0..16), TextCheck::Failed(_)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn only_a_declared_scalar_argument_can_discard_the_rest_of_xmm() {
+    use crate::decompile::{
+        calls::{Callee, CalleeSource, FloatLane, Prototype, Source},
+        pipeline::{self, Context},
+        protos,
+    };
+    struct Floor;
+    impl CalleeSource for Floor {
+        fn name(&self, address: u64) -> Option<String> {
+            (address == 0x2000).then(|| "floor".to_string())
+        }
+        fn fixed_prototype(
+            &self,
+            callee: &Callee<'_>,
+            floats: Option<crate::ir::CallConvention>,
+        ) -> Option<Prototype> {
+            use crate::decompile::calls::x64;
+            if !matches!(callee, Callee::Address(0x2000)) {
+                return None;
+            }
+            let row = protos::lookup(protos::Family::Windows, Some("msvcrt.dll"), "floor")?;
+            x64::fixed(row.prototype, crate::ir::CallConvention::MicrosoftX64)
+                .filter(|p| floats.is_none_or(|cc| x64::passes_floats(*p, cc)))
+        }
+    }
+    let run = |reg| {
+        let mut graph = crate::analysis::test_x64_graph(
+            &[
+                0x48, 0x83, 0xec, 0x28, 0xf2, 0x0f, 0x2a, reg, // cvtsi2sd xmm0,ecx/edx
+                0xe8, 0xf3, 0x0f, 0, 0, // call floor
+                0x31, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+            ],
+            0x1000,
+            0x1000,
+        );
+        graph.format = "pe".into();
+        pipeline::run_with(&graph, &Context::current(), &Floor)
+    };
+    let mut output = run(0xc1);
+    let changed = run(0xc2);
+    let text = output.decompilation.text();
+    assert!(text.contains("floor(/*double*/"), "{text}");
+    assert!(
+        matches!(check(&output.ir, &output, 0..16), TextCheck::Failed(_)),
+        "{text}"
+    );
+    assert_eq!(
+        check_abi(&output.ir, &output, 0..16),
+        TextCheck::Passed { compared: 16 },
+        "{text}"
+    );
+    assert!(matches!(
+        check_abi(&changed.ir, &output, 0..16),
+        TextCheck::Failed(_)
+    ));
+    let f = output.ssa.hir().unwrap();
+    let e = output.emitted.as_mut().unwrap();
+    let ir = eval::run_ir(&output.ir, 0, 16).unwrap();
+    let trace = eval::run_tree(f, &e.tree, &e.calls, 0, 100_000).unwrap();
+    // Use the original traces to distinguish width checking from reprinting.
+    e.calls.calls[0].arity = Source::Heuristic;
+    let widths = eval::AbiWidths::of(f, &e.calls);
+    assert!(eval::check_tree_outputs(&ir, &trace, Some(&widths)).is_err());
+    e.calls.calls[0].arity = Source::Prototype;
+    e.calls.calls[0].args[0].float = Some(FloatLane::Register);
+    let widths = eval::AbiWidths::of(f, &e.calls);
+    assert!(eval::check_tree_outputs(&ir, &trace, Some(&widths)).is_err());
 }

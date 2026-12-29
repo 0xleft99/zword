@@ -36,11 +36,13 @@
 //! is inferred from its uses, as for every constant literal (basis
 //! `assumed`). An inferred function start says so in its comment.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
-use super::calls::{ArgPlace, CallTable, Callee, CalleeSource, Source};
+use super::by_value::ByValue;
+use super::calls::{ArgPlace, CallTable, CalleeSource, Source};
 use super::hir::{Function, ValueId};
-use super::literals::{Reserved, Shape, Shown, StringWindow, Uses};
+use super::literals::{AddressFacts, Reserved, Shape, Shown, Stats, StringWindow, Uses};
 use super::protos;
 
 /// Bytes of the code scanned for landing instructions per image.
@@ -75,6 +77,7 @@ pub struct AddressBook {
     landings: Vec<u64>,
     /// Constant `CFString`s by address.
     cf_strings: HashMap<u64, Vec<u8>>,
+    cf_slots: HashMap<u64, u64>,
     /// Whether every executable byte was scanned for landings.
     pub landings_complete: bool,
 }
@@ -113,6 +116,7 @@ impl AddressBook {
         book.landings_complete = book.scan_landings(image);
         if image.info.format == "macho" {
             book.read_cf_strings(image, cf_string_sections);
+            book.read_cf_slots(image);
         }
         book
     }
@@ -212,11 +216,80 @@ impl AddressBook {
     fn read_cf_strings(&mut self, image: &crate::image::Image, sections: &[(u64, u64)]) {
         for &(start, end) in sections {
             let mut row = start;
-            while row.saturating_add(32) <= end && self.cf_strings.len() < MAX_CF_STRINGS {
+            while end.saturating_sub(row) >= 32 && self.cf_strings.len() < MAX_CF_STRINGS {
                 if let Some(text) = cf_string_at(image, row) {
                     self.cf_strings.insert(row, text);
                 }
                 row += 32;
+            }
+        }
+    }
+
+    pub(super) fn cf_string_pointer(&self, address: u64) -> Option<u64> {
+        self.cf_slots.get(&address).copied()
+    }
+
+    fn read_cf_slots(&mut self, image: &crate::image::Image) {
+        use crate::macho_fixups::{FixupStatus, FixupTarget};
+        if self.cf_strings.is_empty() || image.info.encryption.is_some() {
+            return;
+        }
+        let Some(table) = image
+            .macho_fixups()
+            .filter(|t| t.status == FixupStatus::Complete)
+        else {
+            return;
+        };
+        let mut objects: Vec<_> = table.immutable_data_ranges("__cfstring").collect();
+        objects.sort_unstable_by_key(|r| r.start);
+        if objects.is_empty() || objects.windows(2).any(|pair| pair[0].end > pair[1].start) {
+            return;
+        }
+        // Reject interior pointers and any additional fixup writing the
+        // flags, length, or part of either of the two pointer fields.
+        let verified_row = |target: u64| {
+            let Some(index) = objects
+                .partition_point(|r| r.start <= target)
+                .checked_sub(1)
+            else {
+                return false;
+            };
+            let range = &objects[index];
+            if range.end.saturating_sub(target) < 32 || !(target - range.start).is_multiple_of(32) {
+                return false;
+            }
+            table
+                .overlapping(target..target + 32)
+                .map(|f| (f.location, f.width))
+                .eq([(target, 8), (target + 16, 8)])
+        };
+        let mut remaining = MAX_CF_STRINGS;
+        for section in table.immutable_data_ranges("__const") {
+            for fixup in table.overlapping(section.clone()) {
+                if remaining == 0 {
+                    return;
+                }
+                remaining -= 1;
+                let FixupTarget::Rebase { target, high8: 0 } = fixup.target else {
+                    continue;
+                };
+                let slot = fixup.location;
+                if fixup.width != 8
+                    || fixup.auth.is_some()
+                    || !slot.is_multiple_of(8)
+                    || !target.is_multiple_of(8)
+                    || slot == target
+                    || slot < section.start
+                    || section.end.saturating_sub(slot) < 8
+                    || !self.cf_strings.contains_key(&target)
+                    || !verified_row(target)
+                    || (target..target + 32).contains(&slot)
+                    || table.overlapping(slot..slot + 8).nth(1).is_some()
+                    || !self.is_data(slot)
+                {
+                    continue;
+                }
+                self.cf_slots.insert(slot, target);
             }
         }
     }
@@ -265,7 +338,44 @@ pub(crate) fn resolve(
     // Data the text only reads or writes through: named where it does so
     // (`Constants::place`), and left a constant for every other rule.
     let places = std::cell::RefCell::new(super::id_hash::IdMap::default());
-    let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &Reserved<'_>| {
+    let arguments = Arguments {
+        table,
+        index: OnceCell::new(),
+        revised: profile.has_revision_1(),
+    };
+    let hook = |id: ValueId,
+                address: u64,
+                bits: u16,
+                uses: Uses,
+                reserved: &Reserved<'_>,
+                facts: &AddressFacts,
+                stats: &mut Stats| {
+        // A packed format is evidence only for the SSA value passed
+        // exclusively in the declared format slots, not every reference
+        // to the same .rodata address.
+        if uses.argument
+            && !uses.other
+            && !uses.offset
+            && !uses.address
+            && !uses.compare
+            && !uses.value
+            && arguments.revised
+            && table.format_pointers.windows.contains_key(&address)
+            && let Some(literal) =
+                table
+                    .format_pointers
+                    .literal(address, id, &table.calls, arguments.uses(id))
+        {
+            return Some(Shown {
+                text: literal.text,
+                shape: Shape::String,
+                address,
+                comment: match literal.truncated {
+                    Some(length) => format!(" /* {address:#x}, truncated, {length} bytes */"),
+                    None => format!(" /* {address:#x} */"),
+                },
+            });
+        }
         if uses.other || uses.offset || !computed(function, ir, id, address) {
             return None;
         }
@@ -273,7 +383,10 @@ pub(crate) fn resolve(
             if !uses.argument
                 && !uses.value
                 && !uses.compare
-                && callees.address_name(address) == Some(AddressName::Data)
+                && matches!(
+                    facts.name.get_or_init(|| callees.address_name(address)),
+                    Some(AddressName::Data)
+                )
             {
                 places.borrow_mut().insert(
                     id,
@@ -290,13 +403,15 @@ pub(crate) fn resolve(
         shown(
             function,
             callees,
-            table,
+            &arguments,
             callee_types,
             id,
             address,
             bits,
             uses,
             reserved,
+            facts,
+            stats,
         )
     };
     // The use-types layer: loads of pointer slots the loader binds to an
@@ -307,6 +422,7 @@ pub(crate) fn resolve(
         function_starts,
         Some(&hook),
         Some(profile),
+        Some(table),
     );
     constants.set_places(places.take());
     constants
@@ -368,13 +484,15 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 fn shown(
     function: &Function,
     callees: &dyn CalleeSource,
-    table: &CallTable,
+    arguments: &Arguments<'_>,
     callee_types: Option<&'static super::profile::SemanticProfile>,
     id: ValueId,
     address: u64,
     bits: u16,
     uses: Uses,
     reserved: &Reserved<'_>,
+    facts: &AddressFacts,
+    stats: &mut Stats,
 ) -> Option<Shown> {
     let as_value = uses.value || uses.compare;
     let cast = |text: String| {
@@ -386,25 +504,40 @@ fn shown(
     };
     if uses.argument
         && !as_value
-        && let Some(text) = short_string(function, callees, table, callee_types, id, address)
+        && arguments.all_char_pointers(function, callees, callee_types, id)
+        && let Some(text) = facts.short.get_or_init(|| {
+            if arguments.revised
+                && (!facts.probe_allowed
+                    || stats.bytes_read as usize + SHORT_STRING_BYTES + 1
+                        > super::literals::MAX_BYTES)
+            {
+                stats.limited = true;
+                return None;
+            }
+            short_string(callees, address, arguments.revised.then_some(stats))
+        })
     {
         return Some(Shown {
-            text,
+            text: text.clone(),
             shape: Shape::String,
             address,
             comment: format!(" /* {address:#x} */"),
         });
     }
-    match callees.address_name(address)? {
+    match facts
+        .name
+        .get_or_init(|| callees.address_name(address))
+        .as_ref()?
+    {
         AddressName::ImportThunk(name) => {
-            if !super::literals::identifier(&name)
-                || super::literals::generated_name(&name)
-                || reserved.contains(&name)
+            if !super::literals::identifier(name)
+                || super::literals::generated_name(name)
+                || reserved.contains(name)
             {
                 return None;
             }
             Some(Shown {
-                text: cast(name),
+                text: cast(name.clone()),
                 shape: Shape::Name,
                 address,
                 comment: format!(" /* {address:#x}, import thunk */"),
@@ -416,28 +549,12 @@ fn shown(
             address,
             comment: " /* inferred function start */".to_owned(),
         }),
-        AddressName::CfString(characters) => {
-            let mut bytes = characters;
-            bytes.push(0);
-            let literal = super::literals::string_literal(
-                &StringWindow {
-                    bytes,
-                    previous: Some(0),
-                    pure: true,
-                    wide: false,
-                },
-                address,
-            )?;
-            if literal.truncated.is_some() {
-                return None;
-            }
-            Some(Shown {
-                text: cast(format!("CFSTR({})", literal.text)),
-                shape: Shape::String,
-                address,
-                comment: format!(" /* {address:#x} */"),
-            })
-        }
+        AddressName::CfString(characters) => Some(Shown {
+            text: cast(cf_literal(characters, address)?),
+            shape: Shape::String,
+            address,
+            comment: format!(" /* {address:#x} */"),
+        }),
         AddressName::Data => Some(Shown {
             text: cast(format!("&g_{address:x}")),
             shape: Shape::Name,
@@ -447,34 +564,84 @@ fn shown(
     }
 }
 
-/// The literal of a string of fewer than two characters at `address` that
-/// every call the constant is passed to takes as a `char *` its prototype
-/// (or its own text, the callee-types layer) declares.
+pub(super) fn cf_literal(characters: &[u8], address: u64) -> Option<String> {
+    let mut bytes = characters.to_vec();
+    bytes.push(0);
+    let literal = super::literals::string_literal(
+        &StringWindow {
+            bytes,
+            previous: Some(0),
+            pure: true,
+            wide: false,
+        },
+        address,
+    )?;
+    literal
+        .truncated
+        .is_none()
+        .then(|| format!("CFSTR({})", literal.text))
+}
+
+/// Build the reverse index once, and only if a short string is possible.
+/// Keep call order so prior plans ask for exactly the same prototypes.
+struct Arguments<'a> {
+    table: &'a CallTable,
+    index: OnceCell<ByValue<(usize, usize)>>,
+    revised: bool,
+}
+
+impl Arguments<'_> {
+    fn uses(&self, id: ValueId) -> &[(usize, usize)] {
+        self.index
+            .get_or_init(|| {
+                let mut index = ByValue::default();
+                for (site, call) in self.table.calls.iter().enumerate() {
+                    for (slot, arg) in call.args.iter().enumerate() {
+                        index.push(arg.value, (site, slot));
+                    }
+                }
+                index.settle();
+                index
+            })
+            .of(id)
+    }
+
+    fn all_char_pointers(
+        &self,
+        function: &Function,
+        callees: &dyn CalleeSource,
+        callee_types: Option<&'static super::profile::SemanticProfile>,
+        id: ValueId,
+    ) -> bool {
+        let uses = self.uses(id);
+        !uses.is_empty()
+            && uses.iter().all(|&(site, index)| {
+                let call = &self.table.calls[site];
+                char_pointer_parameter(
+                    function,
+                    callees,
+                    call,
+                    callee_types,
+                    index,
+                    call.args[index].place,
+                )
+            })
+    }
+}
+
+/// Bytes of a short string. Whether its users all take char pointers is
+/// checked separately for each SSA value, even on cache hits.
 fn short_string(
-    function: &Function,
     callees: &dyn CalleeSource,
-    table: &CallTable,
-    callee_types: Option<&'static super::profile::SemanticProfile>,
-    id: ValueId,
     address: u64,
+    stats: Option<&mut Stats>,
 ) -> Option<String> {
-    let mut passed = false;
-    for call in &table.calls {
-        for (index, arg) in call.args.iter().enumerate() {
-            if arg.value != id {
-                continue;
-            }
-            if !char_pointer_parameter(function, callees, call, callee_types, index, arg.place) {
-                return None;
-            }
-            passed = true;
-        }
-    }
-    if !passed {
-        return None;
-    }
     let source = callees.constant_literals()?;
     let window = source.string_window(address, SHORT_STRING_BYTES)?;
+    if let Some(stats) = stats {
+        stats.bytes_read += window.bytes.len() as u32 + 1;
+        stats.limited |= stats.bytes_read as usize >= super::literals::MAX_BYTES;
+    }
     if window.pure || window.wide || !window.previous.is_none_or(text_byte) {
         // A string section of strings only, and UTF-16, are the
         // constant-literal rules' own. After a NUL or text (the tail a
@@ -515,26 +682,7 @@ fn char_pointer_parameter(
     place: ArgPlace,
 ) -> bool {
     if call.arity == Source::Prototype {
-        let callee = if let Some(import) = call.import {
-            let Some(transfer) = function.imports.get(import as usize) else {
-                return false;
-            };
-            Callee::Import {
-                library: &transfer.target.library.text,
-                name: transfer.target.name.as_ref().map(|name| name.text.as_str()),
-                ordinal: transfer.target.ordinal,
-            }
-        } else if let Some(slot) = call.slot {
-            Callee::Slot(slot)
-        } else if let Some(target) = call.target {
-            Callee::Address(target)
-        } else {
-            return false;
-        };
-        let Some(prototype) = callees.prototype(&callee) else {
-            return false;
-        };
-        let Some(row) = protos::by_row_id(protos::RowId(prototype.row)) else {
+        let Some(row) = call.declared_row(function, callees) else {
             return false;
         };
         return row

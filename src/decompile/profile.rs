@@ -670,6 +670,48 @@ impl PassSet {
 /// file, sweep or pin an older build computes for itself.
 pub type ProfileId = u128;
 
+// Rows 1..=85 once had all twelve low bits. Keep seven for the row and
+// use the other five as a *number*, so a later renderer can include every
+// preceding revision without consuming another independent layer bit.
+// Zero denotes all outputs through 0.2.6. An older reader sees an unknown
+// row (>127), and the complete id still keys artifacts, sweeps and caches.
+pub(crate) const OUTPUT_REVISION_MASK: ProfileId = 0x1f << 7;
+pub(crate) const OUTPUT_REVISION_1: ProfileId = 1 << 7;
+pub(crate) const OUTPUT_REVISION_2: ProfileId = 2 << 7;
+pub(crate) const OUTPUT_REVISION_3: ProfileId = 3 << 7;
+pub(crate) const OUTPUT_REVISION_4: ProfileId = 4 << 7;
+pub(crate) const OUTPUT_REVISION_5: ProfileId = 5 << 7;
+pub(crate) const OUTPUT_REVISION_6: ProfileId = 6 << 7;
+pub(crate) const OUTPUT_REVISION_7: ProfileId = 7 << 7;
+// The high bit of the five-bit revision field is used only in selected
+// x86-64 rows that need the additional packed operations. Ordinary v3
+// documents keep the original IR and SSA provenance byte for byte.
+pub(crate) const OUTPUT_REVISION_3_PACKED: ProfileId = OUTPUT_REVISION_3 | (1 << 11);
+pub(crate) const OUTPUT_REVISION_4_PACKED: ProfileId = OUTPUT_REVISION_4 | (1 << 11);
+pub(crate) const OUTPUT_REVISION_5_PACKED: ProfileId = OUTPUT_REVISION_5 | (1 << 11);
+pub(crate) const OUTPUT_REVISION_6_PACKED: ProfileId = OUTPUT_REVISION_6 | (1 << 11);
+pub(crate) const OUTPUT_REVISION_7_PACKED: ProfileId = OUTPUT_REVISION_7 | (1 << 11);
+const _: () = assert!(ARM32_INDIRECT_PROFILE < OUTPUT_REVISION_1);
+
+const fn valid_revision(id: ProfileId) -> bool {
+    match id & OUTPUT_REVISION_MASK {
+        0 => true,
+        OUTPUT_REVISION_1
+        | OUTPUT_REVISION_2
+        | OUTPUT_REVISION_3
+        | OUTPUT_REVISION_3_PACKED
+        | OUTPUT_REVISION_4
+        | OUTPUT_REVISION_4_PACKED
+        | OUTPUT_REVISION_5
+        | OUTPUT_REVISION_5_PACKED
+        | OUTPUT_REVISION_6
+        | OUTPUT_REVISION_6_PACKED
+        | OUTPUT_REVISION_7
+        | OUTPUT_REVISION_7_PACKED => id & OUTPUTS_025_PROFILE_OFFSET != 0,
+        _ => false,
+    }
+}
+
 /// The serde form of a persisted or reported [`ProfileId`]: a JSON number
 /// below 2^64, as a `u64` was written, and above it a string of decimal
 /// digits. Reading accepts exactly these two forms, so each id has one
@@ -1232,6 +1274,7 @@ impl SemanticProfile {
     pub(crate) const fn unread_view(&self) -> super::return_uses::UnreadView {
         super::return_uses::UnreadView {
             float_calls: self.has_float_result_calls(),
+            preserved_floats: self.has_revision_1() && self.has_float_result_calls(),
             second_calls: self.has_pair_result_calls(),
             entries: self.has_outputs_025_later(),
             body: self.has_outputs_025_later(),
@@ -1338,10 +1381,20 @@ impl SemanticProfile {
     }
 
     /// The profile's original IR schema is still the instruction selection
-    /// rule. Only the new V2 tag overlay needs a newer document to carry
-    /// its additional effect. Reject a mismatched or synthetic row.
+    /// rule. The x86 packed operations and the V2 tag overlay need newer
+    /// documents for their additional effects. Reject a synthetic row.
     pub(crate) fn document_ir_schema(&self) -> u32 {
-        if fileset_ldg_overlay(self.id) && profile(self.id) == Some(self) {
+        if matches!(
+            self.id & OUTPUT_REVISION_MASK,
+            OUTPUT_REVISION_3_PACKED
+                | OUTPUT_REVISION_4_PACKED
+                | OUTPUT_REVISION_5_PACKED
+                | OUTPUT_REVISION_6_PACKED
+                | OUTPUT_REVISION_7_PACKED
+        ) && profile(self.id) == Some(self)
+        {
+            crate::ir::X86_PACKED_IR_SCHEMA_VERSION
+        } else if fileset_ldg_overlay(self.id) && profile(self.id) == Some(self) {
             AARCH64_PE_GAPS_IR_SCHEMA_VERSION
         } else {
             self.ir_schema
@@ -1408,6 +1461,42 @@ impl SemanticProfile {
 
     pub(crate) const fn has_outputs_026(&self) -> bool {
         self.passes.contains(PassSet::OUTPUTS_026)
+    }
+
+    pub(crate) const fn output_revision(&self) -> u8 {
+        match self.id & OUTPUT_REVISION_MASK {
+            OUTPUT_REVISION_3_PACKED => 3,
+            OUTPUT_REVISION_4_PACKED => 4,
+            OUTPUT_REVISION_5_PACKED => 5,
+            OUTPUT_REVISION_6_PACKED => 6,
+            OUTPUT_REVISION_7_PACKED => 7,
+            revision => (revision >> 7) as u8,
+        }
+    }
+
+    /// Selected only for x86-64 graphs. Keep older pins byte-for-byte replayable.
+    pub(crate) const fn has_revision_3(&self) -> bool {
+        self.output_revision() >= 3
+    }
+
+    pub(crate) const fn has_revision_4(&self) -> bool {
+        self.output_revision() >= 4
+    }
+
+    pub(crate) const fn has_revision_5(&self) -> bool {
+        self.output_revision() >= 5
+    }
+
+    pub(crate) const fn has_revision_7(&self) -> bool {
+        self.output_revision() >= 7
+    }
+
+    pub(crate) const fn has_revision_6(&self) -> bool {
+        self.output_revision() >= 6
+    }
+
+    pub(crate) const fn has_revision_1(&self) -> bool {
+        self.id & OUTPUT_REVISION_MASK >= OUTPUT_REVISION_1
     }
 
     pub(crate) const fn has_shown_stores(&self) -> bool {
@@ -2390,9 +2479,10 @@ fn twins(combination: usize) -> &'static [SemanticProfile; TWIN_ROWS] {
 /// Validate the fixed part of an id without interning a lazy profile.
 /// Every combination of lazy offsets is valid on every admitted row.
 fn twin_indices(id: ProfileId) -> Option<(usize, usize)> {
-    let base = id & !TWIN_OFFSETS;
+    let base = id & !(TWIN_OFFSETS | OUTPUT_REVISION_MASK);
     let flags = id & TABLE_OFFSETS;
     if !is_twin_row(base)
+        || !valid_revision(id)
         || id & !(TWIN_OFFSETS | 0xfff) != 0
         || (flags & SYSTEM_PROFILE_OFFSET != 0 && base > AARCH64_AES_DISPATCH_PROFILE)
         || (flags & AARCH64_SIGNED_ADD_PROFILE_OFFSET != 0 && base == X86_VEX_EXTRACT_PROFILE)
@@ -2421,7 +2511,7 @@ fn twin_slot(id: ProfileId) -> Option<&'static SemanticProfile> {
     }
     let (combination, index) = twin_indices(id)?;
     let row = &twins(combination)[index];
-    let twin = match id & LAZY_OFFSETS {
+    let twin = match id & (LAZY_OFFSETS | OUTPUT_REVISION_MASK) {
         0 => row,
         lazy => lazy_twin(row, lazy),
     };
@@ -2437,7 +2527,8 @@ fn lazy_twin(row: &'static SemanticProfile, lazy: ProfileId) -> &'static Semanti
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static MADE: OnceLock<Mutex<HashMap<ProfileId, &'static SemanticProfile>>> = OnceLock::new();
-    debug_assert!(lazy != 0 && lazy & !LAZY_OFFSETS == 0 && row.id & LAZY_OFFSETS == 0);
+    let fields = LAZY_OFFSETS | OUTPUT_REVISION_MASK;
+    debug_assert!(lazy != 0 && lazy & !fields == 0 && row.id & fields == 0);
     let id = row.id | lazy;
     // A function asks for some twenty twins as its profile is put together:
     // each thread remembers the ones it was given, and takes the lock only
@@ -2819,8 +2910,8 @@ fn with_offsets(
 /// The id with every twin offset removed: the native row whose lift and
 /// passes decide which features a profile has.
 pub(crate) const fn base_profile_id(id: ProfileId) -> ProfileId {
-    let base = id & !TWIN_OFFSETS;
-    if id <= (TWIN_OFFSETS | 0xfff) && is_twin_row(base) {
+    let base = id & !(TWIN_OFFSETS | OUTPUT_REVISION_MASK);
+    if id <= (TWIN_OFFSETS | 0xfff) && is_twin_row(base) && valid_revision(id) {
         base
     } else {
         id
@@ -4087,6 +4178,48 @@ pub(crate) fn with_slot_calls_for_graph(
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
     static CURRENT: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
+    CURRENT.get_or_init(|| with_offsets(outputs_026(), OUTPUT_REVISION_7, 0))
+}
+
+/// Before image-backed targets, catch type spellings and imported scalar widths.
+pub(crate) fn revision_6() -> &'static SemanticProfile {
+    static PRIOR: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
+    PRIOR.get_or_init(|| with_offsets(outputs_026(), OUTPUT_REVISION_6, 0))
+}
+
+/// Before FH4 selection and computed call source evidence.
+pub(crate) fn revision_5() -> &'static SemanticProfile {
+    static PRIOR: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
+    PRIOR.get_or_init(|| with_offsets(outputs_026(), OUTPUT_REVISION_5, 0))
+}
+
+/// Before PE indirect target paths, memory witnesses and exception selection.
+pub(crate) fn revision_4() -> &'static SemanticProfile {
+    static PRIOR: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
+    PRIOR.get_or_init(|| with_offsets(outputs_026(), OUTPUT_REVISION_4, 0))
+}
+
+/// Before PE call-result joins and instruction-specific exception evidence.
+pub(crate) fn revision_3() -> &'static SemanticProfile {
+    static PRIOR: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
+    PRIOR.get_or_init(|| with_offsets(outputs_026(), OUTPUT_REVISION_3, 0))
+}
+
+/// The dispatcher before length-delimited literals and the x64 control-flow pass.
+pub(crate) fn revision_2() -> &'static SemanticProfile {
+    static PRIOR: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
+    PRIOR.get_or_init(|| with_offsets(outputs_026(), OUTPUT_REVISION_2, 0))
+}
+
+/// Preserved for plans produced before the vector arithmetic layer.
+pub(crate) fn revision_1() -> &'static SemanticProfile {
+    static PRIOR: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
+    PRIOR.get_or_init(|| with_offsets(outputs_026(), OUTPUT_REVISION_1, 0))
+}
+
+/// The dispatcher frozen in 0.2.6. Old sweeps still ask for this request.
+pub(crate) fn outputs_026() -> &'static SemanticProfile {
+    static CURRENT: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
     // Only v200 fileset sweep keys request bit 109. Targeted requests keep
     // their text and profile IDs.
     CURRENT.get_or_init(|| {
@@ -4651,7 +4784,7 @@ pub(crate) fn before_outputs_025() -> &'static SemanticProfile {
 /// The dispatcher before bit 89, the one 0.2.5 served.
 #[cfg(test)]
 pub(crate) fn before_outputs_026() -> &'static SemanticProfile {
-    without_outputs_026(current())
+    without_outputs_026(outputs_026())
 }
 
 /// The twin of a native profile with the outputs of 0.2.5 (bit 60); any other
@@ -4696,6 +4829,14 @@ pub(crate) fn with_outputs_025(prior: &SemanticProfile) -> SemanticProfile {
     let mut fresh = *prior;
     fresh.id |= OUTPUTS_025_PROFILE_OFFSET;
     fresh.passes = fresh.passes.union(OUTPUTS_025_PASSES);
+    fresh
+}
+
+#[cfg(test)]
+pub(crate) fn with_revised_arm_outputs(prior: &SemanticProfile) -> SemanticProfile {
+    let mut fresh = with_outputs_025(prior);
+    fresh.id |= OUTPUT_REVISION_1 | ITANIUM_NAMES_PROFILE_OFFSET;
+    fresh.passes = fresh.passes.union(PassSet::ITANIUM_NAMES);
     fresh
 }
 
@@ -5935,11 +6076,89 @@ pub(crate) fn for_graph_with_callees(
     })
 }
 
+/// Apply the output revision after the release dispatcher has selected
+/// its base row. Extra passes are selected here so stored 0.2.6 graph
+/// requests stay on the same profiles they originally selected.
+fn revised_for_graph(
+    requested: &'static SemanticProfile,
+    selected: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+    callees: Option<&dyn super::calls::CalleeSource>,
+) -> &'static SemanticProfile {
+    // Reuse the preceding artifact for unaffected graphs. The request and the
+    // selected function profile are separate cache keys.
+    let revised_elf = requested.output_revision() >= 2
+        && graph.architecture == "aarch64"
+        && graph.format == "elf"
+        && (graph
+            .warnings
+            .iter()
+            .any(|w| w.starts_with(crate::analysis::FUNCTION_END_WARNING_PREFIX))
+            || crate::ir::graph_may_have_aarch64_float_return(graph)
+            // Landing pad routines inherit the owner's output profile. Even
+            // an integer-only owner can have a pad containing a boundary
+            // call, a packed operation or a separate return.
+            || selected.has_unwind_parts()
+                && selected.has_outputs_025_later()
+                && callees.is_some_and(|source| {
+                    super::unwind_parts::entry_at_start(graph, selected, source)
+                        .is_some_and(|row| row.exceptions.as_ref().is_some_and(|e| !e.pads.is_empty()))
+                }));
+    let mut extra = if requested.has_revision_3() && graph.architecture == "x86_64" {
+        let packed = crate::ir::graph_has_x86_packed_lanes(graph);
+        match (requested.has_revision_4() && graph.format == "pe", packed) {
+            (true, true) if requested.has_revision_7() => OUTPUT_REVISION_7_PACKED,
+            (true, true) if requested.has_revision_6() => OUTPUT_REVISION_6_PACKED,
+            (true, false) if requested.has_revision_7() => OUTPUT_REVISION_7,
+            (true, false) if requested.has_revision_6() => OUTPUT_REVISION_6,
+            (true, true) if requested.has_revision_5() => OUTPUT_REVISION_5_PACKED,
+            (true, false) if requested.has_revision_5() => OUTPUT_REVISION_5,
+            (true, true) => OUTPUT_REVISION_4_PACKED,
+            (true, false) => OUTPUT_REVISION_4,
+            (false, true) => OUTPUT_REVISION_3_PACKED,
+            (false, false) => OUTPUT_REVISION_3,
+        }
+    } else if requested.output_revision() >= 2
+        && (revised_elf || crate::ir::graph_has_aarch64_lane_arithmetic(graph))
+    {
+        OUTPUT_REVISION_2
+    } else {
+        OUTPUT_REVISION_1
+    };
+    // These notes refer to calls that survived printing. Select the call-site
+    // schema for new PE sweeps too, even when the plan's base row predates it.
+    if matches!(
+        extra,
+        OUTPUT_REVISION_6 | OUTPUT_REVISION_6_PACKED | OUTPUT_REVISION_7 | OUTPUT_REVISION_7_PACKED
+    ) {
+        extra |= CALL_SITE_PROFILE_OFFSET;
+    }
+    if requested.has_itanium_names()
+        && !(graph.format == "elf" && graph.architecture == "x86_64")
+        && selected.has_inferred_types()
+        && super::itanium_names::printed_for(&graph.format, &graph.architecture)
+    {
+        extra |= ITANIUM_NAMES_PROFILE_OFFSET;
+    }
+    if requested.has_scalar_floats()
+        && !selected.has_scalar_floats()
+        && super::emit_text::scalar_float::branch_candidate(graph)
+    {
+        extra |= SCALAR_FLOATS_PROFILE_OFFSET;
+    }
+    with_offsets(selected, extra, 0)
+}
+
 fn select_with_callees(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.has_revision_1() {
+        let prior = with_offsets(requested, 0, OUTPUT_REVISION_MASK);
+        let selected = for_graph_with_callees(prior, graph, callees);
+        return revised_for_graph(requested, selected, graph, Some(callees));
+    }
     if requested.id & OUTPUTS_026_PROFILE_OFFSET != 0 {
         let base = for_graph_with_callees(without_outputs_026(requested), graph, callees);
         return with_outputs_026_for_graph(base, graph);
@@ -6245,7 +6464,11 @@ pub(crate) fn ordinary_with_layers(profile_: &'static SemanticProfile) -> &'stat
             None => return profile_,
         }
     };
-    with_offsets(ordinary, profile_.id & TWIN_OFFSETS, 0)
+    with_offsets(
+        ordinary,
+        profile_.id & (TWIN_OFFSETS | OUTPUT_REVISION_MASK),
+        0,
+    )
 }
 
 pub(crate) fn graph_has_macho_cleanup(graph: &crate::analysis::FunctionGraph) -> bool {
@@ -6340,6 +6563,11 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.has_revision_1() {
+        let prior = with_offsets(requested, 0, OUTPUT_REVISION_MASK);
+        let selected = for_graph(prior, graph);
+        return revised_for_graph(requested, selected, graph, None);
+    }
     if requested.id & OUTPUTS_026_PROFILE_OFFSET != 0 {
         let base = for_graph(without_outputs_026(requested), graph);
         return with_outputs_026_for_graph(base, graph);
@@ -7199,16 +7427,16 @@ mod tests {
         assert_eq!(OUTPUTS_026_PROFILE_OFFSET, 1 << 89);
         assert_eq!(PassSet::OUTPUTS_026, PassSet(1 << 91));
         let prior = before_outputs_026();
-        assert_outputs_026_layer(prior, current());
+        assert_outputs_026_layer(prior, outputs_026());
         assert_eq!(profile(prior.id), Some(prior));
-        assert_eq!(profile(current().id), Some(current()));
+        assert_eq!(profile(outputs_026().id), Some(outputs_026()));
         // The layer asks the callee source nothing it did not answer before,
         // and a callee is read with the layer, as the run that prints it is.
         assert_eq!(
-            super::super::callees::source_digest_for_profile(current().id),
+            super::super::callees::source_digest_for_profile(outputs_026().id),
             super::super::callees::source_digest_for_profile(prior.id)
         );
-        assert!(callee_reader(current()).has_outputs_026());
+        assert!(callee_reader(outputs_026()).has_outputs_026());
         for (format, architecture, taken) in [
             ("pe", "i386", false),
             ("elf", "i386", false),
@@ -7224,7 +7452,7 @@ mod tests {
             let body = graph(format, architecture, 0x8000, &[(&words[..], &[])]);
             let at = format!("{format} {architecture}");
             let old = for_graph(prior, &body);
-            let chosen = for_graph(current(), &body);
+            let chosen = for_graph(outputs_026(), &body);
             if taken {
                 assert_outputs_026_layer(old, chosen);
             } else {
@@ -7236,10 +7464,10 @@ mod tests {
             assert_eq!(for_graph(chosen, &body), chosen, "{at}");
             assert_eq!(for_graph(old, &body), old, "{at}");
             let with_callees = |request| for_graph_with_callees(request, &body, &NoCallees);
-            assert_eq!(with_callees(current()), chosen, "{at}");
+            assert_eq!(with_callees(outputs_026()), chosen, "{at}");
             assert_eq!(with_callees(prior), old, "{at}");
             // It stands on the 0.2.5 outputs only.
-            let without = with_offsets(current(), 0, OUTPUTS_025_PROFILE_OFFSET);
+            let without = with_offsets(outputs_026(), 0, OUTPUTS_025_PROFILE_OFFSET);
             assert!(!for_graph(without, &body).has_outputs_026(), "{at}");
         }
     }
@@ -8239,7 +8467,10 @@ mod tests {
         let outputs = before_outputs_025().id;
         assert_eq!(outputs, returned | (1 << 99));
         assert_eq!(before_outputs_026().id, outputs | (1 << 60));
-        assert_eq!(current().id, outputs | (1 << 60) | (1 << 89));
+        assert_eq!(outputs_026().id, outputs | (1 << 60) | (1 << 89));
+        assert_eq!(revision_1().id, outputs_026().id | OUTPUT_REVISION_1);
+        assert_eq!(revision_2().id, outputs_026().id | OUTPUT_REVISION_2);
+        assert_eq!(current().id, outputs_026().id | OUTPUT_REVISION_7);
         assert_eq!(profile(outputs), Some(before_outputs_025()));
         assert_eq!(profile(forwarded), Some(before_forwarded_pointers()));
         assert_eq!(profile(forwarded | 1 << 88), None);
@@ -9191,7 +9422,7 @@ mod tests {
         );
         assert_explicit_return_layer(before_explicit_returns(), before_outputs_025(), true);
         assert_outputs_025_layer(before_outputs_025(), before_outputs_026());
-        assert_outputs_026_layer(before_outputs_026(), current());
+        assert_outputs_026_layer(before_outputs_026(), outputs_026());
         assert!(before_itanium_names().has_qualified_abi_header());
         assert!(before_itanium_names().has_objc_arc_contracts());
         assert!(before_itanium_names().has_terminal_noreturn_abi());
@@ -11744,7 +11975,10 @@ mod tests {
         let latest = before_outputs_026();
         assert_eq!(latest.id, outputs.id | OUTPUTS_025_PROFILE_OFFSET);
         assert_eq!(profile(latest.id), Some(latest));
-        assert_eq!(current().id, latest.id | OUTPUTS_026_PROFILE_OFFSET);
+        assert_eq!(outputs_026().id, latest.id | OUTPUTS_026_PROFILE_OFFSET);
+        assert_eq!(revision_1().id, outputs_026().id | OUTPUT_REVISION_1);
+        assert_eq!(revision_2().id, outputs_026().id | OUTPUT_REVISION_2);
+        assert_eq!(current().id, outputs_026().id | OUTPUT_REVISION_7);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             words.passes,
@@ -11999,7 +12233,7 @@ mod tests {
         let latest = before_outputs_026();
         assert_outputs_025_layer(outputs, latest);
         assert_eq!(latest.passes, outputs.passes.union(OUTPUTS_025_PASSES));
-        assert_outputs_026_layer(latest, current());
+        assert_outputs_026_layer(latest, outputs_026());
         let only = with_string_slots(before_code_addresses());
         assert!(
             only.has_string_slots()

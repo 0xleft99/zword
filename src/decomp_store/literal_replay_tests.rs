@@ -5,6 +5,7 @@ use super::*;
 use crate::analysis::{FunctionGraph, InstructionDecoder, InstructionSet, RecordBytes};
 use crate::decompile::calls::CalleeSource;
 use crate::decompile::literals::{ImportPointer, LiteralSource, StringWindow};
+use crate::decompile::names::AddressName;
 use crate::decompile::pipeline;
 use iced_x86::FlowControl;
 
@@ -18,6 +19,7 @@ struct Table {
     symbols: bool,
     import: Option<ImportPointer>,
     constant: Option<u64>,
+    cf_string: bool,
 }
 
 impl Table {
@@ -37,6 +39,11 @@ impl CalleeSource for Table {
     fn constant_literals(&self) -> Option<&dyn LiteralSource> {
         Some(self)
     }
+
+    fn address_name(&self, address: u64) -> Option<AddressName> {
+        (self.cf_string && address == SLOT + 0x80)
+            .then(|| AddressName::CfString(b"window title".to_vec()))
+    }
 }
 
 impl LiteralSource for Table {
@@ -51,6 +58,10 @@ impl LiteralSource for Table {
 
     fn import_pointer(&self, slot: u64) -> Option<&ImportPointer> {
         self.import.as_ref().filter(|_| slot == SLOT)
+    }
+
+    fn cf_string_pointer(&self, slot: u64) -> Option<u64> {
+        (self.cf_string && slot == SLOT).then_some(SLOT + 0x80)
     }
 
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
@@ -135,11 +146,22 @@ fn reopen(graph: FunctionGraph, table: Table, shown: &str) -> Result<()> {
     assert!(printed.contains(shown), "{printed}");
     let bytes = log.encode(ENTRY)?;
     assert_eq!(old.encode(ENTRY)?[0], 4);
-    assert_eq!(bytes[0], 6);
+    assert_eq!(
+        bytes[0],
+        if graph.architecture == "x86_64" {
+            14
+        } else {
+            6
+        }
+    );
     let decode = |profile_id, format: &str| {
         CalleeLog::decode_for_profile(&bytes, ENTRY, profile_id, &graph.architecture, format)
     };
     assert_eq!(decode(output.profile.id, "macho")?, log);
+    if table.cf_string {
+        let earlier = profile::for_graph_with_callees(profile::outputs_026(), &graph, &table);
+        assert!(decode(earlier.id, "macho").is_err());
+    }
     let earlier =
         profile::for_graph_with_callees(profile::before_aarch64_call_arguments(), &graph, &table);
     assert!(decode(earlier.id, "macho").is_err());
@@ -316,6 +338,42 @@ fn a_folded_read_only_value_and_an_import_replay_without_their_image() -> Result
 }
 
 #[test]
+fn cf_string_slots_replay_without_their_image_on_both_macho_architectures() -> Result<()> {
+    let table = || Table {
+        cf_string: true,
+        ..Table::default()
+    };
+    let mut intel = crate::analysis::test_x64_graph(
+        &[0x48, 0x8b, 0x05, 0xf9, 0x1f, 0x00, 0x00, 0xc3],
+        ENTRY,
+        ENTRY,
+    );
+    intel.format = "macho".to_owned();
+    for graph in [arm64(&[PAGE, LOAD, RET]), intel] {
+        let (old, _, _) = recorded(&graph, &table(), profile::outputs_026())?;
+        assert!(!old.decompilation.text().contains("CFSTR("));
+        reopen(
+            graph,
+            table(),
+            "CFSTR(\"window title\") /* 0x403000 -> 0x403080, CFString pointer */",
+        )?;
+    }
+    // An interior pointer, a read through the object and a partial load
+    // must retain their original instructions.
+    for graph in [
+        arm64(&[PAGE, LOAD, 0x9100_2000, RET]),
+        arm64(&[PAGE, LOAD, 0xf940_0000, RET]),
+        arm64(&[PAGE, 0xb940_0020, RET]),
+    ] {
+        let (output, log, _) = recorded(&graph, &table(), profile::current())?;
+        let text = output.decompilation.text();
+        assert!(!text.contains("CFSTR("), "{text}");
+        log.encode(ENTRY)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_darwin_guard_replays_the_same_pruned_branch_and_origins() -> Result<()> {
     let graph = arm64(&[
         PAGE,
@@ -365,7 +423,8 @@ fn unchanged_profiles_and_empty_literal_answers_keep_their_pins() -> Result<()> 
         (&elf, &symbols, profile::before_ssa_provenance()),
         (&elf, &Table::default(), profile::current()),
         (&elf_x64, &Table::default(), profile::current()),
-        (&intel, &symbols, profile::current()),
+        (&intel, &symbols, profile::outputs_026()),
+        (&intel, &Table::default(), profile::current()),
     ] {
         let (output, log, old) = recorded(graph, table, requested)?;
         let legacy = old.encode(ENTRY)?;
@@ -409,6 +468,7 @@ fn named_load(
         if version == 7 {
             (1 << 60)
                 | (1 << 89)
+                | profile::OUTPUT_REVISION_3
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 96)
@@ -417,9 +477,22 @@ fn named_load(
                 | (1 << 107)
                 | (1 << 108)
         } else if graph.architecture == "x86_64" {
-            (1 << 60) | (1 << 89)
+            (1 << 60)
+                | (1 << 89)
+                | (if graph.format == "pe" {
+                    profile::OUTPUT_REVISION_7
+                } else {
+                    profile::OUTPUT_REVISION_3
+                })
+                | if graph.format == "macho" { 1 << 98 } else { 0 }
         } else {
             1 << 60
+                | profile::OUTPUT_REVISION_1
+                | if matches!(graph.format.as_str(), "elf" | "macho") {
+                    1 << 98
+                } else {
+                    0
+                }
         }
     );
     assert_eq!(status_log, new_log);

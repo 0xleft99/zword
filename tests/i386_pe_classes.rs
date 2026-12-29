@@ -96,6 +96,43 @@ fn tables(answer: &Value) -> Vec<(String, i64, Vec<String>)> {
         .collect()
 }
 
+#[test]
+fn pe32_runtime_entries_reopen_in_the_function_index_with_both_causes() {
+    let scratch = fixtures::Scratch::new("pe32-runtime-entries");
+    let store = scratch.0.join("store");
+    for relocate in [true, false] {
+        let mut image = pe32::msvc_rtti();
+        image.safe_seh(&[0x1010, 0x1068, 0x1078]);
+        let path = fixtures::write(&scratch.0, &image.finish(relocate));
+        let path = path.to_str().unwrap();
+        for n in [2, 5, 13, 2] {
+            let address = format!("{:#x}", pe32::function(n));
+            let answer = zword(&store, &["function-at", path, &address, "--detail", "full"]);
+            assert_eq!(answer["match"], "entry", "{answer}");
+            let entry = &answer["function"];
+            assert_eq!(entry["address"], address);
+            assert_eq!(entry["confidence"], "runtime_table");
+            assert!(entry["arm_mode"].is_null());
+            let evidence = entry["evidence"].as_array().unwrap();
+            assert_eq!(
+                evidence.iter().any(|e| e == "pe_msvc_vtable"),
+                n != 13,
+                "{answer}"
+            );
+            assert_eq!(
+                evidence.iter().any(|e| e == "pe_safe_seh"),
+                n != 5,
+                "{answer}"
+            );
+        }
+        let text = zword(&store, &["decompile", path, "0x401028"]);
+        assert!(
+            text["pseudocode"].as_str().is_some_and(|s| !s.is_empty()),
+            "{text}"
+        );
+    }
+}
+
 const CLASSES: [&str; 14] = [
     "Animal",
     "Base",

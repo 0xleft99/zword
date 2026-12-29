@@ -867,10 +867,14 @@ ZW_SCALAR_SSE(zw_addss, add, float, 32)
 ZW_SCALAR_SSE(zw_subss, subtract, float, 32)
 ZW_SCALAR_SSE(zw_mulss, multiply, float, 32)
 ZW_SCALAR_SSE(zw_divss, divide, float, 32)
+ZW_SCALAR_SSE(zw_minss, minimum, float, 32)
+ZW_SCALAR_SSE(zw_maxss, maximum, float, 32)
 ZW_SCALAR_SSE(zw_addsd, add, double, 64)
 ZW_SCALAR_SSE(zw_subsd, subtract, double, 64)
 ZW_SCALAR_SSE(zw_mulsd, multiply, double, 64)
 ZW_SCALAR_SSE(zw_divsd, divide, double, 64)
+ZW_SCALAR_SSE(zw_minsd, minimum, double, 64)
+ZW_SCALAR_SSE(zw_maxsd, maximum, double, 64)
 #undef ZW_SCALAR_SSE
 #endif
 

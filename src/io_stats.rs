@@ -5,7 +5,9 @@
 //! wall time spent in each kind since the previous flush. With the variable
 //! unset every probe is one relaxed atomic load.
 
+#[cfg(any(feature = "native", feature = "dex"))]
 use std::fs::OpenOptions;
+#[cfg(any(feature = "native", feature = "dex"))]
 use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +59,7 @@ const OPS: [(Op, &str); 14] = [
     (Op::StoreOrigin, "store_origin"),
 ];
 
+#[cfg(any(feature = "native", feature = "dex"))]
 /// Analysis events counted without timing.
 #[derive(Clone, Copy)]
 pub(crate) enum Event {
@@ -82,6 +85,7 @@ pub(crate) enum Event {
     GraphDecode,
 }
 
+#[cfg(any(feature = "native", feature = "dex"))]
 const EVENTS: [(Event, &str); 9] = [
     (Event::SummaryHit, "summary_hit"),
     (Event::SummaryMiss, "summary_miss"),
@@ -94,8 +98,10 @@ const EVENTS: [(Event, &str); 9] = [
     (Event::GraphDecode, "graph_decode"),
 ];
 
+#[cfg(any(feature = "native", feature = "dex"))]
 static EVENT_COUNTS: [AtomicU64; EVENTS.len()] = [const { AtomicU64::new(0) }; EVENTS.len()];
 
+#[cfg(feature = "native")]
 /// What this thread counted, whether the counters are enabled or not: tests
 /// run in one process, so its totals are not one test's.
 #[cfg(test)]
@@ -119,6 +125,7 @@ pub(crate) mod counted {
     }
 }
 
+#[cfg(feature = "native")]
 /// Count one analysis event when enabled.
 #[inline]
 pub(crate) fn count(event: Event) {
@@ -142,7 +149,7 @@ fn target() -> Option<&'static std::path::PathBuf> {
 /// Run one storage operation and, when enabled, count and time it.
 #[inline]
 pub(crate) fn timed<T>(op: Op, work: impl FnOnce() -> T) -> T {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "native"))]
     counted::OPS_HERE.with_borrow_mut(|counts| counts[op as usize] += 1);
     if target().is_none() {
         return work();
@@ -155,6 +162,7 @@ pub(crate) fn timed<T>(op: Op, work: impl FnOnce() -> T) -> T {
     result
 }
 
+#[cfg(any(feature = "native", feature = "dex"))]
 /// Append the counters gathered since the last flush and reset them.
 pub(crate) fn flush(label: &str, units: usize) {
     let Some(path) = target() else {

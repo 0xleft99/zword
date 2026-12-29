@@ -131,6 +131,51 @@ impl DyldInput {
 }
 
 #[derive(Args)]
+struct PackageInput {
+    /// Import a local file into the selected store.
+    #[arg(
+        long,
+        required_unless_present = "binary_id",
+        conflicts_with = "binary_id"
+    )]
+    path: Option<PathBuf>,
+    /// Use an existing snapshot by SHA-256.
+    #[arg(long)]
+    binary_id: Option<String>,
+    #[arg(long, default_value = ".zword")]
+    store: PathBuf,
+}
+
+impl PackageInput {
+    fn id(&self, max_bytes: u64) -> Result<String> {
+        match (&self.path, &self.binary_id) {
+            (Some(path), None) => Ok(store::snapshot_input(
+                path,
+                &self.store,
+                max_bytes.min(store::default_max_input_bytes()),
+            )?
+            .binary_id),
+            (None, Some(id)) => Ok(id.to_ascii_lowercase()),
+            _ => anyhow::bail!("provide exactly one of --path or --binary-id"),
+        }
+    }
+}
+
+#[derive(Args)]
+struct AndroidPageInput {
+    #[command(flatten)]
+    source: PackageInput,
+    /// Verify that this ZIP member origin belongs to the input snapshot.
+    #[arg(long)]
+    origin_id: Option<String>,
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// Maximum number of rows, 1 to 64.
+    #[arg(long)]
+    limit: Option<usize>,
+}
+
+#[derive(Args)]
 struct CilMethodInput {
     binary_id: String,
     /// MethodDef token in hexadecimal.
@@ -162,6 +207,9 @@ struct DexMethodInput {
 
 #[derive(Args)]
 struct DexDecompilationPageInput {
+    /// Read catch target pages, starting at exception_region.target_pages.first_page.
+    #[arg(long)]
+    handler_pages: bool,
     #[command(flatten)]
     method: DexMethodInput,
     artifact_id: String,
@@ -186,6 +234,9 @@ struct JvmPseudocodePageInput {
     artifact_id: String,
     #[arg(long, default_value_t = 0)]
     offset: usize,
+    /// Page the pinned exception table at this ordinal, in catch order.
+    #[arg(long, conflicts_with = "offset")]
+    handler_offset: Option<usize>,
     #[arg(long, default_value_t = 32)]
     limit: usize,
 }
@@ -227,27 +278,25 @@ struct BytecodeSweepInput {
 struct WasmSweepRunInput {
     #[command(flatten)]
     sweep: BytecodeSweepInput,
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 8, conflicts_with = "all")]
     max_functions: usize,
+    #[command(flatten)]
+    options: BytecodeRunOptions,
 }
 
 #[derive(Args)]
-struct MethodSweepRunInput {
+struct FullMethodSweepInput {
     #[command(flatten)]
     sweep: BytecodeSweepInput,
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 8, conflicts_with = "all")]
     max_methods: usize,
+    #[command(flatten)]
+    options: BytecodeRunOptions,
 }
 
 #[derive(Args)]
-struct DexSweepRunInput {
-    #[command(flatten)]
-    slice: MethodSweepRunInput,
-    #[arg(
-        long,
-        conflicts_with = "max_methods",
-        help = "Run until no unclaimed methods remain"
-    )]
+struct BytecodeRunOptions {
+    #[arg(long, help = "Process all available rows in bounded batches")]
     all: bool,
     #[arg(
         long,
@@ -1134,12 +1183,39 @@ enum Command {
     CilReadDecompilation(CilDecompilationPageInput),
     /// Prepare a shared sweep of all MethodDef entries in a managed PE.
     CilSweepPrepare(BytecodeSweepPrepareInput),
-    /// Decompile a bounded slice of managed methods and publish the results.
-    CilSweepRun(MethodSweepRunInput),
+    /// Decompile a slice or all available methods of a managed assembly.
+    CilSweepRun(FullMethodSweepInput),
     /// Read durable progress for a managed assembly sweep.
     CilSweepProgress(BytecodeSweepInput),
     /// Page MethodDef tokens and their pinned pseudocode IDs.
     CilSweepPage(BytecodeSweepPageInput),
+    /// Find an exact method name in a DEX or the root DEX members of an APK.
+    DexFind {
+        name: String,
+        /// Import and search a local DEX or APK.
+        #[arg(
+            long,
+            required_unless_present = "binary_id",
+            conflicts_with = "binary_id"
+        )]
+        path: Option<PathBuf>,
+        /// Search a verified snapshot instead of importing a file.
+        #[arg(long)]
+        binary_id: Option<String>,
+        /// Restrict to one declaring class, such as Lpackage/Class;.
+        #[arg(long)]
+        class_descriptor: Option<String>,
+        #[arg(long, default_value = ".zword")]
+        store: PathBuf,
+        /// Start of a match page within the current member window.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Continue APK traversal after consuming all pages in the last window.
+        #[arg(long)]
+        member_offset: Option<usize>,
+        #[arg(long, default_value_t = 16)]
+        limit: usize,
+    },
     /// Page the methods defined in one class of an imported DEX.
     DexClassMethods {
         binary_id: String,
@@ -1200,6 +1276,106 @@ enum Command {
     DexDecompile(DexMethodInput),
     /// Read verified pseudocode from a pinned Dalvik decompilation.
     DexReadDecompilation(DexDecompilationPageInput),
+    /// Inspect IPA or zipped Apple bundles and every Universal Mach-O slice.
+    AppleAnalyze {
+        #[command(flatten)]
+        source: PackageInput,
+        /// Stream inventory, all images, dependencies and native sweeps as JSON lines.
+        #[arg(long, conflicts_with_all=["offset","limit","link_offset","link_limit","max_functions"])]
+        all: bool,
+        /// In --all mode, report runtime metadata and dependencies without running native sweeps.
+        #[arg(long, requires="all",conflicts_with_all=["workers","candidate_deadline_ms"])]
+        metadata_only: bool,
+        /// Native workers per sweep in --all mode.
+        #[arg(long, requires = "all", default_value_t = 1)]
+        workers: usize,
+        /// Per-candidate deadline for full native sweeps, in milliseconds.
+        #[arg(long, requires="all",value_parser=clap::value_parser!(u64).range(1..))]
+        candidate_deadline_ms: Option<u64>,
+        /// Combined bytes of admitted Info.plist and executable members.
+        #[arg(long,default_value_t=store::apple_bundle::DEFAULT_EXPANDED_BYTES)]
+        max_expanded_bytes: u64,
+        /// Image index in ZIP and Universal table order.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Images to inspect, 1 to 8.
+        #[arg(long, default_value_t = 4)]
+        limit: usize,
+        /// Library offset in each image of this window.
+        #[arg(long, default_value_t = 0)]
+        link_offset: usize,
+        /// Libraries per image, 1 to 32.
+        #[arg(long, default_value_t = 8)]
+        link_limit: usize,
+        /// Also prepare native plans and visit 0 to 32 functions across this window.
+        #[arg(long)]
+        max_functions: Option<usize>,
+    },
+    /// Find and decompile DEX in standard unencrypted APK, ZIP, gzip and zlib containers.
+    ApkUnpack {
+        #[command(flatten)]
+        source: PackageInput,
+        /// Maximum number of container layers, including the outer APK.
+        #[arg(long, default_value_t = store::android_apk::unpack::DEFAULT_DEPTH)]
+        max_depth: usize,
+        /// Cumulative byte limit for ZIP entries and inflated streams.
+        #[arg(long, default_value_t = store::android_apk::DEFAULT_EXPANDED_BYTES)]
+        max_expanded_bytes: u64,
+        /// Workers per DEX sweep, 1 to 16.
+        #[arg(long, default_value_t = 1)]
+        workers: usize,
+    },
+    /// Analyze a bounded APK window, or stream all selected members and sweep results.
+    ApkAnalyze {
+        #[command(flatten)]
+        source: PackageInput,
+        /// Run all admitted sweeps. Stream JSON lines for inventory, members, JNI and summary.
+        #[arg(long, conflicts_with_all = ["offset", "limit", "max_methods", "max_functions", "jni_offset", "jni_limit"])]
+        all: bool,
+        /// Workers for each sweep in --all mode, 1 to 16.
+        #[arg(long, requires = "all", default_value_t = 1)]
+        workers: usize,
+        /// Native per-candidate deadline in --all mode, in milliseconds (default 120000).
+        #[arg(long, requires = "all", value_parser = clap::value_parser!(u64).range(1..))]
+        candidate_deadline_ms: Option<u64>,
+        /// Total selected member bytes in --all mode. Each admitted ZIP index counts once.
+        #[arg(long, requires = "all", default_value_t = store::android_apk::DEFAULT_EXPANDED_BYTES)]
+        max_expanded_bytes: u64,
+        /// Offset among manifest, table, DEX and library entries, in ZIP order.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// At most 16 selected members per window.
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+        /// DEX methods to process across this window, 0 to 32.
+        #[arg(long, default_value_t = 16)]
+        max_methods: usize,
+        /// Native functions to process across this window, 0 to 32.
+        #[arg(long, default_value_t = 8)]
+        max_functions: usize,
+        /// Offset among native declarations in this same member window.
+        #[arg(long, default_value_t = 0)]
+        jni_offset: usize,
+        /// Selected native declarations, 0 to 16.
+        #[arg(long, default_value_t = 12)]
+        jni_limit: usize,
+    },
+    /// Page an Android binary XML document, including a compiled AndroidManifest.xml.
+    AndroidXml(AndroidPageInput),
+    /// Index or read a compiled Android resource table (resources.arsc).
+    AndroidResources {
+        #[command(flatten)]
+        input: AndroidPageInput,
+        /// Open this saved resource table without its original snapshot.
+        #[arg(long)]
+        resource_id: Option<String>,
+        /// Return the resource pin and totals without rows.
+        #[arg(long, conflicts_with = "numeric_id")]
+        summary_only: bool,
+        /// Look up a hexadecimal resource ID and its configurations.
+        #[arg(long, value_parser = parse_address)]
+        numeric_id: Option<u64>,
+    },
     /// Match a DEX native declaration to a named ELF export in the same APK.
     AndroidJniBinding {
         /// SHA-256 of the imported APK.
@@ -1210,7 +1386,7 @@ enum Command {
         elf_member_index: usize,
         /// Class definition index within the selected DEX.
         class_index: usize,
-        /// Global method index within the selected DEX.
+        /// Local method ID for the selected DEX class.
         method_index: u32,
         #[arg(long, default_value = ".zword")]
         store: PathBuf,
@@ -1232,7 +1408,7 @@ enum Command {
     /// Prepare a shared sweep of all methods defined in a DEX.
     DexSweepPrepare(BytecodeSweepPrepareInput),
     /// Decompile a bounded slice or run a full DEX sweep and publish the results.
-    DexSweepRun(DexSweepRunInput),
+    DexSweepRun(FullMethodSweepInput),
     /// Read durable progress for a DEX sweep.
     DexSweepProgress(BytecodeSweepInput),
     /// Page DEX method selectors and pinned pseudocode IDs.
@@ -1247,6 +1423,9 @@ enum Command {
         offset: usize,
         #[arg(long, default_value_t = 32)]
         limit: usize,
+        /// Page switch cases starting at this ordinal. Use --offset for the switch bytecode PC.
+        #[arg(long)]
+        case_offset: Option<usize>,
     },
     /// Decompile one JVM method and save the result by digest.
     JvmDecompile(JvmPseudocodeInput),
@@ -1254,8 +1433,8 @@ enum Command {
     JvmReadDecompilation(JvmPseudocodePageInput),
     /// Prepare a resumable sweep of the methods in a JVM class or archive.
     JvmSweepPrepare(BytecodeSweepPrepareInput),
-    /// Run one bounded slice of a JVM sweep.
-    JvmSweepRun(MethodSweepRunInput),
+    /// Run one slice of a JVM sweep, or all available methods with --all.
+    JvmSweepRun(FullMethodSweepInput),
     /// Read saved JVM sweep progress.
     JvmSweepProgress(BytecodeSweepInput),
     /// Page JVM sweep method results and artifact pins.
@@ -1298,7 +1477,7 @@ enum Command {
     WasmReadDecompilation(WasmPseudocodePageInput),
     /// Prepare a resumable pseudocode sweep of a core WebAssembly module.
     WasmSweepPrepare(BytecodeSweepPrepareInput),
-    /// Process a bounded slice of a prepared WebAssembly sweep.
+    /// Process a slice or all available bodies of a prepared WebAssembly sweep.
     WasmSweepRun(WasmSweepRunInput),
     /// Read durable WebAssembly sweep progress and coverage counts.
     WasmSweepProgress(BytecodeSweepInput),
@@ -2026,6 +2205,17 @@ enum Command {
         /// Return source bytes per line and a control address for conditional lines.
         #[arg(long)]
         evidence: bool,
+        /// Show proven scalar SSE arithmetic as operators and verified read-only
+        /// constants as values. Assumes the default floating-point environment.
+        #[arg(long, conflicts_with = "emit_c")]
+        readable_floats: bool,
+        /// DOS only. Interpret observed input words under this calling convention.
+        #[arg(
+            long = "abi",
+            value_name = "none|cdecl|pascal|watcom",
+            conflicts_with = "emit_c"
+        )]
+        dos_abi: Option<zword::dos::Abi>,
         /// Treat an address as a function start without building the index.
         #[arg(long)]
         assume_entry: bool,
@@ -3059,6 +3249,27 @@ fn persisted_native_store(command: &mut Command) -> Option<&mut PathBuf> {
     }
 }
 
+fn print_bytecode_sweep<P: serde::Serialize>(
+    progress: &impl serde::Serialize,
+    result_pages: bool,
+    visit: impl FnOnce(&mut dyn FnMut(P) -> Result<()>) -> Result<()>,
+) -> Result<()> {
+    use std::io::{BufWriter, Write};
+
+    let mut output = BufWriter::new(std::io::stdout().lock());
+    serde_json::to_writer(&mut output, progress)?;
+    output.write_all(b"\n")?;
+    if result_pages {
+        visit(&mut |page| {
+            serde_json::to_writer(&mut output, &page)?;
+            output.write_all(b"\n")?;
+            Ok(())
+        })?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
 fn run(command: Command) -> Result<()> {
     match command {
         Command::Firmware(command) => zword::raw_firmware_cli::run(command)?,
@@ -3086,7 +3297,7 @@ fn run(command: Command) -> Result<()> {
             pe_detail,
         }) => {
             let mut info = artifact::inspect_page(&path, offset, limit)?;
-            let is_dex = info.kind == artifact::ArtifactKind::Dex;
+            let byte_offsets = info.kind == artifact::ArtifactKind::Dex || info.android.is_some();
             let pe_header = info.pe_header.take();
             // A PE's PDB on the symbol path (ZWORD_SYMBOL_PATH) or beside
             // the input: located and matched, not loaded.
@@ -3116,7 +3327,7 @@ fn run(command: Command) -> Result<()> {
             // The same shape as MCP inspect_artifact: image segments paged
             // with offset and limit, addresses as hexadecimal strings.
             let segments = zword::mcp_json::page_segments(&mut result, offset, limit);
-            if !is_dex {
+            if !byte_offsets {
                 let clr = result
                     .as_object_mut()
                     .and_then(|object| object.remove("clr"));
@@ -3421,16 +3632,30 @@ fn run(command: Command) -> Result<()> {
             let progress = cil_sweep::prepare_with_snapshot(&store, &binary_id, &path)?;
             println!("{}", serde_json::to_string(&progress)?);
         }
-        Command::CilSweepRun(input) => {
+        Command::CilSweepRun(FullMethodSweepInput {
+            sweep,
+            max_methods,
+            options:
+                BytecodeRunOptions {
+                    all,
+                    workers,
+                    result_pages,
+                },
+        }) => {
             let BytecodeSweepInput {
                 binary: BytecodeSweepPrepareInput { binary_id, store },
                 sweep_id,
-            } = input.sweep;
-            let progress = cil_sweep::Runner::open(&store, &binary_id, &sweep_id)?
-                .run_with_snapshot(input.max_methods, || {
-                    store::open_snapshot(&store, &binary_id)
-                })?;
-            println!("{}", serde_json::to_string(&progress)?);
+            } = sweep;
+            let runner = cil_sweep::Runner::open(&store, &binary_id, &sweep_id)?;
+            let open = || store::open_snapshot(&store, &binary_id);
+            let progress = if all {
+                runner.run_to_completion(workers, open)?
+            } else {
+                runner.run_with_snapshot(max_methods, open)?
+            };
+            print_bytecode_sweep(&progress, result_pages, |visit| {
+                runner.visit_pages(cil_sweep::MAX_SWEEP_PAGE_ENTRIES, visit)
+            })?;
         }
         Command::CilSweepProgress(BytecodeSweepInput {
             binary: BytecodeSweepPrepareInput { binary_id, store },
@@ -3448,6 +3673,40 @@ fn run(command: Command) -> Result<()> {
                 cil_sweep::read_page(&store, &binary_id, &sweep_id, input.offset, input.limit)?;
             println!("{}", serde_json::to_string(&page)?);
         }
+        Command::DexFind {
+            name,
+            path,
+            binary_id,
+            class_descriptor,
+            store,
+            offset,
+            member_offset,
+            limit,
+        } => {
+            let query = store::dex_search::Query {
+                name: &name,
+                class_descriptor: class_descriptor.as_deref(),
+                offset,
+                member_offset,
+                limit,
+            };
+            query.validate()?;
+            let max_bytes = store::default_max_input_bytes();
+            let (id, path) = match (path, binary_id) {
+                (Some(source), None) => {
+                    let snapshot = store::snapshot_input(&source, &store, max_bytes)?;
+                    (snapshot.binary_id, snapshot.path)
+                }
+                (None, Some(id)) => {
+                    let id = id.to_ascii_lowercase();
+                    let path = store::open_snapshot(&store, &id)?;
+                    (id, path)
+                }
+                _ => anyhow::bail!("provide exactly one of --path or --binary-id"),
+            };
+            let result = query.search(&store, &id, &path, max_bytes, |_| {})?;
+            println!("{}", serde_json::to_string(&result)?);
+        }
         Command::DexClassMethods {
             binary_id,
             class_index,
@@ -3456,7 +3715,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
-            let dex = artifact::open_dex_bytes(&path)?;
+            let dex = dex::DexFile::open(&path)?;
             let result = dex::class_methods(&dex, class_index, offset, limit);
             println!("{}", serde_json::to_string(&result)?);
         }
@@ -3469,7 +3728,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
-            let dex = artifact::open_dex_bytes(&path)?;
+            let dex = dex::DexFile::open(&path)?;
             let result = dex::method_code(&dex, class_index, method_index, offset, limit);
             println!("{}", serde_json::to_string(&result)?);
         }
@@ -3482,7 +3741,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
-            let dex = artifact::open_dex_bytes(&path)?;
+            let dex = dex::DexFile::open(&path)?;
             let result = dex::method_instructions(&dex, class_index, method_index, offset, limit);
             println!("{}", serde_json::to_string(&result)?);
         }
@@ -3547,19 +3806,203 @@ fn run(command: Command) -> Result<()> {
                     store,
                 },
             artifact_id,
+            handler_pages,
             offset,
             limit,
         }) => {
-            let page = dex_pseudocode_store::page(
-                &store,
-                &binary_id,
-                class_index,
-                method_index,
-                &artifact_id,
+            if handler_pages {
+                let result = dex_pseudocode_store::handler_pages(
+                    &store,
+                    &binary_id,
+                    class_index,
+                    method_index,
+                    &artifact_id,
+                    offset,
+                    limit,
+                )?;
+                println!("{}", serde_json::to_string(&result)?);
+            } else {
+                let page = dex_pseudocode_store::page(
+                    &store,
+                    &binary_id,
+                    class_index,
+                    method_index,
+                    &artifact_id,
+                    offset,
+                    limit,
+                )?;
+                println!("{}", serde_json::to_string(&page)?);
+            }
+        }
+        Command::AppleAnalyze {
+            source,
+            all,
+            metadata_only,
+            workers,
+            candidate_deadline_ms,
+            max_expanded_bytes,
+            offset,
+            limit,
+            link_offset,
+            link_limit,
+            max_functions,
+        } => {
+            use store::apple_bundle::{FullOptions, MAX_INPUT_BYTES, Request};
+            let max_input_bytes = store::default_max_input_bytes().min(MAX_INPUT_BYTES);
+            if all {
+                use std::io::{BufWriter, Write};
+                let options = FullOptions {
+                    workers,
+                    metadata_only,
+                    max_input_bytes,
+                    max_expanded_bytes,
+                    candidate_deadline: candidate_deadline_ms.map_or(
+                        sweep::DEFAULT_CANDIDATE_DEADLINE,
+                        std::time::Duration::from_millis,
+                    ),
+                };
+                options.validate()?;
+                let id = source.id(max_input_bytes)?;
+                let mut out = BufWriter::new(std::io::stdout().lock());
+                options.analyze(&source.store, &id, |event| {
+                    serde_json::to_writer(&mut out, &event)?;
+                    out.write_all(b"\n")?;
+                    out.flush()?;
+                    Ok(())
+                })?;
+            } else {
+                let query = Request {
+                    offset,
+                    limit,
+                    link_offset,
+                    link_limit,
+                    max_functions,
+                    max_input_bytes,
+                    max_expanded_bytes,
+                };
+                query.validate()?;
+                let id = source.id(max_input_bytes)?;
+                println!(
+                    "{}",
+                    serde_json::to_string(&query.analyze(&source.store, &id)?)?
+                );
+            }
+        }
+        Command::ApkUnpack {
+            source,
+            max_depth,
+            max_expanded_bytes,
+            workers,
+        } => {
+            let options = store::android_apk::unpack::Options {
+                workers,
+                max_depth,
+                max_expanded_bytes,
+                max_input_bytes: store::default_max_input_bytes(),
+            };
+            options.validate()?;
+            let id = source.id(1024 * 1024 * 1024)?;
+            let report = options.analyze(&source.store, &id)?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        Command::ApkAnalyze {
+            source,
+            all,
+            workers,
+            candidate_deadline_ms,
+            max_expanded_bytes,
+            offset,
+            limit,
+            max_methods,
+            max_functions,
+            jni_offset,
+            jni_limit,
+        } => {
+            let query = store::android_apk::Request {
                 offset,
                 limit,
+                max_methods,
+                max_functions,
+                jni_offset,
+                jni_limit,
+                max_input_bytes: store::default_max_input_bytes(),
+            };
+            if all {
+                use std::io::{BufWriter, Write};
+                let options = store::android_apk::FullOptions {
+                    workers,
+                    candidate_deadline: candidate_deadline_ms.map_or(
+                        sweep::DEFAULT_CANDIDATE_DEADLINE,
+                        std::time::Duration::from_millis,
+                    ),
+                    max_expanded_bytes,
+                    max_input_bytes: query.max_input_bytes,
+                };
+                options.validate()?;
+                let id = source.id(1024 * 1024 * 1024)?;
+                let mut out = BufWriter::new(std::io::stdout().lock());
+                options.analyze(&source.store, &id, |event| {
+                    serde_json::to_writer(&mut out, &event)?;
+                    out.write_all(b"\n")?;
+                    out.flush()?;
+                    Ok(())
+                })?;
+            } else {
+                query.validate()?;
+                let id = source.id(1024 * 1024 * 1024)?;
+                let report = query.analyze(&source.store, &id)?;
+                println!("{}", serde_json::to_string(&report)?);
+            }
+        }
+        Command::AndroidXml(input) => {
+            let id = input
+                .source
+                .id(zword::android_resources::xml::MAX_INPUT_BYTES as u64)?;
+            let result = zword::android_resource_store::xml_page(
+                &input.source.store,
+                &id,
+                input.origin_id.as_deref(),
+                input.offset,
+                input.limit.unwrap_or(32),
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            println!("{}", serde_json::to_string(&result)?);
+        }
+        Command::AndroidResources {
+            input,
+            resource_id,
+            summary_only,
+            numeric_id,
+        } => {
+            use zword::android_resource_store as resources;
+            let id = input
+                .source
+                .id(zword::android_resources::MAX_INPUT_BYTES as u64)?;
+            let store = &input.source.store;
+            let pin = resource_id.as_deref();
+            let origin = input.origin_id.as_deref();
+            let result = if summary_only {
+                serde_json::to_string(&resources::summary(store, &id, pin, origin)?)?
+            } else if let Some(numeric_id) = numeric_id {
+                serde_json::to_string(&resources::lookup(
+                    store,
+                    &id,
+                    pin,
+                    origin,
+                    u32::try_from(numeric_id)?,
+                    input.offset,
+                    input.limit.unwrap_or(8),
+                )?)?
+            } else {
+                serde_json::to_string(&resources::page(
+                    store,
+                    &id,
+                    pin,
+                    origin,
+                    input.offset,
+                    input.limit.unwrap_or(32),
+                )?)?
+            };
+            println!("{result}");
         }
         Command::AndroidJniBinding {
             binary_id,
@@ -3599,11 +4042,15 @@ fn run(command: Command) -> Result<()> {
             println!("{}", serde_json::to_string(&progress)?);
         }
         Command::DexSweepRun(input) => {
-            let DexSweepRunInput {
-                slice: MethodSweepRunInput { sweep, max_methods },
-                all,
-                workers,
-                result_pages,
+            let FullMethodSweepInput {
+                sweep,
+                max_methods,
+                options:
+                    BytecodeRunOptions {
+                        all,
+                        workers,
+                        result_pages,
+                    },
             } = input;
             let BytecodeSweepInput {
                 binary: BytecodeSweepPrepareInput { binary_id, store },
@@ -3617,21 +4064,9 @@ fn run(command: Command) -> Result<()> {
             } else {
                 runner.run_with_snapshot(&cache, max_methods, open)?
             };
-            if result_pages {
-                use std::io::{BufWriter, Write};
-
-                let mut output = BufWriter::new(std::io::stdout().lock());
-                serde_json::to_writer(&mut output, &progress)?;
-                output.write_all(b"\n")?;
-                runner.visit_pages(dex_sweep::MAX_SWEEP_PAGE_ENTRIES, |page| {
-                    serde_json::to_writer(&mut output, &page)?;
-                    output.write_all(b"\n")?;
-                    Ok(())
-                })?;
-                output.flush()?;
-            } else {
-                println!("{}", serde_json::to_string(&progress)?);
-            }
+            print_bytecode_sweep(&progress, result_pages, |visit| {
+                runner.visit_pages(dex_sweep::MAX_SWEEP_PAGE_ENTRIES, visit)
+            })?;
         }
         Command::DexSweepProgress(BytecodeSweepInput {
             binary: BytecodeSweepPrepareInput { binary_id, store },
@@ -3655,10 +4090,17 @@ fn run(command: Command) -> Result<()> {
             store,
             offset,
             limit,
+            case_offset,
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
-            let result = artifact::read_jvm_method(&path, method_index, offset, limit)?;
-            println!("{}", serde_json::to_string(&result)?);
+            if let Some(start) = case_offset {
+                let result =
+                    artifact::read_jvm_switch_cases(&path, method_index, offset, start, limit)?;
+                println!("{}", serde_json::to_string(&result)?);
+            } else {
+                let result = artifact::read_jvm_method(&path, method_index, offset, limit)?;
+                println!("{}", serde_json::to_string(&result)?);
+            }
         }
         Command::JvmDecompile(JvmPseudocodeInput {
             binary_id,
@@ -3678,17 +4120,30 @@ fn run(command: Command) -> Result<()> {
                 },
             artifact_id,
             offset,
+            handler_offset,
             limit,
         }) => {
-            let page = jvm_store::page(
-                &store,
-                &binary_id,
-                method_index,
-                &artifact_id,
-                offset,
-                limit,
-            )?;
-            println!("{}", serde_json::to_string(&page)?);
+            if let Some(start) = handler_offset {
+                let page = jvm_store::handler_page(
+                    &store,
+                    &binary_id,
+                    method_index,
+                    &artifact_id,
+                    start,
+                    limit,
+                )?;
+                println!("{}", serde_json::to_string(&page)?);
+            } else {
+                let page = jvm_store::page(
+                    &store,
+                    &binary_id,
+                    method_index,
+                    &artifact_id,
+                    offset,
+                    limit,
+                )?;
+                println!("{}", serde_json::to_string(&page)?);
+            }
         }
         Command::JvmSweepPrepare(BytecodeSweepPrepareInput { binary_id, store }) => {
             let path = store::open_snapshot(&store, &binary_id)?;
@@ -3696,16 +4151,31 @@ fn run(command: Command) -> Result<()> {
             let progress = jvm_sweep::prepare_with_snapshot(&cache, &store, &binary_id, &path)?;
             println!("{}", serde_json::to_string(&progress)?);
         }
-        Command::JvmSweepRun(MethodSweepRunInput { sweep, max_methods }) => {
+        Command::JvmSweepRun(FullMethodSweepInput {
+            sweep,
+            max_methods,
+            options:
+                BytecodeRunOptions {
+                    all,
+                    workers,
+                    result_pages,
+                },
+        }) => {
             let BytecodeSweepInput {
                 binary: BytecodeSweepPrepareInput { binary_id, store },
                 sweep_id,
             } = sweep;
             let cache = jvm_store::JvmInputCache::default();
             let runner = jvm_sweep::Runner::open(&store, &binary_id, &sweep_id)?;
-            let progress =
-                runner.run(&cache, max_methods, |id| store::open_snapshot(&store, id))?;
-            println!("{}", serde_json::to_string(&progress)?);
+            let open = |id: &str| store::open_snapshot(&store, id);
+            let progress = if all {
+                runner.run_to_completion(&cache, workers, open)?
+            } else {
+                runner.run(&cache, max_methods, open)?
+            };
+            print_bytecode_sweep(&progress, result_pages, |visit| {
+                runner.visit_pages(jvm_sweep::MAX_PAGE, visit)
+            })?;
         }
         Command::JvmSweepProgress(BytecodeSweepInput {
             binary: BytecodeSweepPrepareInput { binary_id, store },
@@ -3804,16 +4274,30 @@ fn run(command: Command) -> Result<()> {
             let progress = wasm_sweep::prepare_with_snapshot(&store, &binary_id, &path)?;
             println!("{}", serde_json::to_string(&progress)?);
         }
-        Command::WasmSweepRun(input) => {
+        Command::WasmSweepRun(WasmSweepRunInput {
+            sweep,
+            max_functions,
+            options:
+                BytecodeRunOptions {
+                    all,
+                    workers,
+                    result_pages,
+                },
+        }) => {
             let BytecodeSweepInput {
                 binary: BytecodeSweepPrepareInput { binary_id, store },
                 sweep_id,
-            } = input.sweep;
-            let progress = wasm_sweep::Runner::open(&store, &binary_id, &sweep_id)?
-                .run_with_snapshot(input.max_functions, || {
-                    store::open_snapshot(&store, &binary_id)
-                })?;
-            println!("{}", serde_json::to_string(&progress)?);
+            } = sweep;
+            let runner = wasm_sweep::Runner::open(&store, &binary_id, &sweep_id)?;
+            let open = || store::open_snapshot(&store, &binary_id);
+            let progress = if all {
+                runner.run_to_completion(workers, open)?
+            } else {
+                runner.run_with_snapshot(max_functions, open)?
+            };
+            print_bytecode_sweep(&progress, result_pages, |visit| {
+                runner.visit_pages(wasm_sweep::MAX_SWEEP_PAGE_ENTRIES, visit)
+            })?;
         }
         Command::WasmSweepProgress(BytecodeSweepInput {
             binary: BytecodeSweepPrepareInput { binary_id, store },
@@ -4826,6 +5310,8 @@ fn run(command: Command) -> Result<()> {
             offset,
             max_bytes,
             evidence,
+            readable_floats,
+            dos_abi,
             assume_entry,
             entry,
             export,
@@ -4864,6 +5350,8 @@ fn run(command: Command) -> Result<()> {
                 max_bytes,
                 with_evidence: evidence,
                 compact_evidence: false,
+                readable_floats,
+                dos_abi,
                 assume_entry: assume_entry || special,
                 // A brief answer shows no index summary, so a declared
                 // start needs no function index. When a read-time layer
@@ -5424,7 +5912,7 @@ fn try_automatic_bootstrap(
         || limits != discovery::DiscoveryLimits::default()
         || options.time_budget.is_some()
         || options.max_candidates.is_some()
-        || options.candidate_deadline != Some(std::time::Duration::from_secs(120))
+        || options.candidate_deadline != Some(sweep::DEFAULT_CANDIDATE_DEADLINE)
         || root.file_name().is_none()
         || !root
             .parent()
@@ -5469,7 +5957,7 @@ fn benchmark_cold_capsule(
         || onecall::is_binary_id(source)
         || limits != discovery::DiscoveryLimits::default()
         || (workers != 1 && !two_worker)
-        || options.candidate_deadline != Some(std::time::Duration::from_secs(120))
+        || options.candidate_deadline != Some(sweep::DEFAULT_CANDIDATE_DEADLINE)
         || store.file_name().is_none()
         || !store
             .parent()
@@ -5666,7 +6154,7 @@ fn whole_sweep_options(
         // A run always finishes: a candidate that never returns is recorded
         // as failed at the default deadline instead of being waited for.
         candidate_deadline: Some(candidate_deadline_ms.map_or(
-            std::time::Duration::from_secs(120),
+            sweep::DEFAULT_CANDIDATE_DEADLINE,
             std::time::Duration::from_millis,
         )),
         ..sweep::SweepRunOptions::default()
@@ -6184,6 +6672,136 @@ mod dex_sweep_cli_tests {
     use super::*;
 
     #[test]
+    fn apk_full_traversal_is_explicit_and_never_ignores_a_window_option() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let parse = |options: &[&str]| {
+                    Cli::try_parse_from(
+                        ["zword", "apk-analyze", "--path", "input.apk"]
+                            .into_iter()
+                            .chain(options.iter().copied()),
+                    )
+                };
+                assert!(matches!(
+                    parse(&[]).unwrap().command,
+                    Command::ApkAnalyze { all: false, .. }
+                ));
+                assert!(matches!(
+                    parse(&["--all", "--workers", "3", "--max-expanded-bytes", "8192"])
+                        .unwrap()
+                        .command,
+                    Command::ApkAnalyze {
+                        all: true,
+                        workers: 3,
+                        max_expanded_bytes: 8192,
+                        ..
+                    }
+                ));
+                for flag in [
+                    "--offset",
+                    "--limit",
+                    "--jni-offset",
+                    "--jni-limit",
+                    "--max-methods",
+                    "--max-functions",
+                ] {
+                    assert!(parse(&["--all", flag, "1"]).is_err(), "{flag}");
+                }
+                assert!(parse(&["--workers", "2"]).is_err());
+                assert!(parse(&["--max-expanded-bytes", "10"]).is_err());
+                assert!(parse(&["--candidate-deadline-ms", "10"]).is_err());
+                assert!(parse(&["--all", "--candidate-deadline-ms", "0"]).is_err());
+                assert!(matches!(
+                    parse(&["--all", "--candidate-deadline-ms", "100"])
+                        .unwrap()
+                        .command,
+                    Command::ApkAnalyze {
+                        candidate_deadline_ms: Some(100),
+                        ..
+                    }
+                ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn full_cil_and_wasm_sweep_flags_preserve_the_bounded_default() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                for (name, budget) in [
+                    ("cil-sweep-run", "--max-methods"),
+                    ("wasm-sweep-run", "--max-functions"),
+                ] {
+                    let parse = |args: &[&str]| {
+                        Cli::try_parse_from(
+                            ["zword", name, "binary", "sweep"]
+                                .into_iter()
+                                .chain(args.iter().copied()),
+                        )
+                        .map(|cli| match cli.command {
+                            Command::CilSweepRun(run) => (run.max_methods, run.options),
+                            Command::WasmSweepRun(run) => (run.max_functions, run.options),
+                            _ => panic!("wrong sweep command"),
+                        })
+                    };
+                    let (size, slice) = parse(&[]).expect("bounded route");
+                    assert_eq!(size, 8);
+                    assert!(!slice.all && !slice.result_pages);
+                    assert_eq!(parse(&[budget, "3"]).unwrap().0, 3);
+                    let (_, full) =
+                        parse(&["--all", "--workers", "4", "--result-pages"]).expect("full route");
+                    assert!(full.all && full.result_pages);
+                    assert_eq!(full.workers, 4);
+                    assert!(parse(&["--workers", "2"]).is_err());
+                    assert!(parse(&["--result-pages"]).is_err());
+                    assert!(parse(&["--all", budget, "8"]).is_err());
+                }
+            })
+            .expect("spawn")
+            .join()
+            .expect("parse");
+    }
+
+    #[test]
+    fn full_jvm_sweep_flags_preserve_the_bounded_default() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let parse = |options: &[&str]| {
+                    Cli::try_parse_from(
+                        ["zword", "jvm-sweep-run", "binary", "sweep"]
+                            .into_iter()
+                            .chain(options.iter().copied()),
+                    )
+                };
+                let Command::JvmSweepRun(slice) = parse(&[]).expect("bounded route").command else {
+                    panic!("expected JVM sweep command");
+                };
+                assert_eq!(slice.max_methods, 8);
+                assert!(!slice.options.all && !slice.options.result_pages);
+                let Command::JvmSweepRun(full) =
+                    parse(&["--all", "--workers", "4", "--result-pages"])
+                        .expect("full route")
+                        .command
+                else {
+                    panic!("expected JVM sweep command");
+                };
+                assert_eq!(full.options.workers, 4);
+                assert!(full.options.all && full.options.result_pages);
+                assert!(parse(&["--workers", "2"]).is_err());
+                assert!(parse(&["--result-pages"]).is_err());
+                assert!(parse(&["--all", "--max-methods", "8"]).is_err());
+            })
+            .expect("spawn")
+            .join()
+            .expect("parse");
+    }
+
+    #[test]
     fn full_dex_sweep_flags_preserve_the_bounded_default() {
         std::thread::Builder::new()
             .stack_size(8 << 20)
@@ -6198,8 +6816,8 @@ mod dex_sweep_cli_tests {
                 let Command::DexSweepRun(slice) = parse(&[]).expect("bounded route").command else {
                     panic!("expected DEX sweep command");
                 };
-                assert_eq!(slice.slice.max_methods, 8);
-                assert!(!slice.all && !slice.result_pages);
+                assert_eq!(slice.max_methods, 8);
+                assert!(!slice.options.all && !slice.options.result_pages);
 
                 let Command::DexSweepRun(full) =
                     parse(&["--all", "--workers", "4", "--result-pages"])
@@ -6208,8 +6826,8 @@ mod dex_sweep_cli_tests {
                 else {
                     panic!("expected DEX sweep command");
                 };
-                assert_eq!(full.workers, 4);
-                assert!(full.all && full.result_pages);
+                assert_eq!(full.options.workers, 4);
+                assert!(full.options.all && full.options.result_pages);
 
                 assert!(parse(&["--workers", "4"]).is_err());
                 assert!(parse(&["--result-pages"]).is_err());

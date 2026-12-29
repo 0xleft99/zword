@@ -1767,3 +1767,130 @@ fn a_remembered_dyld_view_is_verified_again_when_a_pinned_file_changes() {
         "unexpected error: {error:#}"
     );
 }
+
+/// A cache image may fall back to VM reads when a class or its name
+/// was moved to another image. A protected local range is different.
+#[test]
+fn dyld_outside_reads_cannot_restore_protected_runtime_records() {
+    use zword::macho_meta::MetaStatus;
+    for (name, at, cryptid) in [
+        ("plain", CLASS + 3, 0_u32),
+        ("record", CLASS + 3, 1),
+        ("pointer", CLASS_RO + 24, 1),
+        ("string", CLASS_NAME + 3, 1),
+    ] {
+        let mut cache = build(&Spec::new(Arch::X86_64, Slide::V2));
+        let bytes = &mut cache.files[0].1;
+        let base = usize::try_from(T1 - B).unwrap();
+        let word = |offset| {
+            u32::from_le_bytes(bytes[base + offset..base + offset + 4].try_into().unwrap())
+        };
+        let (count, size) = (word(16), word(20));
+        let pos = base + 32 + size as usize;
+        assert!(pos + 24 <= (FOO - B) as usize);
+        assert_eq!(&bytes[pos..pos + 24], &[0; 24]);
+        bytes[base + 16..base + 20].copy_from_slice(&(count + 1).to_le_bytes());
+        bytes[base + 20..base + 24].copy_from_slice(&(size + 24).to_le_bytes());
+        let command = [0x2c, 24, u32::try_from(at - B).unwrap(), 1, cryptid, 0];
+        for (i, x) in command.into_iter().enumerate() {
+            bytes[pos + 4 * i..pos + 4 * i + 4].copy_from_slice(&x.to_le_bytes());
+        }
+        let dir = scratch(&format!("meta-protection-{name}"));
+        let path = cache.write(&dir, "dyld_shared_cache_test");
+        {
+            let files = DyldFiles::open(&path).unwrap();
+            let layout = files.layout(1).unwrap();
+            let read = zword::dyld_meta::read(&files, &layout).unwrap();
+            let direct = dyld_objc::class_names(&files, &layout, 8).unwrap();
+            assert_eq!(direct.len(), 1);
+            assert_eq!(read.objc.classes.len(), 1);
+            let class = &read.objc.classes[0];
+            if cryptid == 0 {
+                assert_eq!(class.name.as_deref(), Some("FooClass"));
+                assert_eq!(direct[0].1.as_deref(), Some("FooClass"));
+            } else {
+                assert!(
+                    read.meta.warnings.iter().any(|s| s.contains("encrypted")),
+                    "{name}: {:?}",
+                    read.meta.warnings
+                );
+                assert_eq!(class.name, None, "{name}");
+                assert_eq!(direct[0].1, None, "{name}");
+                let (methods, issue) = dyld_objc::method_names(&files, &layout, 8).unwrap();
+                assert!(
+                    methods.iter().all(|(_, s)| !s.contains("FooClass")),
+                    "{name}: {methods:?}"
+                );
+                assert!(issue.is_some(), "{name}");
+                assert_ne!(class.status, MetaStatus::Complete);
+                assert_eq!(read.objc.status, Some(MetaStatus::Partial));
+                assert!(read.objc.selrefs.contains_key(&SELREFS));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn method_name_walk_charges_unreadable_classes_and_checks_slot_arithmetic() {
+    let dir = scratch("unreadable-classes");
+    let path = build(&Spec::new(Arch::Arm64, Slide::V2)).write(&dir, "cache");
+    {
+        let files = DyldFiles::open(&path).unwrap();
+        let mut layout = (*files.layout(1).unwrap()).clone();
+        let class = layout
+            .sections
+            .iter_mut()
+            .find(|s| s.name == "__objc_classlist")
+            .unwrap();
+        class.address = 0;
+        class.size = 1024 * 8;
+        let (methods, issue) = dyld_objc::method_names_with_budget(&files, &layout, 10, 3).unwrap();
+        assert!(methods.is_empty());
+        assert!(
+            issue
+                .as_deref()
+                .is_some_and(|s| s.starts_with("3 classes,")),
+            "{issue:?}"
+        );
+        let class = layout
+            .sections
+            .iter_mut()
+            .find(|s| s.name == "__objc_classlist")
+            .unwrap();
+        class.address = u64::MAX - 3;
+        class.size = 16;
+        let (methods, issue) = dyld_objc::method_names_with_budget(&files, &layout, 10, 3).unwrap();
+        assert!(methods.is_empty());
+        assert!(
+            issue
+                .as_deref()
+                .is_some_and(|s| s.starts_with("2 classes,")),
+            "{issue:?}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn selector_reads_stop_at_protected_intervals_without_discarding_clear_strings() {
+    let dir = scratch("selector-boundaries");
+    let path = build(&Spec::new(Arch::Arm64, Slide::V2)).write(&dir, "cache");
+    {
+        let files = DyldFiles::open(&path).unwrap();
+        let mut layout = (*files.layout(1).unwrap()).clone();
+        let one = |layout: &zword::dyld_macho::ImageLayout| {
+            dyld_objc::selector_references(&files, layout, 0, 1)
+        };
+        layout.protected_ranges.push(SEL_INIT..SEL_INIT + 1);
+        assert_eq!(
+            one(&layout).unwrap().0[0].selector.as_deref(),
+            Some("doThing")
+        );
+        layout.protected_ranges[0] = SEL_DO_THING + 4..SEL_DO_THING + 5;
+        assert_eq!(one(&layout).unwrap().0[0].selector, None);
+        layout.protected_ranges[0] = SELREFS + 7..SELREFS + 8;
+        assert!(one(&layout).unwrap_err().to_string().contains("encrypted"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

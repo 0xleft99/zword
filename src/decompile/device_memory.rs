@@ -72,6 +72,33 @@ impl Function {
 
     /// What `address` points to, from how it is computed.
     pub(crate) fn place(&self, address: ValueId) -> Place {
+        if self.mcs51_memory {
+            let value = self.value(address);
+            if value.bits <= 16 {
+                return Place::Rom;
+            }
+            let region = |constant: u128| match constant {
+                0..=0xffff => Place::Rom,
+                0x10000..=0x1ffff | 0x30080..=0x300ff => Place::Device,
+                0x20000..=0x200ff => Place::Ram,
+                _ => Place::Unknown,
+            };
+            return match &value.op {
+                Op::Const(n) => region(n.get()),
+                Op::Bin(BinaryOp::Add, a, b) => {
+                    // DPTR and indirect IDATA offsets are widened after
+                    // the CPU's own 16- or 8-bit wrapping arithmetic.
+                    [*a, *b]
+                        .into_iter()
+                        .find_map(|part| match self.value(part).op {
+                            Op::Const(n) if n.get() >= 0x10000 => Some(region(n.get())),
+                            _ => None,
+                        })
+                        .unwrap_or(Place::Unknown)
+                }
+                _ => Place::Unknown,
+            };
+        }
         let mut left = MAX_VALUES;
         self.place_within(address, &mut left, 0)
     }
@@ -240,7 +267,7 @@ impl Function {
         (store, store_bytes): (ValueId, i128),
         gap: i128,
     ) -> bool {
-        self.device_memory && {
+        self.device_memory && !self.mcs51_memory && {
             let (gap, copy) = match (&self.value(load).op, &self.value(store).op) {
                 (Op::Const(load), Op::Const(store)) => {
                     let (load, store) = (load.get() as u32, store.get() as u32);

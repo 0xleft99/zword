@@ -190,54 +190,93 @@ impl Runner {
             max_functions,
             || self.statuses(&results),
         )?;
-        let mut processed = claims.len();
-        if processed != 0 {
-            let path = open()?;
-            let indices: Vec<_> = claims.iter().map(|(index, _)| *index as u32).collect();
-            // A panic in one function becomes that row's failure only.
-            let artifacts = isolate_batch(&indices, |indices| {
-                build_pseudocode_batch_with_snapshot(
-                    &self.root,
-                    &self.plan.binary_id,
-                    indices,
-                    &path,
-                    profile,
-                )
-            })?;
-            let failed = |diagnostic| FunctionResult {
-                status: SweepResultStatus::Failed,
-                artifact_id: None,
-                error: Some(diagnostic),
-            };
-            let mut rows = Vec::with_capacity(processed);
-            for ((index, claim), artifact) in claims.iter().zip(artifacts) {
-                let result = match artifact {
-                    Isolated::Panicked(diagnostic) => failed(diagnostic),
-                    // A store or I/O error may not repeat. Leave the row
-                    // pending until its bounded attempts are used.
-                    Isolated::Built(Err(error)) if is_transient(&error) => {
-                        match transient_member(claim, &error) {
-                            Some(diagnostic) => failed(diagnostic),
-                            None => continue,
-                        }
-                    }
-                    Isolated::Built(artifact) => self.function_result(*index, artifact)?,
-                };
-                rows.push((
-                    *index,
-                    StoredResult {
-                        sweep_id: self.sweep_id.clone(),
-                        result,
-                    },
-                ));
-            }
-            processed = rows.len();
-            if processed != 0 {
-                sweep_results::publish_batch(&results, &rows)?;
-            }
-        }
+        let processed = if claims.is_empty() {
+            0
+        } else {
+            self.run_claims(&results, &claims, &open()?, profile, &Default::default())?
+        };
         drop(claims);
         Ok(self.summarize(&self.statuses(&results)?, Some(processed)))
+    }
+
+    /// Drain available claims using one verified input for this invocation.
+    /// Rows held by another process or awaiting a retry can remain pending.
+    pub fn run_to_completion(
+        &self,
+        workers: usize,
+        open: impl Fn() -> Result<PathBuf> + Sync,
+    ) -> Result<Progress> {
+        let profile = Profile::from_plan(&self.plan.profile)
+            .context("unsupported Wasm sweep profile; prepare the current profile")?;
+        let results = child_directory(&self.directory, "results", true)?;
+        let claims_dir = child_directory(&self.directory, "claims", true)?;
+        let path = sweep_results::SharedInput::default();
+        let snapshot = sweep_results::SharedInput::default();
+        let (statuses, processed) = sweep_results::run_all_batches(
+            &claims_dir,
+            self.plan.imported_function_count,
+            workers,
+            || self.statuses(&results),
+            |claims| {
+                let path = path.get(&open)?;
+                self.run_claims(&results, claims, &path, profile, &snapshot)
+            },
+        )?;
+        Ok(self.summarize(&statuses, Some(processed)))
+    }
+
+    fn run_claims(
+        &self,
+        results: &Path,
+        claims: &[(usize, fs::File)],
+        path: &Path,
+        profile: Profile,
+        cache: &sweep_results::SharedInput<crate::wasm_store::WasmSnapshot>,
+    ) -> Result<usize> {
+        let indices: Vec<_> = claims.iter().map(|(index, _)| *index as u32).collect();
+        // A panic in one function becomes that row's failure only.
+        let artifacts = isolate_batch(&indices, |indices| {
+            build_pseudocode_batch_with_snapshot(
+                &self.root,
+                &self.plan.binary_id,
+                indices,
+                path,
+                profile,
+                cache,
+            )
+        })?;
+        let failed = |diagnostic| FunctionResult {
+            status: SweepResultStatus::Failed,
+            artifact_id: None,
+            error: Some(diagnostic),
+        };
+        let mut rows = Vec::with_capacity(claims.len());
+        for ((index, claim), artifact) in claims.iter().zip(artifacts) {
+            let result = match artifact {
+                Isolated::Panicked(diagnostic) => failed(diagnostic),
+                // A store or I/O error may not repeat. Leave the row
+                // pending until its bounded attempts are used.
+                Isolated::Built(Err(error)) if is_transient(&error) => {
+                    match transient_member(claim, &error) {
+                        Some(diagnostic) => failed(diagnostic),
+                        None => continue,
+                    }
+                }
+                Isolated::Built(artifact) => self.function_result(*index, artifact)?,
+            };
+            rows.push((
+                *index,
+                StoredResult {
+                    sweep_id: self.sweep_id.clone(),
+                    result,
+                },
+            ));
+        }
+        let processed = rows.len();
+        if processed != 0 {
+            sweep_results::publish_batch(results, &rows)?;
+        }
+        Ok(processed)
     }
 
     fn function_result(
@@ -331,6 +370,72 @@ impl Runner {
         };
         progress
     }
+
+    /// Visit ordered rows from a single verified index, including one page
+    /// for an empty plan. Only one page of results is materialized at a time.
+    pub fn visit_pages(
+        &self,
+        limit: usize,
+        mut visit: impl FnMut(Page) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            (1..=MAX_SWEEP_PAGE_ENTRIES).contains(&limit),
+            "Wasm sweep page limit must be 1..={MAX_SWEEP_PAGE_ENTRIES}"
+        );
+        let count = self.plan.function_count;
+        let results = child_directory(&self.directory, "results", false)?;
+        let index = sweep_results::scan_batches_for_store(
+            &self.root,
+            &results,
+            count,
+            self.plan.imported_function_count,
+        )?;
+        let mut offset = 0;
+        loop {
+            let end = (offset + limit).min(count);
+            visit(self.read_indexed_page(&results, &index, offset, end)?)?;
+            if end == count {
+                return Ok(());
+            }
+            offset = end;
+        }
+    }
+
+    fn read_indexed_page(
+        &self,
+        results: &Path,
+        index: &sweep_results::ResultIndex,
+        offset: usize,
+        end: usize,
+    ) -> Result<Page> {
+        let plan = &self.plan;
+        let mut entries: Vec<_> = (offset..end)
+            .map(|index| {
+                let imported = index < plan.imported_function_count;
+                Entry {
+                    function_index: index as u32,
+                    imported,
+                    result: imported.then(|| FunctionResult {
+                        status: SweepResultStatus::Unsupported,
+                        artifact_id: None,
+                        error: Some("imported function has no local body".to_owned()),
+                    }),
+                }
+            })
+            .collect();
+        index.visit_records(results, offset..end, |index, row: StoredResult| {
+            validate_result_row(&self.sweep_id, &row)?;
+            entries[index - offset].result = Some(row.result);
+            Ok(())
+        })?;
+        Ok(Page {
+            binary_id: self.plan.binary_id.clone(),
+            sweep_id: self.sweep_id.clone(),
+            offset,
+            entries,
+            next_offset: (end < plan.function_count).then_some(end),
+        })
+    }
 }
 
 pub(crate) fn read_integrity(
@@ -391,20 +496,6 @@ pub fn read_page(
         "Wasm sweep offset exceeds function count"
     );
     let end = (offset + limit).min(plan.function_count);
-    let mut entries: Vec<_> = (offset..end)
-        .map(|index| {
-            let imported = index < plan.imported_function_count;
-            Entry {
-                function_index: index as u32,
-                imported,
-                result: imported.then(|| FunctionResult {
-                    status: SweepResultStatus::Unsupported,
-                    artifact_id: None,
-                    error: Some("imported function has no local body".to_owned()),
-                }),
-            }
-        })
-        .collect();
     let results = child_directory(&runner.directory, "results", false)?;
     let index = sweep_results::scan_batches_for_store(
         root,
@@ -412,18 +503,7 @@ pub fn read_page(
         plan.function_count,
         plan.imported_function_count,
     )?;
-    index.visit_records(&results, offset..end, |index, row: StoredResult| {
-        validate_result_row(sweep_id, &row)?;
-        entries[index - offset].result = Some(row.result);
-        Ok(())
-    })?;
-    Ok(Page {
-        binary_id: binary_id.to_owned(),
-        sweep_id: sweep_id.to_owned(),
-        offset,
-        entries,
-        next_offset: (end < plan.function_count).then_some(end),
-    })
+    runner.read_indexed_page(&results, &index, offset, end)
 }
 
 fn sweep_directory(root: &Path, binary_id: &str, sweep_id: &str, create: bool) -> Result<PathBuf> {
@@ -628,14 +708,9 @@ mod tests {
         assert!(format!("{error:#}").contains("digest mismatch"));
     }
 
-    #[test]
-    fn one_panicking_body_does_not_rescan_the_module_per_member() {
-        use crate::wasm::tests::{PANIC_AT, SCANS};
-        let (_test_root, scratch) = test_materialization().unwrap();
-        let root = scratch.directory();
-        let source = root.join("fixture.wasm");
-        // One imported function followed by `bodies` local () -> () bodies.
-        let bodies = 8u8;
+    fn module_with_import(bodies: u8) -> Vec<u8> {
+        // The code section size here fits in one unsigned LEB byte.
+        assert!(bodies <= 42);
         let mut module = vec![0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0];
         module.extend([2, 7, 1, 1, b'm', 1, b'f', 0, 0]);
         module.extend([3, 1 + bodies, bodies]);
@@ -644,6 +719,97 @@ mod tests {
         for _ in 0..bodies {
             module.extend([2, 0, 0x0b]);
         }
+        module
+    }
+
+    #[test]
+    fn full_sweep_skips_imports_resumes_and_streams_in_index_order() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for bodies in [0, 42] {
+            let (_test_root, scratch) = test_materialization()?;
+            let root = scratch.directory();
+            let source = root.join("functions.wasm");
+            fs::write(&source, module_with_import(bodies))?;
+            let snapshot = snapshot_input(&source, root, 1024)?;
+            let id = &snapshot.binary_id;
+            let plan = prepare_with_snapshot(root, id, &snapshot.path)?;
+            let runner = Runner::open(root, id, &plan.sweep_id)?;
+            let opens = AtomicUsize::new(0);
+            let open = || {
+                opens.fetch_add(1, Ordering::Relaxed);
+                Ok(snapshot.path.clone())
+            };
+            for workers in [0, 5] {
+                assert!(runner.run_to_completion(workers, open).is_err());
+            }
+            let count = usize::from(bodies);
+            if count > 0 {
+                let claim = open_checked_lock(&runner.directory.join("claims/4.lock"))?;
+                claim.lock()?;
+                assert_eq!(runner.run_with_snapshot(1, open)?.complete, 1);
+                let first = runner.run_to_completion(4, open)?;
+                assert_eq!(first.processed_this_call, Some(count - 2));
+                assert_eq!((first.complete, first.pending), (count - 1, 1));
+                let busy = runner.run_to_completion(2, || anyhow::bail!("busy"))?;
+                assert_eq!(busy.processed_this_call, Some(0));
+                drop(claim);
+            }
+            let done = runner.run_to_completion(1, open)?;
+            assert_eq!(done.processed_this_call, Some(usize::from(count != 0)));
+            assert_eq!(
+                (done.complete, done.unsupported, done.pending),
+                (count, 1, 0)
+            );
+            assert_eq!(
+                opens.load(Ordering::Relaxed),
+                if count == 0 { 0 } else { 3 }
+            );
+            fs::remove_file(&snapshot.path)?;
+            let replay = Runner::open(root, id, &plan.sweep_id)?;
+            assert_eq!(
+                replay
+                    .run_to_completion(3, || anyhow::bail!("offline"))?
+                    .processed_this_call,
+                Some(0)
+            );
+            let mut next = 0;
+            replay.visit_pages(7, |page| {
+                assert_eq!(page.offset, next);
+                let regular = read_page(root, id, &plan.sweep_id, next, 7)?;
+                assert_eq!(serde_json::to_vec(&page)?, serde_json::to_vec(&regular)?);
+                for entry in page.entries {
+                    assert_eq!(entry.function_index as usize, next);
+                    assert_eq!(entry.imported, next == 0);
+                    let body = entry.result.context("missing body")?;
+                    if entry.imported {
+                        assert_eq!(body.status, SweepResultStatus::Unsupported);
+                        assert!(body.artifact_id.is_none());
+                    } else {
+                        assert_eq!(body.status, SweepResultStatus::Complete);
+                        assert!(body.artifact_id.is_some());
+                    }
+                    next += 1;
+                }
+                assert_eq!(page.next_offset, (next <= count).then_some(next));
+                Ok(())
+            })?;
+            assert_eq!(next, count + 1);
+            assert!(replay.visit_pages(0, |_| Ok(())).is_err());
+            assert!(replay.visit_pages(129, |_| Ok(())).is_err());
+            assert!(replay.visit_pages(10, |_| anyhow::bail!("closed")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_panicking_body_does_not_rescan_the_module_per_member() {
+        use crate::wasm::tests::{PANIC_AT, SCANS};
+        let (_test_root, scratch) = test_materialization().unwrap();
+        let root = scratch.directory();
+        let source = root.join("fixture.wasm");
+        // One imported function followed by `bodies` local () -> () bodies.
+        let bodies = 8u8;
+        let module = module_with_import(bodies);
         fs::write(&source, &module).unwrap();
         let snapshot = snapshot_input(&source, root, 1024).unwrap();
         let binary_id = &snapshot.binary_id;

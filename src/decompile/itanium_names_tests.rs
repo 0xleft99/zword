@@ -662,25 +662,24 @@ fn only_bit_98_wraps_the_callee_source() {
 
 #[test]
 fn the_pipeline_prints_decoded_names_only_under_bit_98() {
-    // Only an ELF x86-64 graph selects the bit; another image's graph
-    // keeps its profile and its text.
+    // Before revision 1 only an ELF x86-64 graph selects the bit.
     for format in ["macho", "pe"] {
         let graph = graph(format);
         let prior = profile::for_graph(profile::before_itanium_names(), &graph);
         let below = profile::for_graph(profile::before_outputs_025(), &graph);
         assert_eq!(below, prior, "{format}");
         // Bits 60 and 89 stand over it.
-        let now = profile::for_graph(profile::current(), &graph);
-        assert!(!now.has_itanium_names(), "{format}");
+        let released = profile::for_graph(profile::outputs_026(), &graph);
+        assert!(!released.has_itanium_names(), "{format}");
         let text = |dispatcher| {
             let output = pipeline::run_with(&graph, &Context::for_profile(dispatcher), &Names);
             output.decompilation.text()
         };
-        let after = text(profile::current());
+        let after = text(profile::outputs_026());
         assert_eq!(text(profile::before_itanium_names()), after, "{format}");
         assert!(after.contains("_ZN3fooIiE3barEv("), "{format}:\n{after}");
     }
-    for format in ["elf"] {
+    for format in ["elf", "macho"] {
         let graph = graph(format);
         let prior = profile::for_graph(profile::before_itanium_names(), &graph);
         let now = profile::for_graph(profile::current(), &graph);
@@ -693,6 +692,7 @@ fn the_pipeline_prints_decoded_names_only_under_bit_98() {
             prior.id
                 | profile::ITANIUM_NAMES_PROFILE_OFFSET
                 | profile::OUTPUTS_025_PROFILE_OFFSET
+                | profile::OUTPUT_REVISION_3
                 | profile::OUTPUTS_026_PROFILE_OFFSET,
             "{format}"
         );
@@ -1807,6 +1807,8 @@ fn a_text_that_is_no_spelling_is_not_searched_for() {
         "f_int_ptr",
         "vtable_for_Foo",
         "copy_to_user",
+        // PE-only generated label spelling, still a legal Itanium name.
+        "catch_handler_401000",
         "A::~A",
     ] {
         assert!(may_be_spelling(text), "{text}");
@@ -1831,8 +1833,26 @@ fn a_text_that_is_no_spelling_is_not_searched_for() {
         assert!(!may_be_spelling(text), "{text}");
     }
     // Pseudocode prints decoded names where the graphs select bit 98.
-    assert!(printed_for("elf", "x86_64"));
-    for (format, architecture) in [("elf", "aarch64"), ("macho", "x86_64"), ("pe", "x86_64")] {
+    for (format, architecture) in [
+        ("elf", "x86_64"),
+        ("elf", "aarch64"),
+        ("elf", "arm"),
+        ("macho", "x86_64"),
+        ("macho", "aarch64"),
+    ] {
+        assert!(printed_for(format, architecture));
+        let mut graph = graph(format);
+        graph.architecture = architecture.into();
+        let released = profile::for_graph(profile::outputs_026(), &graph);
+        assert_eq!(
+            released.has_itanium_names(),
+            format == "elf" && architecture == "x86_64"
+        );
+        let now = profile::for_graph(profile::current(), &graph);
+        assert!(now.has_itanium_names(), "{format} {architecture}");
+        assert_eq!(profile::for_graph(now, &graph), now);
+    }
+    for (format, architecture) in [("elf", "i386"), ("macho", "arm"), ("pe", "x86_64")] {
         assert!(!printed_for(format, architecture));
     }
     for format in ["elf", "macho", "pe"] {

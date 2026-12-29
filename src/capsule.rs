@@ -1,5 +1,6 @@
 //! Bounded experiment for a sealed, detached native sweep capsule.
 
+pub(crate) use crate::store::{AUTHORITY, ensure_native_write_root};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -59,7 +60,6 @@ pub(crate) use draft::{
 };
 
 const MAGIC: &[u8; 8] = b"ZWCAP001";
-const AUTHORITY: &str = ".zword-capsule-authority";
 const AUTHORITY_SEAL_BYTES: usize = 64;
 const MAX_CAPSULE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 128 * 1024;
@@ -1347,13 +1347,6 @@ impl Drop for CapsuleReadLease {
 
 // Call after claiming the directory name in the normal writer. A competing
 // no-replace capsule install could have won before that claim.
-pub(crate) fn ensure_native_write_root(root: &Path) -> Result<()> {
-    match fs::symlink_metadata(root.join(AUTHORITY)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Ok(_) => anyhow::bail!("packed store is read-only"),
-        Err(error) => Err(error.into()),
-    }
-}
 
 pub fn probe_store(requested: &Path) -> Result<Option<PackedStore>> {
     let authority = match fs::symlink_metadata(requested.join(AUTHORITY)) {

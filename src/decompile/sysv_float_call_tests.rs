@@ -407,6 +407,94 @@ const NO_VECTOR: &[u8] = &[0x31, 0xc0]; // xor eax, eax
 const SEVEN: &[u8] = &[0xbe, 7, 0, 0, 0]; // mov esi, 7
 const FROM_RDX: &[u8] = &[0xf2, 0x0f, 0x10, 0x02]; // movsd xmm0, [rdx]
 
+/// Clang places the format immediately after the double 0.5 (last
+/// byte 0x3f). No NUL separates them. A normal address read must still
+/// refuse it as a string. Only a bound format parameter proves its start.
+#[test]
+fn packed_printf_format_requires_the_declaration_and_an_entire_format() {
+    use super::literals::{LiteralSource, StringWindow};
+    struct Packed {
+        library: Library,
+        bytes: &'static [u8],
+        reads: std::cell::Cell<usize>,
+    }
+    impl CalleeSource for Packed {
+        fn name(&self, address: u64) -> Option<String> {
+            self.library.name(address)
+        }
+        fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            self.library.prototype(callee)
+        }
+        fn constant_literals(&self) -> Option<&dyn LiteralSource> {
+            Some(self)
+        }
+    }
+    impl LiteralSource for Packed {
+        fn string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+            if address != 0x5060 {
+                return None;
+            }
+            if max == super::literals::FIRST_READ_BYTES {
+                self.reads.set(self.reads.get() + 1);
+            }
+            Some(StringWindow {
+                bytes: self.bytes[..self.bytes.len().min(max)].to_vec(),
+                previous: Some(0x3f),
+                pure: false,
+                wide: false,
+            })
+        }
+        fn data_symbol(&self, _: u64) -> Option<(u64, String)> {
+            None
+        }
+    }
+    let pointer = format(0x5060);
+    let code: &[&[u8]] = &[
+        ENTER,
+        &pointer,
+        SEVEN,
+        FROM_RDX,
+        ONE_VECTOR,
+        &[0xe8, 0],
+        LEAVE,
+        RET,
+    ];
+    let graph = graph_of("elf", &[(code, &[])]);
+    let mut image = Packed {
+        library: library(&["printf"]),
+        bytes: b"%f %d\n\0",
+        reads: std::cell::Cell::new(0),
+    };
+    let (shown, _) = text(&graph, profile::current(), &image);
+    let call = arguments(&shown, "printf");
+    assert!(
+        call.contains("\"%f %d\\n\"") && !call.contains("/*?*/"),
+        "{shown}"
+    );
+    assert!(
+        call.contains("/*double*/") && call.ends_with(", 7"),
+        "{shown}"
+    );
+    assert_eq!(image.reads.get(), 1);
+    let (old, _) = text(&graph, profile::outputs_026(), &image);
+    assert!(!old.contains("\"%f"), "{old}");
+    image.library.imported = false;
+    let (local, _) = text(&graph, profile::current(), &image);
+    assert!(!local.contains("\"%f"), "{local}");
+    image.library.imported = true;
+    for bytes in [
+        b"%f %d".as_slice(),
+        b"%f %d %\0",
+        b"%f %d\x01\0",
+        b"%1$f\0",
+        b"%%\0",
+    ] {
+        image.bytes = bytes;
+        let (bad, _) = text(&graph, profile::current(), &image);
+        assert!(!bad.contains("\"%"), "{bad}");
+    }
+}
+
 /// `printf("%d %f %s\n", 7, *p, p)`: the count of the vector registers is
 /// in AL, and the format says where the `double` stands. Also after `*`,
 /// which takes an `int` of its own.

@@ -105,15 +105,7 @@ impl ControlEvidence {
         };
         let mut terminators = BTreeMap::new();
         if let Some(graph_id) = graph_id {
-            let limits = lookup::SEMANTIC_GRAPH_LIMITS;
-            let (graph, _) = store::load_function_graph(
-                root,
-                binary_id,
-                entry,
-                Some(graph_id),
-                limits.max_instructions,
-                limits.max_blocks,
-            )?;
+            let graph = store::load_graph_for_text(root, binary_id, entry, graph_id)?;
             for instruction in graph
                 .blocks
                 .into_iter()
@@ -1019,6 +1011,19 @@ impl Budget {
 pub enum Subject {
     Address(u64),
     Name(String),
+}
+
+/// A `0x` hexadecimal address.
+pub fn parse_hex(text: &str) -> Result<u64> {
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .ok_or_else(|| anyhow::anyhow!("address {text:?} must start with 0x"))?;
+    ensure!(
+        (1..=16).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        "address {text:?} must have 1 to 16 hexadecimal digits"
+    );
+    Ok(u64::from_str_radix(digits, 16)?)
 }
 
 /// Parse a CLI function argument. `0x` marks an address. Any other text is
@@ -2763,9 +2768,14 @@ fn itanium_names_spelled(
         .flat_map(|symbol| {
             // The index keeps a symbol's version (`name@@VERSION`); the
             // table's spelling is without it.
+            let raw = if index.header.format == "macho" {
+                format!("_{symbol}")
+            } else {
+                (*symbol).to_owned()
+            };
             index
-                .names_exact(symbol)
-                .chain(index.names_with_prefix(&format!("{symbol}@")))
+                .names_exact(&raw)
+                .chain(index.names_with_prefix(&format!("{raw}@")))
         })
         .collect();
     matched.sort_unstable();
@@ -2867,7 +2877,7 @@ fn some_name_may_be_spelled(index: &FunctionIndex, text: &str) -> bool {
     // What a few thousand names compilers emit cost; far below the table.
     let mut work = crate::classes::demangle::Work::new(8 * NAME_WORK);
     let mut cut_short = false;
-    for ordinal in index.names_with_prefix("_Z") {
+    for ordinal in index.itanium_ordinals() {
         let name = index.name(ordinal);
         if let Some(detail) = detail(&name) {
             let first = first_word(detail);
@@ -2886,7 +2896,12 @@ fn some_name_may_be_spelled(index: &FunctionIndex, text: &str) -> bool {
         {
             continue;
         }
-        match spell(symbol, &mut work) {
+        let mangled = if index.header.format == "macho" {
+            symbol.strip_prefix('_').unwrap_or(symbol)
+        } else {
+            symbol
+        };
+        match spell(mangled, &mut work) {
             Some(spelling) if first_word(&spelling) == word => return true,
             Some(spelling) => seen(first_word(&spelling)),
             None if work.cut_short() => {
@@ -3383,7 +3398,15 @@ pub fn find_function(
             .warnings
             .iter()
             .any(|warning| warning.starts_with("PE imports were not read: "));
-        result["note"] = json!(if complete && imports_unread {
+        let go_skipped = index
+            .header
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(crate::go_pclntab::SKIPPED));
+        result["note"] = json!(if go_skipped {
+            "No indexed name matches. Go runtime names are unavailable (Go PCLN metadata \
+             skipped). The function may still exist."
+        } else if complete && imports_unread {
             "No indexed name matches. The image's import table could not be read, so this is \
              not evidence that no import has this name."
         } else if complete {
@@ -3661,22 +3684,37 @@ const KNOWN_START: &str = "The address may hold data, such as a table. Check wha
     that it starts a function, use --assume-entry (CLI) or assume_entry: true (MCP) with decompile.";
 
 fn probe_body(session: &Session<'_>, function: &Function, address: u64) -> Result<bool> {
+    if session.cache.is_some() {
+        return Ok(probe_spans(session, function)?.is_some_and(|spans| spans.covers(address)));
+    }
+    lookup::probe_function_body(
+        session.root,
+        session.binary_id,
+        function.address,
+        address,
+        function.arm_mode(),
+        || {
+            Ok(session
+                .kept_image()?
+                .as_ref()
+                .ok()
+                .map(|(_, image)| image.as_ref()))
+        },
+    )
+}
+
+/// Coverage for several probes of an entry, also usable in a single CLI
+/// request with no process cache.
+fn probe_spans(
+    session: &Session<'_>,
+    function: &Function,
+) -> Result<Option<Arc<lookup::BodySpans>>> {
     let image = || {
         Ok(session
             .kept_image()?
             .as_ref()
             .ok()
             .map(|(_, image)| image.as_ref()))
-    };
-    let Some(cache) = session.cache else {
-        return lookup::probe_function_body(
-            session.root,
-            session.binary_id,
-            function.address,
-            address,
-            function.arm_mode(),
-            image,
-        );
     };
     // The graph the probe reads: a saved one, else one analyzed from the
     // image. Coverage kept from another graph is not reused.
@@ -3687,14 +3725,13 @@ fn probe_body(session: &Session<'_>, function: &Function, address: u64) -> Resul
         function.arm_mode(),
     )?;
     let key = (session.binary_id.to_owned(), function.address);
-    let kept = cache
-        .bodies
-        .lock()
-        .ok()
+    let kept = session
+        .cache
+        .and_then(|cache| cache.bodies.lock().ok())
         .and_then(|bodies| bodies.get(&key).cloned())
         .filter(|kept| kept.source == source);
     if let Some(kept) = kept {
-        return Ok(kept.covers(address));
+        return Ok(Some(kept));
     }
     let Some(spans) = lookup::function_body_spans(
         session.root,
@@ -3704,18 +3741,19 @@ fn probe_body(session: &Session<'_>, function: &Function, address: u64) -> Resul
         image,
     )?
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    let covered = spans.covers(address);
+    let spans = Arc::new(spans);
     if spans.spans.len() <= MAX_CACHED_BODY_SPANS
+        && let Some(cache) = session.cache
         && let Ok(mut bodies) = cache.bodies.lock()
     {
         if bodies.len() >= MAX_CACHED_BODIES && !bodies.contains_key(&key) {
             bodies.clear();
         }
-        bodies.insert(key, Arc::new(spans));
+        bodies.insert(key, Arc::clone(&spans));
     }
-    Ok(covered)
+    Ok(Some(spans))
 }
 
 fn function_at_row(index: &FunctionIndex, function: &Function) -> Value {
@@ -4260,30 +4298,47 @@ pub fn metadata(
         Ok(None) => query::absent(session.binary_id, request, None),
         Err(error) => query::absent(session.binary_id, request, Some(error)),
     };
-    if request.kind == "senders" && value["status"] != json!("not_found") {
-        let mut senders = Vec::new();
-        let addresses: Vec<String> = ["selector_references", "msgsend_stubs"]
+    if request.kind == "senders" && value["selector_references"].is_array() {
+        let addresses: Vec<&str> = ["selector_references", "msgsend_stubs"]
             .iter()
-            .flat_map(|key| value[*key].as_array().cloned().unwrap_or_default())
-            .filter_map(|address| address.as_str().map(str::to_owned))
+            .filter_map(|key| value[*key].as_array())
+            .flatten()
+            .filter_map(Value::as_str)
             .collect();
+        // A page may have both slots and stubs. Share a page of references
+        // across them, allowing at least one per target. More references
+        // are available from xrefs with that target's own cursor.
+        let limit = request
+            .limit
+            .min((MAX_PAGE / addresses.len().max(1)).max(1));
+        let mut senders = Vec::with_capacity(addresses.len());
+        let mut partial = false;
+        let mut more = false;
         for address in addresses {
-            let subject = parse_subject(&address)?;
-            let found = xrefs(session, &subject, 0, request.limit.clamp(1, MAX_PAGE))?;
+            let subject = parse_subject(address)?;
+            let found = xrefs_page(session, &subject, 0, limit, false)?;
             if found["status"] == json!("preparing") {
                 return Ok(found);
             }
-            if found["status"] != json!("complete") && value["status"] == json!("complete") {
-                value["status"] = json!("partial");
-            }
+            partial |= found["status"] != "complete";
+            more |= found["next_offset"].is_number();
             senders.push(json!({
                 "target": address,
                 "status": found["status"],
                 "total": found["total"],
+                "next_offset": found["next_offset"],
                 "references": found["references"],
             }));
         }
-        value["senders"] = json!(senders);
+        if partial && value["status"] == "complete" {
+            value["status"] = json!("partial");
+        }
+        if more {
+            value["sender_note"] = json!(
+                "Continue a target's references with xrefs at its address and next_offset. The outer cursor pages targets and implementations."
+            );
+        }
+        value["senders"] = Value::Array(senders);
     }
     Ok(value)
 }
@@ -4294,6 +4349,18 @@ pub fn xrefs(
     subject: &Subject,
     offset: usize,
     limit: usize,
+) -> Result<Value> {
+    xrefs_page(session, subject, offset, limit, true)
+}
+
+// A metadata sender row needs only the indexed references. The separate
+// data-word scan belongs to the detailed response of the xrefs command.
+fn xrefs_page(
+    session: &Session<'_>,
+    subject: &Subject,
+    offset: usize,
+    limit: usize,
+    include_data_words: bool,
 ) -> Result<Value> {
     ensure!(
         (1..=MAX_PAGE).contains(&limit),
@@ -4448,7 +4515,8 @@ pub fn xrefs(
     });
     // An address in data may be reached only through pointers in other
     // data: list the words that hold it.
-    if let Some(address) = data_address
+    if include_data_words
+        && let Some(address) = data_address
         && offset == 0
         && let Ok(Ok((snapshot, image))) = session.image()
         && !image.is_executable_address(address)
@@ -4950,7 +5018,54 @@ const STRING_NAVIGATION_ROWS_PER_CALLER: usize = 96;
 const STRING_NAVIGATION_SHARED_CALLEES: usize = 4;
 const STRING_NAVIGATION_SITES_PER_EDGE: usize = 2;
 
-fn string_reference_callers(index: &FunctionIndex, refs: &QuickRefs, address: u64) -> Value {
+/// A scan stops at the next indexed start even when control flow ended
+/// much earlier. Keep the observed site, but require instruction coverage
+/// before using such a range as evidence of who references a string.
+/// A request can list thousands of sites, so share each probe and bound
+/// the number of distinct bodies it may analyze.
+struct StringOwners<'a, 's> {
+    session: &'a Session<'s>,
+    bodies: BTreeMap<u64, Option<Arc<lookup::BodySpans>>>,
+}
+
+impl StringOwners<'_, '_> {
+    fn holder(&mut self, index: &FunctionIndex, site: &Row) -> Result<Function, &'static str> {
+        let ordinal = site.function.ok_or("not_indexed")?;
+        let function = index.function(ordinal as usize);
+        if function.address != site.source && function.extent_kind() == ExtentKind::NextStart {
+            if self.bodies.len() >= MAX_STRING_REFERENCES
+                && !self.bodies.contains_key(&function.address)
+            {
+                return Err("probe_limit");
+            }
+            let body = self.bodies.entry(function.address).or_insert_with(|| {
+                // Missing bytes or an unavailable graph prevent attribution,
+                // not publication of the independently indexed site.
+                probe_spans(self.session, &function).ok().flatten()
+            });
+            if !body.as_ref().ok_or("body_unavailable")?.covers(site.source) {
+                return Err("outside_recovered_body");
+            }
+        }
+        Ok(function)
+    }
+
+    fn unresolved(site: &Row, reason: &str) -> Value {
+        let mut row = json!({"source": hex(site.source), "kind": site.kind});
+        if site.function.is_some() {
+            row["ownership"] = json!("unresolved");
+            row["reason"] = json!(reason);
+        }
+        row
+    }
+}
+
+fn string_reference_callers(
+    index: &FunctionIndex,
+    refs: &QuickRefs,
+    address: u64,
+    owners: &mut StringOwners<'_, '_>,
+) -> Value {
     let (total_sites, sites) = refs.references_to(
         address,
         address.saturating_add(1),
@@ -4958,6 +5073,7 @@ fn string_reference_callers(index: &FunctionIndex, refs: &QuickRefs, address: u6
         STRING_NAVIGATION_CALL_SITES,
     );
     let mut callers: BTreeMap<u64, (Value, Vec<String>, BTreeSet<&'static str>)> = BTreeMap::new();
+    let mut unchecked = false;
     for site in sites {
         let via = match site.kind {
             RefKind::Call => "call",
@@ -4965,10 +5081,10 @@ fn string_reference_callers(index: &FunctionIndex, refs: &QuickRefs, address: u6
             RefKind::ConditionalBranch => "conditional_branch",
             _ => continue,
         };
-        let Some(ordinal) = site.function else {
+        let Ok(caller) = owners.holder(index, &site) else {
+            unchecked = true;
             continue;
         };
-        let caller = index.function(ordinal as usize);
         if caller.address == address && site.kind != RefKind::Call {
             continue;
         }
@@ -4980,8 +5096,9 @@ fn string_reference_callers(index: &FunctionIndex, refs: &QuickRefs, address: u6
         }
         kinds.insert(via);
     }
-    let truncated =
-        total_sites > STRING_NAVIGATION_CALL_SITES || callers.len() > STRING_NAVIGATION_CALLERS;
+    let truncated = unchecked
+        || total_sites > STRING_NAVIGATION_CALL_SITES
+        || callers.len() > STRING_NAVIGATION_CALLERS;
     let rows = callers
         .into_iter()
         .take(STRING_NAVIGATION_CALLERS)
@@ -5471,6 +5588,10 @@ fn find_string_impl(
         .collect();
     let shown = rows.len();
     let next_offset = (offset + shown < combined).then_some(offset + shown);
+    let mut owners = StringOwners {
+        session,
+        bodies: BTreeMap::new(),
+    };
     for (row, address, byte_length) in rows.iter_mut() {
         let (address, byte_length) = (*address, *byte_length);
         let Some(address) = address else {
@@ -5485,11 +5606,8 @@ fn find_string_impl(
         let mut functions: Vec<(u64, Value, Vec<String>)> = Vec::new();
         let mut loose: Vec<Value> = Vec::new();
         for reference in &found {
-            let holder = reference
-                .function
-                .map(|ordinal| index.function(ordinal as usize));
-            match holder {
-                Some(function) => {
+            match owners.holder(&index, reference) {
+                Ok(function) => {
                     let position = functions
                         .iter()
                         .position(|(address, _, _)| *address == function.address)
@@ -5505,10 +5623,7 @@ fn find_string_impl(
                         functions[position].2.push(hex(reference.source));
                     }
                 }
-                None => loose.push(json!({
-                    "source": hex(reference.source),
-                    "kind": reference.kind,
-                })),
+                Err(reason) => loose.push(StringOwners::unresolved(reference, reason)),
             }
         }
         // A reference inside a block split out of a function belongs to
@@ -5548,7 +5663,8 @@ fn find_string_impl(
         }
         if search.exact && combined == 1 && functions.len() <= STRING_NAVIGATION_FUNCTIONS {
             for (address, function, _) in &mut functions {
-                let navigation = string_reference_callers(&index, refs.as_ref(), *address);
+                let navigation =
+                    string_reference_callers(&index, refs.as_ref(), *address, &mut owners);
                 if let Some(callers) = navigation["rows"].as_array()
                     && callers.len() >= 2
                 {
@@ -5575,9 +5691,9 @@ fn find_string_impl(
                     let sites: Vec<u64> = found
                         .iter()
                         .filter(|reference| {
-                            reference.function.is_some_and(|ordinal| {
-                                index.function(ordinal as usize).address == *address
-                            })
+                            owners
+                                .holder(&index, reference)
+                                .is_ok_and(|f| f.address == *address)
                         })
                         .map(|reference| reference.source)
                         .collect();
@@ -5676,7 +5792,14 @@ fn find_string_impl(
     // Rows inside long runs: the pieces around the match, and the functions
     // that reach the match through pointers in data.
     for (row, found) in rows[first_inside..].iter_mut().zip(&inside.rows) {
-        inside.annotate(&mut row.0, found, refs.as_ref(), &index, max_references);
+        inside.annotate(
+            &mut row.0,
+            found,
+            refs.as_ref(),
+            &index,
+            max_references,
+            &mut owners,
+        );
     }
     for (row, _, _) in &mut rows {
         if let Some(functions) = row["functions"].as_array_mut() {
@@ -6151,6 +6274,7 @@ impl InsideRuns {
         refs: &QuickRefs,
         index: &FunctionIndex,
         max_references: usize,
+        owners: &mut StringOwners<'_, '_>,
     ) {
         // Referenced addresses inside the run: several mean the run packs
         // several strings without separators.
@@ -6208,15 +6332,29 @@ impl InsideRuns {
         // Pointer users.
         let mut slots: Vec<Value> = Vec::new();
         let mut users: Vec<(u64, Value)> = Vec::new();
-        let add_users = |slot: u64, chain: Vec<String>, users: &mut Vec<(u64, Value)>| {
+        let mut add_users = |slot: u64, chain: Vec<String>, users: &mut Vec<(u64, Value)>| {
             let chain_json = json!(chain);
             let (total, found) =
                 refs.references_to(slot, slot + self.pointer_width as u64, 0, max_references);
             for reference in &found {
-                let Some(ordinal) = reference.function else {
-                    continue;
+                let function = match owners.holder(index, reference) {
+                    Ok(function) => function,
+                    Err(reason) => {
+                        if reference.function.is_some() {
+                            let mut item = StringOwners::unresolved(reference, reason);
+                            item["pointer_chain"] = chain_json.clone();
+                            if row.get("other_references").is_none() {
+                                row["other_references"] = json!([]);
+                            }
+                            if let Some(other) = row["other_references"].as_array_mut()
+                                && other.len() < max_references
+                            {
+                                other.push(item);
+                            }
+                        }
+                        continue;
+                    }
                 };
-                let function = index.function(ordinal as usize);
                 match users
                     .iter_mut()
                     .find(|(address, _)| *address == function.address)
@@ -6329,6 +6467,10 @@ pub struct DecompileOptions {
     pub with_evidence: bool,
     /// Return only the text and original byte spans in each evidence row.
     pub compact_evidence: bool,
+    /// Read-only operator view. The stored pseudocode keeps exact SSE helpers.
+    pub readable_floats: bool,
+    /// Optional DOS word-level interpretation of the pinned function graph.
+    pub dos_abi: Option<crate::dos::Abi>,
     /// Treat an address as a function start without consulting the index.
     pub assume_entry: bool,
     /// When no function index exists yet, decompile an address that a
@@ -6347,6 +6489,8 @@ impl Default for DecompileOptions {
             max_bytes: DEFAULT_DECOMPILE_BYTES,
             with_evidence: false,
             compact_evidence: false,
+            readable_floats: false,
+            dos_abi: None,
             assume_entry: false,
             tables_first: false,
         }
@@ -6416,6 +6560,7 @@ fn attached(decompiled: Value) -> Value {
             "unmodeled_instructions",
             "unmodeled_instruction_count",
             "returns",
+            "prototype_basis",
         ] {
             if let Some(value) = decompilation.get(key) {
                 row["decompilation"][key] = value.clone();
@@ -6481,6 +6626,8 @@ pub fn attach_decompilations(
             max_bytes: max_bytes.min(remaining.get()),
             with_evidence: false,
             compact_evidence: false,
+            readable_floats: false,
+            dos_abi: None,
             assume_entry,
             tables_first: false,
         };
@@ -6554,6 +6701,8 @@ fn main_from_entry(session: &Session<'_>) -> Option<(u64, u64)> {
         max_bytes: 16 * 1024,
         with_evidence: false,
         compact_evidence: false,
+        readable_floats: false,
+        dos_abi: None,
         assume_entry: true,
         tables_first: false,
     };
@@ -6728,7 +6877,7 @@ pub fn decompile(
     // Only the caller vouches for an assumed entry. The image entry and a PE
     // export are known starts and do not come through here.
     if result["address_match"] == "assumed_entry"
-        && let Some(Ok(entry)) = result["address"].as_str().map(debugger::parse_hex)
+        && let Some(Ok(entry)) = result["address"].as_str().map(parse_hex)
         && let Some(graph) = result["graph"]["artifact_id"].as_str()
         && let Ok(Some(warning)) = assumed_entry_warning(session, entry, graph)
     {
@@ -6754,7 +6903,7 @@ fn undecided_calls(session: &Session<'_>, result: &Value) -> Vec<String> {
         return Vec::new();
     }
     let (Some(Ok(entry)), Some(graph)) = (
-        result["address"].as_str().map(debugger::parse_hex),
+        result["address"].as_str().map(parse_hex),
         result["graph"]["artifact_id"].as_str(),
     ) else {
         return Vec::new();
@@ -6997,6 +7146,26 @@ fn gba_assumed_mode(session: &Session<'_>, address: u64) -> Result<Option<(u64, 
         .map(|ordinal| index.function(ordinal))
         .find(|function| function.address == address)
         .and_then(|function| Some((address, function.arm_mode()?))))
+}
+
+/// The native header already records the origin of its types. A high
+/// confidence body is compatible with an assumed C prototype (#113).
+/// Inspect only the definition for this entry, never a call or a struct
+/// declaration. A page without the header makes no assertion.
+fn assumed_prototype(lines: &[crate::decompile::SourceLine], entry: u64) -> bool {
+    use crate::decompile::origin::Basis;
+    use crate::decompile::tokens::{EntityRef, TokenKind};
+    lines.iter().any(|line| {
+        line.text.ends_with(") {")
+            && line.tokens.iter().any(|token| {
+                token.kind == TokenKind::Function
+                    && token.entity == Some(EntityRef::Address { address: entry })
+            })
+            && line.tokens.iter().any(|token| {
+                matches!(token.kind, TokenKind::Type | TokenKind::Param)
+                    && token.basis == Basis::Assumed
+            })
+    })
 }
 
 fn decompile_function(
@@ -7276,8 +7445,36 @@ fn decompile_function(
     let mut returned = Vec::new();
     // Returned lines that end a path at the function's end (issue #24).
     let mut function_ends = 0_usize;
+    let dos_frame = if let Some(abi) = options.dos_abi {
+        let limits = lookup::SEMANTIC_GRAPH_LIMITS;
+        let (g, _) = store::load_function_graph(
+            session.root,
+            session.binary_id,
+            entry,
+            Some(&quick.graph.artifact_id),
+            limits.max_instructions,
+            limits.max_blocks,
+        )?;
+        Some(crate::dos::Frame::inspect(&g, abi)?)
+    } else {
+        None
+    };
+    let mut floats = readable_floats::View::default();
     'pages: loop {
-        for line in std::mem::take(&mut page.lines) {
+        for mut line in std::mem::take(&mut page.lines) {
+            if let Some(view) = &dos_frame {
+                view.render(&mut line);
+            }
+            if options.readable_floats {
+                floats.render(&mut line, || {
+                    session
+                        .image()
+                        .ok()?
+                        .as_ref()
+                        .ok()
+                        .map(|(_, image)| image.as_ref())
+                });
+            }
             if with_evidence && !control_attempted && ControlEvidence::origin(&line).is_some() {
                 control_attempted = true;
                 control_evidence = ControlEvidence::load(
@@ -7392,6 +7589,7 @@ fn decompile_function(
     } else {
         Default::default()
     };
+    let assumed_header = assumed_prototype(&returned, entry);
     *session.returned.borrow_mut() = Some(Arc::new(ReturnedLines {
         entry,
         artifact_id: artifact.artifact_id.clone(),
@@ -7452,6 +7650,18 @@ fn decompile_function(
             "indexed_starts": starts,
             "note": UNIFORM_ARM_MODE,
         });
+    }
+    if assumed_header {
+        result["decompilation"]["prototype_basis"] = json!("assumed");
+    }
+    if let Some(view) = dos_frame {
+        result["decompilation"]["dos_abi"] = json!(view);
+    }
+    if options.readable_floats {
+        result["decompilation"]["float_style"] = json!("readable");
+        result["decompilation"]["float_assumption"] = json!(
+            "Operators assume the default floating-point environment. SSE min/max keep their operand order."
+        );
     }
     if let Some(confidence) = &artifact.confidence {
         result["decompilation"]["confidence"] = json!(confidence);
@@ -8025,6 +8235,10 @@ mod brief {
                         "line_count",
                         "ir_status",
                         "confidence",
+                        "prototype_basis",
+                        "float_style",
+                        "float_assumption",
+                        "dos_abi",
                         "note",
                         "returns",
                         "function_end",
@@ -8626,9 +8840,11 @@ pub mod dataflow;
 mod objc_callers;
 
 /// The emulator tools: run a function, or run until an address.
+#[cfg(feature = "emulate")]
 pub mod emulate;
 
 /// The live-debugger tools: a GDB remote protocol connection per binary.
+#[cfg(feature = "debugger")]
 pub mod debugger;
 
 /// Excerpts of saved pseudocode around listed uses.
@@ -8640,6 +8856,7 @@ pub(crate) mod partial_reasons;
 /// Data symbols: section, decompilability, and the simple pointee, for
 /// `find_function`, `function_at` and `resolve_data`.
 mod data_symbols;
+mod readable_floats;
 pub use data_symbols::resolve_data;
 
 /// The base fixtures with a caller, a callee and a string reference.
@@ -8973,6 +9190,46 @@ mod tests {
             brief["partial_reasons"]["function_index"]["reasons"][0]["bytes"],
             1700
         );
+    }
+
+    #[test]
+    fn missing_go_name_explains_skipped_pcln_in_brief_and_full() {
+        // Name the second section .gopclntab and map it over .text.
+        // Ordinary symbol names are still available.
+        let mut bytes = fixtures::elf64();
+        bytes[0x4e0..0x4eb].copy_from_slice(b".gopclntab\0");
+        bytes[0x580..0x584].copy_from_slice(&0x60_u32.to_le_bytes());
+        bytes.copy_within(0x550..0x568, 0x590);
+        let scratch = fixtures::Scratch::new("onecall-go-skipped");
+        let id = import_fixture(&scratch.0, &bytes);
+        let open = opener(&scratch.0, &id);
+        let session = Session::new(&scratch.0, &id, &open);
+        let find = |name: &str| {
+            let query = NameQuery {
+                text: name.to_owned(),
+                ..NameQuery::default()
+            };
+            answered(&session, |s| find_function(s, &query, 0, 8))
+        };
+        let full = find("main.main");
+        assert_eq!(full["total"], 0);
+        let reasons = &full["index"]["completeness"]["reasons"];
+        assert!(
+            reasons.as_array().unwrap().iter().any(|row| {
+                row["warning"]
+                    .as_str()
+                    .is_some_and(|w| w.contains("file range 0x100..0x140 overlaps text file range"))
+            }),
+            "{full}"
+        );
+        let brief = shaped(Tool::FindFunction, Detail::Brief, full, false);
+        assert!(
+            brief["note"]
+                .as_str()
+                .unwrap()
+                .contains("Go PCLN metadata skipped")
+        );
+        assert_eq!(find("main")["matches"][0]["name"], "main");
     }
 
     /// A reference index partial only through its function index gets the
@@ -10010,6 +10267,53 @@ mod tests {
         );
         assert_eq!(later["address_match"], "elf_symbol");
         Ok(())
+    }
+
+    #[test]
+    fn find_string_keeps_the_site_but_does_not_give_a_gap_to_the_previous_function() {
+        let scratch = fixtures::Scratch::new("onecall-string-gap");
+        let root = &scratch.0;
+        let mut bytes = fixtures::elf64();
+        let size = 0x300 + 2 * 24 + 16;
+        bytes[size..size + 8].fill(0); // main ends at the next known entry
+        // nop; lea rax, [Hello]; ret; lea rax, [Hello]. Only one LEA
+        // belongs to main, although both sit before helper at 0x400110.
+        bytes[0x100..0x110].copy_from_slice(&[
+            0x90, 0x48, 0x8d, 0x05, 0xf8, 0, 0x20, 0, 0xc3, 0x48, 0x8d, 0x05, 0xf0, 0, 0x20, 0,
+        ]);
+        let binary_id = import_fixture(root, &bytes);
+        let open = opener(root, &binary_id);
+        let cache = IndexCache::default();
+        let mut session = Session::new(root, &binary_id, &open);
+        session.cache = Some(&cache);
+        let search = StringSearch {
+            text: "Hello, zword!".into(),
+            ..StringSearch::default()
+        };
+        let ask = |s: &Session<'_>| find_string(s, &search, 0, 8, 8);
+        let answer = answered(&session, ask);
+        let string = &answer["strings"][0];
+        assert_eq!(string["references_total"], 2, "{string}");
+        assert_eq!(string["functions"].as_array().unwrap().len(), 1, "{string}");
+        let main = &string["functions"][0];
+        assert_eq!(main["extent"], "next_start", "{string}");
+        assert_eq!(main["sites"], json!(["0x400101"]), "{string}");
+        let at = answered(&session, |s| function_at(s, 0x400109));
+        assert_eq!(at["match"], "unresolved", "{at}");
+        let other = &string["other_references"][0];
+        assert_eq!(other["source"], "0x400109", "{string}");
+        assert_eq!(other["ownership"], at["match"]);
+        assert_eq!(other["reason"], "outside_recovered_body");
+        let brief = shaped(Tool::FindString, Detail::Brief, answer.clone(), false);
+        assert_eq!(&brief["strings"][0]["other_references"][0], other);
+        let closed = || -> Result<(PathBuf, OpenedImage)> { bail!("cached probe reopened image") };
+        let mut warm = Session::new(root, &binary_id, &closed);
+        warm.cache = Some(&cache);
+        assert_eq!(answered(&warm, ask), answer);
+        assert_eq!(
+            answered(&Session::new(root, &binary_id, &open), ask),
+            answer
+        );
     }
 
     #[test]
@@ -12268,6 +12572,146 @@ mod tests {
             note.contains("call, jump, or conditional branch") && note.contains("not evidence"),
             "{note}"
         );
+    }
+
+    #[test]
+    fn thumb_pic_sites_and_adr_strings_agree_with_their_decompiled_arguments() {
+        let mut arm = fixtures::elf32();
+        arm[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        arm[18..20].copy_from_slice(&40u16.to_le_bytes());
+        for (at, value) in [
+            (24, 0x101u32),
+            (36, 0x05000000),
+            (60, 0),
+            (64, 0),
+            (0x154, 0x101),
+            (0x158, 12),
+            (0x234, 0x100),
+            (0x23c, 0x20),
+            (0x25c, 0x120),
+        ] {
+            arm[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        // push {r4,lr}; ldr r0,[pc,#8]; add r0,pc; adr r1,inline;
+        // blx r2; pop {r4,pc}. 0x108 + 0x18 = .rodata.
+        arm[0x100..0x110].copy_from_slice(&[
+            0x10, 0xb5, 2, 0x48, 0x78, 0x44, 2, 0xa1, 0x90, 0x47, 0x10, 0xbd, 0x18, 0, 0, 0,
+        ]);
+        arm[0x110..0x117].copy_from_slice(b"inline\0");
+        for variant in ["clean", "writable", "relative", "symbol"] {
+            let mut bytes = arm.clone();
+            match variant {
+                "writable" => bytes[76] = 7,
+                "relative" | "symbol" => {
+                    bytes[0x320] = 2; // SHF_ALLOC on the .rel.plt section
+                    bytes[0x1a0..0x1a4].copy_from_slice(&0x10cu32.to_le_bytes());
+                    let info = if variant == "relative" { 23u32 } else { 0x102 };
+                    bytes[0x1a4..0x1a8].copy_from_slice(&info.to_le_bytes());
+                }
+                _ => {}
+            }
+            let scratch = fixtures::Scratch::new(&format!("onecall-thumb-pic-{variant}"));
+            let binary = import_fixture(&scratch.0, &bytes);
+            let open = opener(&scratch.0, &binary);
+            let session = Session::new(&scratch.0, &binary, &open);
+            for (text, pc) in [("Hello, elf32!", "0x104"), ("inline", "0x106")] {
+                let search = StringSearch {
+                    text: text.into(),
+                    ..StringSearch::default()
+                };
+                let found = answered(&session, |s| find_string(s, &search, 0, 8, 8));
+                let string = &found["strings"][0];
+                if variant == "clean" || pc == "0x106" {
+                    assert_eq!(
+                        found["strings"].as_array().unwrap().len(),
+                        1,
+                        "{variant} {found}"
+                    );
+                    assert_eq!(string["references_total"], 1, "{variant} {found}");
+                    assert_eq!(
+                        string["functions"][0]["sites"],
+                        json!([pc]),
+                        "{variant} {found}"
+                    );
+                } else {
+                    assert_eq!(string["references_total"], 0, "{variant} {found}");
+                }
+            }
+            let answer = answered(&session, |s| {
+                decompile(s, &Subject::Address(0x100), DecompileOptions::default())
+            });
+            let body = answer["pseudocode"].as_str().unwrap_or_default();
+            assert_eq!(
+                body.contains("\"Hello, elf32!\""),
+                variant == "clean",
+                "{variant} {answer}"
+            );
+            assert_eq!(
+                body.contains("\"inline\""),
+                variant != "writable",
+                "{variant} {answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn decoded_template_names_find_their_definition_on_arm_elf_and_both_macs() {
+        // A scalar leaf and the table spelling of void f<int>(). A Mach-O
+        // table adds its own underscore to the Itanium prefix.
+        const SYMBOL: &[u8] = b"_Z1fIiEvv\0";
+        const RET: &[u8] = &[0xc0, 0x03, 0x5f, 0xd6];
+        let mut arm = fixtures::elf32();
+        arm[18..20].copy_from_slice(&40u16.to_le_bytes());
+        arm[36..40].copy_from_slice(&0x05000000u32.to_le_bytes());
+        arm[0x100..0x104].copy_from_slice(&[0x1e, 0xff, 0x2f, 0xe1]); // bx lr
+        arm[0x158..0x15c].copy_from_slice(&4u32.to_le_bytes());
+        arm[0x161..0x161 + SYMBOL.len()].copy_from_slice(SYMBOL);
+        arm[0x23c..0x240].copy_from_slice(&4u32.to_le_bytes()); // sh_size of .text
+        arm[0x2b4..0x2b8].copy_from_slice(&16u32.to_le_bytes()); // .strtab
+        let mut a64 = fixtures::elf64();
+        a64[18..20].copy_from_slice(&183u16.to_le_bytes());
+        a64[0x100..0x104].copy_from_slice(RET);
+        a64[0x36d..0x36d + SYMBOL.len()].copy_from_slice(SYMBOL);
+        a64[0x330..0x334].copy_from_slice(&13u32.to_le_bytes());
+        a64[0x348..0x34c].copy_from_slice(&1u32.to_le_bytes());
+        let mut mac = fixtures::macho64();
+        mac[0x410..0x414].copy_from_slice(&32u32.to_le_bytes());
+        mac[0x460] = b'_';
+        mac[0x461..0x461 + SYMBOL.len()].copy_from_slice(SYMBOL);
+        let mut silicon = mac.clone();
+        silicon[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        silicon[8..12].fill(0);
+        silicon[0x300..0x304].copy_from_slice(RET);
+        for (tag, bytes, address, symbol) in [
+            ("elf32", arm, "0x8048100", "_Z1fIiEvv"),
+            ("elf64", a64, "0x400100", "_Z1fIiEvv"),
+            ("mac", mac, "0x100000300", "__Z1fIiEvv"),
+            ("silicon", silicon, "0x100000300", "__Z1fIiEvv"),
+        ] {
+            let scratch = fixtures::Scratch::new(&format!("onecall-template-{tag}"));
+            let binary_id = import_fixture(&scratch.0, &bytes);
+            let open = opener(&scratch.0, &binary_id);
+            let session = Session::new(&scratch.0, &binary_id, &open);
+            let query = NameQuery {
+                text: "f_int".into(),
+                ..NameQuery::default()
+            };
+            let answer = answered(&session, |s| find_function(s, &query, 0, 8));
+            assert_eq!(answer["matches"][0]["address"], address, "{tag} {answer}");
+            assert_eq!(answer["matches"][0]["name"], symbol, "{tag} {answer}");
+            let answer = answered(&session, |s| {
+                decompile(
+                    s,
+                    &Subject::Name("f_int".into()),
+                    DecompileOptions::default(),
+                )
+            });
+            assert_eq!(answer["address"], address, "{tag} {answer}");
+            assert!(
+                answer["pseudocode"].as_str().unwrap().contains(" f_int("),
+                "{tag} {answer}"
+            );
+        }
     }
 
     /// A C++ name pseudocode prints decoded is found by that spelling, and

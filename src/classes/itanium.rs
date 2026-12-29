@@ -209,6 +209,81 @@ pub(super) fn mingw_pseudo_relocations(data: &mut Data, symbols: &Symbols, base:
 const CLASS_NAME: &str = "N10__cxxabiv117__class_type_infoE";
 const SI_CLASS_NAME: &str = "N10__cxxabiv120__si_class_type_infoE";
 const VMI_CLASS_NAME: &str = "N10__cxxabiv121__vmi_class_type_infoE";
+const RUNTIME_NAMES: [(&str, &str); 3] = [
+    (CLASS_NAME, "class"),
+    (SI_CLASS_NAME, "si_class"),
+    (VMI_CLASS_NAME, "vmi_class"),
+];
+
+/// Mach-O keeps the character arrays in __TEXT, outside the data blocks.
+/// Keep only exact, terminated runtime names from non-instruction sections.
+/// A name is a search key, not evidence of any individual class.
+fn runtime_names(image: &Image, data: &Data) -> (BTreeMap<u64, &'static str>, bool) {
+    let mut names = BTreeMap::new();
+    let mut scan = |base: u64, bytes: &[u8]| {
+        for (offset, &byte) in bytes.iter().enumerate() {
+            if byte != b'N' || !bytes[offset..].starts_with(b"N10__cxxabiv1") {
+                continue;
+            }
+            for (name, kind) in RUNTIME_NAMES {
+                if bytes[offset..]
+                    .strip_prefix(name.as_bytes())
+                    .and_then(|tail| tail.first())
+                    == Some(&0)
+                {
+                    if names.len() >= 128 {
+                        return false;
+                    }
+                    names.insert(base + offset as u64, kind);
+                }
+            }
+        }
+        true
+    };
+    for (start, bytes) in &data.blocks {
+        if !scan(*start, bytes) {
+            return (names, true);
+        }
+    }
+    if let Some(table) = &data.fixups {
+        let mut remaining = super::MAX_DATA_BYTES;
+        let mut windows = 0;
+        for section in &table.sections {
+            if section.segment != "__TEXT"
+                || section.flags & 0x8000_0400 != 0
+                || !matches!(
+                    section.name.as_str(),
+                    "__cstring" | "__const" | "__const_coal"
+                )
+            {
+                continue;
+            }
+            let Some(end) = section.address.checked_add(section.size) else {
+                continue;
+            };
+            let mut at = section.address;
+            while at < end {
+                if remaining == 0 || windows == 2048 {
+                    return (names, true);
+                }
+                let n = (end - at).min(remaining.min(super::READ_WINDOW) as u64) as usize;
+                windows += 1;
+                remaining -= n;
+                let Ok(read) = image.read_mapped_bytes(at, n) else {
+                    break;
+                };
+                if !scan(at, &read.bytes) {
+                    return (names, true);
+                }
+                at += n as u64;
+                if at < end && n > VMI_CLASS_NAME.len() {
+                    at -= VMI_CLASS_NAME.len() as u64;
+                }
+            }
+        }
+    }
+    (names, false)
+}
 
 /// Typeinfo objects of an image that defines the typeinfo classes itself,
 /// by address, with their kind, and whether a bound cut the scan.
@@ -231,14 +306,22 @@ const VMI_CLASS_NAME: &str = "N10__cxxabiv121__vmi_class_type_infoE";
 /// before it, is the class's vtable; and a word equal to that vtable's
 /// address point is the first word of a typeinfo object of that kind. Every
 /// step is read from the image's bytes; no name is invented.
-pub(super) fn defined_typeinfos(data: &Data) -> (BTreeMap<u64, &'static str>, bool) {
-    const NAMES: [(&str, &str); 3] = [
-        (CLASS_NAME, "class"),
-        (SI_CLASS_NAME, "si_class"),
-        (VMI_CLASS_NAME, "vmi_class"),
-    ];
+pub(super) fn defined_typeinfos(
+    data: &Data,
+    image: Option<&Image>,
+) -> (BTreeMap<u64, &'static str>, bool) {
+    // PE retains its existing direct reads. For images with neither a
+    // bind nor a runtime definition, reject absent names before walking
+    // every possible pointer and looking up its relocations.
+    let (names, mut truncated) = image
+        .map(|image| runtime_names(image, data))
+        .unwrap_or_default();
+    if image.is_some() && names.is_empty() {
+        return (BTreeMap::new(), truncated);
+    }
+    let apple_flag = image
+        .is_some_and(|image| image.info.format == "macho" && image.info.architecture == "aarch64");
     // Typeinfo objects of the typeinfo classes themselves.
-    let mut truncated = false;
     let mut objects: BTreeMap<u64, &'static str> = BTreeMap::new();
     for word in data.words() {
         if objects.len() >= 64 {
@@ -251,7 +334,18 @@ pub(super) fn defined_typeinfos(data: &Data) -> (BTreeMap<u64, &'static str>, bo
         let Some(object) = word.checked_sub(data.word) else {
             continue;
         };
-        for &(name, kind) in &NAMES {
+        if image.is_some() {
+            let address = if apple_flag {
+                value & !(1 << 63)
+            } else {
+                value
+            };
+            if let Some(&kind) = names.get(&address) {
+                objects.insert(object, kind);
+            }
+            continue;
+        }
+        for (name, kind) in RUNTIME_NAMES {
             let name = name.as_bytes();
             if data
                 .bytes(value, name.len() + 1)
@@ -286,6 +380,16 @@ pub(super) fn defined_typeinfos(data: &Data) -> (BTreeMap<u64, &'static str>, bo
             continue;
         }
         if let Some(address) = word.checked_add(data.word) {
+            // In the absence of symbols, require an actual dispatch
+            // target. A stray pair of words is insufficient.
+            if image.is_some()
+                && (data.relocated(previous)
+                    || !data
+                        .pointer(address)
+                        .is_some_and(|code| code_target(data, image, code).is_some()))
+            {
+                continue;
+            }
             kinds.insert(address, kind);
         }
     }
@@ -363,11 +467,17 @@ fn typeinfos(image: &Image, data: &Data, symbols: &Symbols) -> (BTreeMap<u64, &'
             }
         }
     }
-    // A MinGW PE image that links the C++ runtime statically states the
-    // typeinfo classes in data alone (see [`defined_typeinfos`]); a bind or
-    // symbol that already gives an address's kind is kept.
-    if image.info.format == "pe" {
-        let (structural, cut) = defined_typeinfos(data);
+    // An embedded, stripped C++ runtime can describe its own typeinfo
+    // classes. On ELF and Mach-O only fall back when there were no direct
+    // answers at all. Preserve MinGW's per-object supplementation.
+    let pe = image.info.format == "pe";
+    if pe
+        || (found.is_empty()
+            && matches!(image.info.format.as_str(), "elf" | "macho")
+            && !data.blocks.is_empty()
+            && image.info.encryption.is_none())
+    {
+        let (structural, cut) = defined_typeinfos(data, (!pe).then_some(image));
         truncated |= cut;
         for (address, kind) in structural {
             found.entry(address).or_insert(kind);
@@ -396,6 +506,37 @@ pub(super) fn base_ref(data: &Data, at: u64, names: &Names) -> Option<BaseRef> {
     data.pointer(at)
         .filter(|&address| address != 0)
         .map(BaseRef::Local)
+}
+
+/// In an ARM32 function pointer bit zero selects Thumb. Only normalize
+/// code pointers, after rejecting conflicts with mapping symbols.
+fn code_target(data: &Data, image: Option<&Image>, raw: u64) -> Option<u64> {
+    use crate::arm32::{ArmLocation, ArmMode};
+    let Some(image) =
+        image.filter(|image| image.info.format == "elf" && image.info.architecture == "arm")
+    else {
+        return data.is_code(raw).then_some(raw);
+    };
+    let pc = raw & !1;
+    let mode = if raw & 1 != 0 {
+        ArmMode::Thumb
+    } else {
+        ArmMode::Arm
+    };
+    if pc == 0
+        || (mode == ArmMode::Arm && pc & 3 != 0)
+        || !data.is_code(pc)
+        || !image.is_executable_address(pc)
+        || image
+            .arm32_location(pc)
+            .is_some_and(|where_| where_ != ArmLocation::Code(mode))
+        || image
+            .arm32_symbol_mode(pc)
+            .is_some_and(|declared| declared != mode)
+    {
+        return None;
+    }
+    Some(pc)
 }
 
 pub(super) fn read(
@@ -571,8 +712,9 @@ pub(super) fn read(
         if inside_typeinfo(at) {
             return None;
         }
-        if let Some(value) = data.pointer(at)
-            && data.is_code(value)
+        if let Some(value) = data
+            .pointer(at)
+            .and_then(|value| code_target(data, Some(image), value))
         {
             return Some(SlotTarget::Code(value));
         }
@@ -592,10 +734,7 @@ pub(super) fn read(
             }
             return Some(SlotTarget::Import(name.to_owned()));
         }
-        match data.pointer(at) {
-            Some(value) if data.is_code(value) => Some(SlotTarget::Code(value)),
-            _ => None,
-        }
+        None
     };
     for (word, class, offset_to_top) in headers {
         if model.vtables.len() >= MAX_VTABLES {
@@ -785,6 +924,69 @@ mod fuzz_regressions {
 
     use crate::classes::{Abi, ClassModel, Data, Symbols};
     use crate::image::Image;
+
+    #[test]
+    fn a_stripped_runtime_requires_its_table_and_yields_to_direct_evidence() {
+        for file in ["hier-gcc-O2", "hier-macho-O2.dylib"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/classes")
+                .join(file);
+            let image = Image::open(&path).unwrap();
+            let symbols = Symbols {
+                data: HashMap::new(),
+                imports: HashMap::new(),
+                functions: Vec::new(),
+            };
+            let mut data = Data::read(&image);
+            data.fixups = None;
+            data.bound.clear();
+            data.defined.clear();
+            data.relative.clear();
+            data.code = vec![(0x5000, 0x5050)];
+            let mut bytes = vec![0u8; 0x140];
+            bytes[0x100..0x122].copy_from_slice(b"N10__cxxabiv117__class_type_infoE\0");
+            bytes[0x130..0x137].copy_from_slice(b"5Gauge\0");
+            data.blocks = vec![(0x2000, bytes)];
+            let name_flag = if file.ends_with("dylib") {
+                1u64 << 63
+            } else {
+                0
+            };
+            // The loader supplies every pointer. Only the name bytes and
+            // the offset-to-top words are taken directly from the block.
+            data.relative.extend([
+                (0x2008, 0x2040),
+                (0x2010, 0x5000),
+                (0x2040, 0x2010),
+                (0x2048, 0x2100 | name_flag),
+                (0x2060, 0x2010),
+                (0x2068, 0x2130),
+                (0x2088, 0x2060),
+                (0x2090, 0x5010),
+            ]);
+            let mut model = ClassModel::empty(&image);
+            super::read(&image, &data, &symbols, &mut model, &super::Names::new());
+            model.finish();
+            assert!(model.class("Gauge").is_some(), "{file} {model:?}");
+            assert!(model.slot_functions.contains_key(&0x5010), "{file}");
+            data.bound.insert(0x2060, super::SI_CLASS.to_owned());
+            let (found, cut) = super::typeinfos(&image, &data, &symbols);
+            assert!(!cut);
+            assert_eq!(
+                found.into_iter().collect::<Vec<_>>(),
+                [(0x2060, "si_class")]
+            );
+            data.bound.clear();
+            data.relative.insert(0x2010, 0x2130); // first slot points at data
+            assert!(super::typeinfos(&image, &data, &symbols).0.is_empty());
+            data.relative.insert(0x2010, 0x5000);
+            data.relative.insert(0x2000, 0x5000); // relocated top offset
+            assert!(super::typeinfos(&image, &data, &symbols).0.is_empty());
+            data.relative.remove(&0x2000);
+            data.blocks[0].1[0x121] = 1; // no terminator at the expected end
+            assert!(super::typeinfos(&image, &data, &symbols).0.is_empty());
+        }
+    }
 
     #[test]
     fn a_type_info_at_the_top_of_the_address_space_is_skipped() {

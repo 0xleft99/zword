@@ -143,6 +143,7 @@ impl Windows {
 }
 
 struct Proof {
+    local_fh3: bool,
     kind: ScopeKind,
     cookie: CookieRecord,
     /// What the identification rests on: see `handler_kind::Identified`.
@@ -458,7 +459,11 @@ fn handler_exports(
     (Some(PeString { text, file_offset }), named)
 }
 
-pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'static str> {
+pub(super) fn build(
+    image: &Image,
+    rule: UnwindRule,
+    local_handlers: bool,
+) -> Result<KindIndex, &'static str> {
     let unwind_in_code = rule.in_code;
     // Populate these caches before locking the backing file. File clones can
     // share a seek position with other readers of the same Image.
@@ -697,6 +702,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
         let reason = match handler_kind::identify(rva, &lookup) {
             Ok(found) => {
                 return Ok(Proof {
+                    local_fh3: false,
                     kind: found.kind,
                     cookie: found.cookie,
                     slot: found.name.as_ref().and_then(|name| name.slot_address),
@@ -721,6 +727,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
             true,
         ) {
             return Ok(Proof {
+                local_fh3: false,
                 kind: proof.kind,
                 cookie: if proof.gs_after_scope {
                     CookieRecord::AfterScopeTable
@@ -743,6 +750,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
             segments,
         ) {
             return Ok(Proof {
+                local_fh3: false,
                 kind: ScopeKind::GsCheck,
                 cookie: CookieRecord::AtData,
                 provenance: TEMPLATE.to_owned(),
@@ -751,34 +759,60 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
                 cookie_routines: None,
             });
         }
+        let named_unwind_slot = |slot_rva: u64| {
+            let slot = base.checked_add(slot_rva)?;
+            let import = imports.get(&slot)?;
+            let (file_offset, bytes) = reader.mapped_data(slot_rva, 8)?;
+            (import.table == PeImportTable::Ordinary
+                && import.slot_address == slot
+                && import.iat_file_offset == file_offset
+                && import.library.text.eq_ignore_ascii_case("kernel32.dll")
+                && import
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.text == "RtlUnwindEx"))
+            .then(|| ScopeEvidence {
+                address: slot,
+                file_offset,
+                bytes: bytes.to_vec(),
+            })
+        };
         if let Some(witnesses) = c_scope_dispatcher::prove_c_scope_handler(
             rva,
             base,
             read_code,
             verified_size,
-            |slot_rva| {
-                let slot = base.checked_add(slot_rva)?;
-                let import = imports.get(&slot)?;
-                let (file_offset, bytes) = reader.mapped_data(slot_rva, 8)?;
-                (import.table == PeImportTable::Ordinary
-                    && import.slot_address == slot
-                    && import.iat_file_offset == file_offset
-                    && import.library.text.eq_ignore_ascii_case("kernel32.dll")
-                    && import
-                        .name
-                        .as_ref()
-                        .is_some_and(|name| name.text == "RtlUnwindEx"))
-                .then(|| ScopeEvidence {
-                    address: slot,
-                    file_offset,
-                    bytes: bytes.to_vec(),
-                })
-            },
+            named_unwind_slot,
         ) {
             return Ok(Proof {
+                local_fh3: false,
                 kind: ScopeKind::C,
                 cookie: CookieRecord::None,
                 provenance: TEMPLATE.to_owned(),
+                slot: None,
+                witnesses,
+                cookie_routines: None,
+            });
+        }
+        if local_handlers
+            && let Some(witnesses) = c_scope_dispatcher::structural::prove(
+                rva,
+                base,
+                read_code,
+                verified_size,
+                named_unwind_slot,
+                |rva| {
+                    base.checked_add(rva)
+                        .is_some_and(|slot| !imports.contains_key(&slot))
+                        && read_data(rva, 8).is_some()
+                },
+            )
+        {
+            return Ok(Proof {
+                local_fh3: false,
+                kind: ScopeKind::C,
+                cookie: CookieRecord::None,
+                provenance: c_scope_dispatcher::structural::PROVENANCE.to_owned(),
                 slot: None,
                 witnesses,
                 cookie_routines: None,
@@ -808,6 +842,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
             })
         {
             return Ok(Proof {
+                local_fh3: false,
                 kind: ScopeKind::Fh4,
                 cookie: if local.gs_after_funcinfo {
                     CookieRecord::AfterWord
@@ -817,6 +852,19 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
                 provenance: TEMPLATE.to_owned(),
                 slot: None,
                 witnesses: local.witnesses,
+                cookie_routines: None,
+            });
+        }
+        if local_handlers
+            && let Some(witnesses) = super::fh3_handler::prove(rva, base, read_code, verified_size)
+        {
+            return Ok(Proof {
+                local_fh3: true,
+                kind: ScopeKind::Fh3,
+                cookie: CookieRecord::None,
+                slot: None,
+                provenance: super::fh3_handler::PROVENANCE.to_owned(),
+                witnesses,
                 cookie_routines: None,
             });
         }
@@ -1270,6 +1318,76 @@ fn find_throw_slot(
     Some(slot)
 }
 
+/// Small FH3 catch routines need not have a state change of their own.
+/// Retrieve just the exact runtime row and the unwind record through
+/// HandlerData. The caller validates both against an already verified
+/// parent FuncInfo. This path does not imply an IP state for the child.
+pub(super) fn fh3_peer(
+    image: &Image,
+    index: &KindIndex,
+    entry: u64,
+) -> Option<(u64, [ScopeEvidence; 2])> {
+    let rva = u32::try_from(entry.checked_sub(index.base)?).ok()?;
+    let n = index.owners.binary_search_by_key(&rva, |o| o.start).ok()?;
+    let owner = &index.owners[n];
+    let OwnerState::Handler(slot) = owner.state else {
+        return None;
+    };
+    let (_, proof) = index.handlers.get(slot as usize)?;
+    let proof = proof.as_ref().ok()?;
+    if !index.runtime_is_read_only
+        || proof.kind != ScopeKind::Fh3
+        || proof.cookie != CookieRecord::None
+    {
+        return None;
+    }
+    let row = index
+        .directory
+        .start
+        .checked_add(12 * u64::from(owner.row))?;
+    let end = owner.handler_word.checked_add(8)?;
+    let len = usize::try_from(end.checked_sub(owner.unwind)?).ok()?;
+    if end > owner.data_end
+        || !(12..=256).contains(&len)
+        || row.checked_add(12)? > index.directory.end
+    {
+        return None;
+    }
+    // Use the directory's own immutable-row reader. Jump table
+    // lookups deliberately exclude metadata reserved by the loader.
+    let file = image.file.lock().ok()?.try_clone().ok()?;
+    let cache = ReadCache::new(file);
+    let reader = Reader {
+        file: &cache,
+        segments: &image.info.segments,
+        base: index.base,
+        directory: index.directory.clone(),
+        writes: index.writes.as_deref(),
+        unwind_in_code: index.unwind_in_code,
+        windows: None,
+    };
+    let at = u64::from(owner.unwind);
+    let size = len as u64;
+    if !reader.immutable(row, 12) || !reader.immutable(at, size) {
+        return None;
+    }
+    let offset = index
+        .runtime_offset
+        .checked_add(12 * u64::from(owner.row))?;
+    let descriptor = ScopeEvidence {
+        address: index.base.checked_add(row)?,
+        file_offset: offset,
+        bytes: reader.read(offset, 12)?.to_vec(),
+    };
+    let (file_offset, raw) = reader.unwind_data(at, size)?;
+    let unwind = ScopeEvidence {
+        address: index.base.checked_add(at)?,
+        file_offset,
+        bytes: raw.to_vec(),
+    };
+    Some((index.base, [descriptor, unwind]))
+}
+
 /// Decode the handler data of an owner that declares a handler.
 fn decode_owner(
     image: &Image,
@@ -1466,6 +1584,16 @@ fn decode_owner(
                 })
                 .flatten();
             let mut parsed = fh3::parse_general(table_rva, base, read_table, is_code)?;
+            if proof.local_fh3 {
+                fh3::validate_local(
+                    start..end,
+                    base,
+                    read_table,
+                    |rva| reader.original_code(rva, 1).is_some(),
+                    &parsed,
+                    &mut witnesses,
+                )?;
+            }
             if let Some((continuations, supporting)) = narrow {
                 targets = continuations;
                 witnesses.extend(supporting);
@@ -1656,7 +1784,7 @@ mod measure {
             .collect();
         // `AnalysisProfile::Current`, which the graphs below use with
         // proven rethrows, also reads unwind records in read-only code.
-        let index = build(&image, prove_rethrows.into()).unwrap();
+        let index = build(&image, prove_rethrows.into(), false).unwrap();
         let mut census = handler_census(&index);
         census.sort_by_key(|row| std::cmp::Reverse(row.2));
         for (address, what, owners) in census {

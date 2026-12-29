@@ -68,18 +68,7 @@ impl Location {
     }
 }
 
-/// A `0x` hexadecimal address.
-pub fn parse_hex(text: &str) -> Result<u64> {
-    let digits = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .ok_or_else(|| anyhow::anyhow!("address {text:?} must start with 0x"))?;
-    ensure!(
-        (1..=16).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit()),
-        "address {text:?} must have 1 to 16 hexadecimal digits"
-    );
-    Ok(u64::from_str_radix(digits, 16)?)
-}
+pub use super::parse_hex;
 
 /// One debugger action.
 #[derive(Debug, Clone)]
@@ -2132,11 +2121,12 @@ fn pseudocode_line(session: &Session<'_>, entry: u64, address: u64, detail: Deta
 }
 
 /// The command-line options of `zword debug`.
-#[derive(clap::Args, Debug, Clone)]
+#[derive(Debug, Clone)]
+#[cfg_attr(zword_commands, derive(clap::Args))]
 pub struct DebugArgs {
     /// A Unix-domain socket path the debug server listens on (for example
     /// qemu-aarch64 -g /tmp/q.sock). Unix hosts only.
-    #[arg(long, conflicts_with = "command")]
+    #[cfg_attr(zword_commands, arg(long, conflicts_with = "command"))]
     pub socket: Option<String>,
     /// Actions in order: stop, state, regs[:NAME,...], mem:LOC:LEN,
     /// breakpoints, break:LOC, hbreak:LOC, clear:LOC, hclear:LOC, continue,
@@ -2145,31 +2135,34 @@ pub struct DebugArgs {
     /// the end a program started by the command after -- is killed, and a
     /// --socket server is detached from, unless the last action is detach
     /// or kill.
-    #[arg(long = "do")]
+    #[cfg_attr(zword_commands, arg(long = "do"))]
     pub actions: Vec<String>,
     /// Milliseconds a continue, step, wait or interrupt waits (at most 30000).
-    #[arg(long, default_value_t = debugger::DEFAULT_TIMEOUT_MS)]
+    #[cfg_attr(zword_commands, arg(long, default_value_t = debugger::DEFAULT_TIMEOUT_MS))]
     pub timeout_ms: u64,
     /// The slide of the image in the process (run-time minus static
     /// address), instead of what the server reports. May be negative.
-    #[arg(long, allow_hyphen_values = true, conflicts_with = "load_address")]
+    #[cfg_attr(
+        zword_commands,
+        arg(long, allow_hyphen_values = true, conflicts_with = "load_address")
+    )]
     pub slide: Option<String>,
     /// The run-time address of the image's lowest segment.
-    #[arg(long)]
+    #[cfg_attr(zword_commands, arg(long))]
     pub load_address: Option<String>,
     /// The binary is this shared object in the process (its svr4 name or
     /// file name).
-    #[arg(long)]
+    #[cfg_attr(zword_commands, arg(long))]
     pub module: Option<String>,
     /// With --module, when the library is not mapped at the first stop: run
     /// the program to its entry point (its loader and library initialisers
     /// execute). Without this the program is never resumed by the open.
-    #[arg(long, requires = "module")]
+    #[cfg_attr(zword_commands, arg(long, requires = "module"))]
     pub advance: bool,
     /// The debug server command, run with its standard input and output as
     /// the connection, after `--` (for example -- gdbserver - ./prog). zword
     /// runs exactly this command, which starts the program.
-    #[arg(last = true)]
+    #[cfg_attr(zword_commands, arg(last = true))]
     pub command: Vec<String>,
 }
 

@@ -102,6 +102,17 @@ impl MachO {
         self.i32(field, (target as i64 - field as i64) as i32);
     }
 
+    /// Declare a protected file range. Tests put ordinary sentinel data
+    /// there so they can tell if a parser consumed bytes it should skip.
+    pub fn encryption(&mut self, file_offset: u32, size: u32, cryptid: u32) {
+        self.extra_commands.push(
+            [0x2c, 24, file_offset, size, cryptid, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+        );
+    }
+
     pub fn finish(&self) -> Vec<u8> {
         let mut commands = Vec::new();
         let mut ncmds = 0_u32;

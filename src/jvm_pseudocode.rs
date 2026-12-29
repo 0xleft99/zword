@@ -1,10 +1,18 @@
 use std::collections::{HashMap, VecDeque};
-use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
 
-use crate::jvm::{JvmError, JvmInstruction, JvmOperand, JvmPseudocodeInput, JvmValueKind};
+use crate::jvm::{
+    JvmError, JvmInstruction, JvmOperand, JvmPseudocodeInput, JvmValueKind, PseudocodeProfile,
+    bytes_hex,
+};
 use crate::jvm_ops::{JvmAction, JvmEffect, classify};
+
+#[cfg(test)]
+mod invocation_tests;
+mod locals;
+#[cfg(test)]
+mod locals_tests;
 
 const MAX_STACK_VALUES: usize = 262_144;
 pub(crate) const MAX_RAW_BYTES: usize = 1024;
@@ -135,19 +143,12 @@ impl Flow<'_> {
                 ..
             }) => {
                 add(*default_target_offset);
-                let padding = (4 - (row.offset + 1) % 4) % 4;
-                let first_offset = 1 + padding + if row.opcode == 0xaa { 12 } else { 8 };
-                let size = if row.opcode == 0xaa { 4 } else { 8 };
-                if raw.len() != first_offset + case_count * size {
+                if crate::jvm::visit_switch_targets(raw, row.offset, row.opcode, *case_count, add)
+                    .is_err()
+                {
                     result.diagnose("failed", || {
                         format!("L{}: inconsistent switch span", row.offset)
                     });
-                } else {
-                    for entry in raw[first_offset..].chunks_exact(size) {
-                        let displacement =
-                            i32::from_be_bytes(entry[size - 4..].try_into().unwrap());
-                        add(row.offset as i64 + i64::from(displacement));
-                    }
                 }
             }
             Some(JvmOperand::Branch { target_offset, .. }) => {
@@ -229,7 +230,12 @@ impl Worklist {
     }
 }
 
-pub(crate) fn render(bytes: &[u8], input: &JvmPseudocodeInput<'_>, dynamic: bool) -> JvmPseudocode {
+pub(crate) fn render(
+    bytes: &[u8],
+    input: &JvmPseudocodeInput<'_>,
+    profile: PseudocodeProfile,
+) -> JvmPseudocode {
+    let check_locals = profile.checks_locals();
     let mut result = JvmPseudocode {
         status: "complete",
         diagnostics: Vec::new(),
@@ -252,7 +258,15 @@ pub(crate) fn render(bytes: &[u8], input: &JvmPseudocodeInput<'_>, dynamic: bool
     }
     if input.exceptions_limited {
         result.diagnose("partial", || {
-            "exception table preview leaves handlers unanalyzed".into()
+            if profile.pages_handlers() {
+                format!(
+                    "exception name budget reached after {} of {} handlers",
+                    input.exceptions.len(),
+                    code.exception_table_count
+                )
+            } else {
+                "exception table preview leaves handlers unanalyzed".into()
+            }
         });
     }
     let receiver_words = usize::from(input.method.access_flags & 0x0008 == 0);
@@ -295,7 +309,7 @@ pub(crate) fn render(bytes: &[u8], input: &JvmPseudocodeInput<'_>, dynamic: bool
         };
         let successors = flow.successors(row, raw, &mut result);
         edges.push(successors);
-        let effect = match classify(row, &input.method, &input.signature, &input.refs, dynamic) {
+        let effect = match classify(row, &input.method, &input.signature, &input.refs, profile) {
             Ok(Some(effect)) => {
                 if let Some(message) = &effect.diagnostic {
                     result.diagnose("partial", || format!("L{}: {message}", row.offset));
@@ -324,6 +338,7 @@ pub(crate) fn render(bytes: &[u8], input: &JvmPseudocodeInput<'_>, dynamic: bool
         work.merge(*entry, &State::Known(Vec::new()), &flow, &mut result);
     }
     let handler_stack = State::Known(vec![JvmValueKind::Reference]);
+    let mut handlers = Vec::new();
     for exception in &input.exceptions {
         let start = flow.target(
             exception.handler_offset,
@@ -361,8 +376,24 @@ pub(crate) fn render(bytes: &[u8], input: &JvmPseudocodeInput<'_>, dynamic: bool
                 work.merge(handler, &State::Unknown, &flow, &mut result);
             } else {
                 work.merge(handler, &handler_stack, &flow, &mut result);
+                if check_locals {
+                    handlers.push(locals::Handler {
+                        start: exception.start_offset,
+                        end: exception.end_offset,
+                        target: handler,
+                    });
+                }
             }
         }
+    }
+    // Share decoded effects, edges and validated exception boundaries.
+    // On a bad local load the ordinary stack pass propagates the gap.
+    if check_locals
+        && let Err(limit) = locals::check(input, &mut effects, &edges, &handlers, &mut result)
+    {
+        result.diagnose("partial", || {
+            format!("local variable {limit} budget reached")
+        });
     }
     while let Some(index) = work.pending.pop_front() {
         let row = &rows[index];
@@ -436,14 +467,6 @@ pub(crate) fn render(bytes: &[u8], input: &JvmPseudocodeInput<'_>, dynamic: bool
         });
     }
     result
-}
-
-fn bytes_hex(raw: &[u8]) -> String {
-    let mut output = String::with_capacity(raw.len() * 2);
-    for byte in raw {
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
 }
 
 fn falls_through(row: &JvmInstruction) -> bool {

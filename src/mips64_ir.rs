@@ -155,7 +155,17 @@ pub(crate) fn defined_domain_partial(instruction: &InstructionIr) -> bool {
         })
 }
 
-pub(crate) fn lift_block(block: &Block, variant: Variant, entry: u64) -> Vec<InstructionIr> {
+#[cfg(test)]
+fn lift_block(block: &Block, variant: Variant, entry: u64) -> Vec<InstructionIr> {
+    lift_block_for_profile(block, variant, entry, false)
+}
+
+pub(crate) fn lift_block_for_profile(
+    block: &Block,
+    variant: Variant,
+    entry: u64,
+    revision_1: bool,
+) -> Vec<InstructionIr> {
     let lifter = Lifter::new(variant);
     lifter
         .entry_t9
@@ -179,15 +189,21 @@ pub(crate) fn lift_block(block: &Block, variant: Variant, entry: u64) -> Vec<Ins
                 .successors
                 .contains(&variant.advance(record.address, 4))
         {
-            // Branch likely: taken, control enters the slot's own block.
-            let slot = variant.advance(record.address, 4);
+            // Branch likely: the slot at PC+4 is the implicit next
+            // instruction. Only the inverse condition skips it. Previously
+            // both edges named the slot and the recorded PC+8 was lost.
+            let target = variant.advance(record.address, if revision_1 { 8 } else { 4 });
             lifted.push(match lifter.condition(&insn) {
                 Some((predicate, left, right)) => instruction(
                     record,
                     LiftStatus::Exact,
                     vec![Effect::RiscvBranch {
-                        target: slot,
-                        predicate,
+                        target,
+                        predicate: if revision_1 {
+                            predicate.inverse()
+                        } else {
+                            predicate
+                        },
                         left,
                         right: Box::new(right),
                     }],
@@ -1385,6 +1401,34 @@ mod tests {
 
     const BE32: Variant = Variant::new(Abi::O32, true);
     const BE64: Variant = Variant::new(Abi::N64, true);
+
+    #[test]
+    fn branch_likely_enters_the_slot_only_on_the_original_condition() {
+        for variant in [BE32, BE64, Variant::new(Abi::N64, false)] {
+            for (word, inverse) in [
+                (0x5080_0003, MipsPredicate::Ne), // beql a0,zero
+                (0x5480_0003, MipsPredicate::Eq), // bnel a0,zero
+                (0x5880_0003, MipsPredicate::Gt), // blezl a0
+                (0x5c80_0003, MipsPredicate::Le), // bgtzl a0
+                (0x0482_0003, MipsPredicate::Ge), // bltzl a0
+                (0x0483_0003, MipsPredicate::Lt), // bgezl a0
+            ] {
+                let code = block(vec![record(
+                    0x1000,
+                    word,
+                    variant.big_endian,
+                    "conditional_branch",
+                    vec![0x1004, 0x1008],
+                )]);
+                let old = lift_block(&code, variant, 0);
+                let new = lift_block_for_profile(&code, variant, 0, true);
+                assert!(matches!(old[0].effects.as_slice(), [Effect::RiscvBranch {
+                    target: 0x1004, predicate, .. }] if *predicate == inverse.inverse()));
+                assert!(matches!(new[0].effects.as_slice(), [Effect::RiscvBranch {
+                    target: 0x1008, predicate, .. }] if *predicate == inverse));
+            }
+        }
+    }
 
     #[test]
     fn big_endian_loads_swap_and_word_results_sign_extend() {

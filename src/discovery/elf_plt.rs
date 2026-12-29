@@ -642,6 +642,7 @@ mod tests {
                     stub_sections_and_padding: false,
                     user_starts: Vec::new(),
                     pe_any_size_runtime_table: false,
+                    pe_x64_table_cases: false,
                     pe_tolerant_runtime_table: false,
                     pe_bounded_guard_config: false,
                     arm32_elf_core: false,
@@ -659,6 +660,9 @@ mod tests {
                     frame_starts: false,
                     elf_header_starts: true,
                     pe_i386_hotpatch_starts: false,
+                    pe_i386_table_starts: false,
+                    arm32_packed_pointers: false,
+                    itanium_vtable_starts: false,
                 },
             );
             assert!(
@@ -679,6 +683,7 @@ mod tests {
                     stub_sections_and_padding: false,
                     user_starts: Vec::new(),
                     pe_any_size_runtime_table: false,
+                    pe_x64_table_cases: false,
                     pe_tolerant_runtime_table: false,
                     pe_bounded_guard_config: false,
                     arm32_elf_core: false,
@@ -696,6 +701,9 @@ mod tests {
                     frame_starts: false,
                     elf_header_starts: true,
                     pe_i386_hotpatch_starts: false,
+                    pe_i386_table_starts: false,
+                    arm32_packed_pointers: false,
+                    itanium_vtable_starts: false,
                 },
             );
             let resolver = result

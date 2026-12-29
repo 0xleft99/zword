@@ -1,8 +1,14 @@
-use crate::dalvik_flow::ControlFlow;
+use crate::dalvik_flow::{ControlFlow, Index, Mark};
+use crate::dex::DexBytes;
 use crate::dex::{DalvikReferences, DexCodeItem, DexInstruction, REFERENCE_BUDGET};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::rc::Rc;
+
+mod pages;
+pub(crate) use pages::has_large_handlers;
+pub use pages::{DalvikHandlerPage, DalvikHandlerRange};
 
 const MAX_LIST_ENTRIES: usize = 512;
 const MAX_REGIONS: usize = 512;
@@ -22,6 +28,11 @@ pub struct DalvikExceptionRegion {
     pub handler_file_offset: usize,
     pub handler_bytes_hex: String,
     pub targets: Vec<DalvikExceptionTarget>,
+    /// When present, handler_bytes_hex holds the signed count. The ordered
+    /// targets and their exact LEB128 encodings are in this artifact's
+    /// handler pages, shared by every try item referring to this handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pages: Option<DalvikHandlerRange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +51,11 @@ pub enum DalvikExceptionTarget {
 
 #[derive(Default)]
 pub(crate) struct ExceptionAnalysis {
+    // Indexed methods retain evidence only at protected-range starts and
+    // handler entries. Legacy vectors remain ordinal-indexed for old pins.
+    sparse_regions: BTreeMap<usize, pages::Start>,
+    spills: Vec<pages::Spill>,
+    pub handler_units: BTreeSet<usize>,
     pub regions: Vec<Option<DalvikExceptionRegion>>,
     pub handler_entries: Vec<bool>,
     pub handler_reachable: Vec<bool>,
@@ -75,6 +91,7 @@ impl ExceptionAnalysis {
 }
 
 struct Boundaries<'a> {
+    indexed: Option<&'a Index<'a>>,
     rows: &'a [DexInstruction],
     units: usize,
     fully_decoded: bool,
@@ -82,6 +99,9 @@ struct Boundaries<'a> {
 
 impl Boundaries<'_> {
     fn index(&self, unit: usize) -> Option<usize> {
+        if let Some(index) = self.indexed {
+            return index.has(unit, Mark::Start).then_some(unit);
+        }
         self.rows
             .binary_search_by_key(&unit, |row| row.unit_offset)
             .ok()
@@ -94,7 +114,9 @@ impl Boundaries<'_> {
         if let Some(index) = self.index(unit) {
             return Ok(index);
         }
-        let prefix_end = self.rows.last().map_or(0, next_unit);
+        let prefix_end = self
+            .indexed
+            .map_or_else(|| self.rows.last().map_or(0, next_unit), |index| index.end);
         if !self.fully_decoded && unit >= prefix_end {
             return Err(Issue::Partial(
                 "exception boundary is beyond the decoded instruction prefix",
@@ -107,7 +129,10 @@ impl Boundaries<'_> {
 
     fn executable(&self, unit: usize) -> Result<usize, Issue> {
         let index = self.check(unit)?;
-        if self.rows[index].payload.is_some() {
+        if self.indexed.map_or_else(
+            || self.rows[index].payload.is_some(),
+            |all| all.has(index, Mark::Payload),
+        ) {
             return Err(Issue::Failed("exception boundary points to payload data"));
         }
         Ok(index)
@@ -115,7 +140,15 @@ impl Boundaries<'_> {
 
     fn handler(&self, unit: usize) -> Result<usize, Issue> {
         let index = self.executable(unit)?;
-        if matches!(self.rows[index].opcode_unit as u8, 0x0a..=0x0c) {
+        let opcode = match self.indexed {
+            Some(all) => all
+                .code
+                .bytes
+                .u16(unit * 2)
+                .map_err(|(_, issue)| Issue::Failed(issue.message))?,
+            None => self.rows[index].opcode_unit,
+        };
+        if matches!(opcode as u8, 0x0a..=0x0c) {
             return Err(Issue::Failed("exception handler begins with move-result"));
         }
         Ok(index)
@@ -126,6 +159,7 @@ struct CatchHandler {
     file_offset: usize,
     bytes_hex: String,
     targets: Result<(Vec<DalvikExceptionTarget>, Vec<usize>), Issue>,
+    spill: Option<pages::Spill>,
 }
 
 pub(crate) fn analyze(
@@ -136,6 +170,37 @@ pub(crate) fn analyze(
     fully_decoded: bool,
     refs: &DalvikReferences<'_>,
 ) -> ExceptionAnalysis {
+    parse(bytes.into(), item, rows, flow, fully_decoded, refs, None)
+}
+
+pub(crate) fn indexed(
+    bytes: DexBytes<'_>,
+    item: &DexCodeItem,
+    index: &Index<'_>,
+    refs: &DalvikReferences<'_>,
+    paged: bool,
+) -> ExceptionAnalysis {
+    parse(
+        bytes,
+        item,
+        &[],
+        &[],
+        index.complete,
+        refs,
+        Some((index, paged)),
+    )
+}
+
+fn parse(
+    bytes: DexBytes<'_>,
+    item: &DexCodeItem,
+    rows: &[DexInstruction],
+    flow: &[ControlFlow],
+    fully_decoded: bool,
+    refs: &DalvikReferences<'_>,
+    layout: Option<(&Index<'_>, bool)>,
+) -> ExceptionAnalysis {
+    let (indexed, paged) = layout.map_or((None, false), |(index, paged)| (Some(index), paged));
     if item.tries_size == 0 {
         return ExceptionAnalysis::default();
     }
@@ -145,8 +210,9 @@ pub(crate) fn analyze(
         handler_reachable: vec![false; rows.len()],
         ..ExceptionAnalysis::default()
     };
-    let data = refs.data_bounds();
+    let data = refs.data_bounds(item.offset);
     let boundaries = Boundaries {
+        indexed,
         rows,
         units: item.instruction_code_units,
         fully_decoded,
@@ -155,10 +221,9 @@ pub(crate) fn analyze(
         .instruction_code_units
         .checked_mul(2)
         .and_then(|length| item.instruction_bytes_offset.checked_add(length));
-    let padding = (item.instruction_code_units % 2) * 2;
     let tries_size = usize::from(item.tries_size);
     let layout = code_end.and_then(|end| {
-        let tries_offset = end.checked_add(padding)?;
+        let tries_offset = end.checked_next_multiple_of(4)?;
         let list_offset = tries_offset.checked_add(tries_size * 8)?;
         (end >= data.start && list_offset < data.end && data.end <= bytes.len()).then_some((
             end,
@@ -173,7 +238,11 @@ pub(crate) fn analyze(
         );
         return result;
     };
-    if bytes[code_end..tries_offset].iter().any(|&byte| byte != 0) {
+    let Ok(padding) = bytes.window(code_end..tries_offset) else {
+        result.report(code_end, Issue::Failed("could not read try table padding"));
+        return result;
+    };
+    if padding.iter().any(|&byte| byte != 0) {
         result.report(
             code_end,
             Issue::Failed("try table alignment padding is nonzero"),
@@ -182,7 +251,7 @@ pub(crate) fn analyze(
     }
 
     let mut cursor = list_offset;
-    let bounded = &bytes[..data.end];
+    let bounded = bytes.sub(0..data.end).expect("checked try table data end");
     let list_size = match leb128(bounded, &mut cursor, false) {
         Ok(size) if size != 0 => size as usize,
         Ok(_) => {
@@ -201,12 +270,16 @@ pub(crate) fn analyze(
         );
         return result;
     }
-    let list_size_hex = hex(&bytes[list_offset..cursor]);
+    let Ok(header) = bytes.window(list_offset..cursor) else {
+        result.report(list_offset, Issue::Failed("could not read handler count"));
+        return result;
+    };
+    let list_size_hex = hex(&header);
     let mut handlers = BTreeMap::new();
     let mut list_prefix_end = None;
     for index in 0..list_size {
         let start = cursor;
-        if index == MAX_LIST_ENTRIES || cursor - list_offset > usize::from(u16::MAX) {
+        if !paged && (index == MAX_LIST_ENTRIES || cursor - list_offset > usize::from(u16::MAX)) {
             result.report(
                 start,
                 Issue::Partial("catch handler list exceeds the analysis budget"),
@@ -214,7 +287,16 @@ pub(crate) fn analyze(
             list_prefix_end = Some(start - list_offset);
             break;
         }
-        match parse_handler(bounded, &mut cursor, &boundaries, refs) {
+        // handler_off is a u16. Consume the rest of the list without
+        // retaining handlers that no try item can name.
+        if paged && start - list_offset > usize::from(u16::MAX) {
+            if let Err(issue) = pages::skip_handler(bounded, &mut cursor) {
+                result.report(start, issue);
+                break;
+            }
+            continue;
+        }
+        match parse_handler(bounded, &mut cursor, &boundaries, refs, paged) {
             Ok(handler) => {
                 handlers.insert(start - list_offset, handler);
             }
@@ -227,9 +309,19 @@ pub(crate) fn analyze(
     }
 
     let mut previous_end = 0;
-    for index in 0..tries_size.min(MAX_REGIONS) {
+    let mut shared = BTreeMap::<usize, Rc<DalvikExceptionRegion>>::new();
+    let mut page_count = 0;
+    let count = if paged {
+        tries_size
+    } else {
+        tries_size.min(MAX_REGIONS)
+    };
+    for index in 0..count {
         let offset = tries_offset + index * 8;
-        let raw = &bytes[offset..offset + 8];
+        let Ok(ref raw) = bytes.array::<8>(offset) else {
+            result.report(offset, Issue::Failed("could not read try entry"));
+            return result;
+        };
         let start = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
         let count = u16::from_le_bytes(raw[4..6].try_into().unwrap()) as usize;
         let handler_offset = u16::from_le_bytes(raw[6..8].try_into().unwrap()) as usize;
@@ -264,7 +356,7 @@ pub(crate) fn analyze(
         })();
         match region {
             Ok((start_row, handler, targets, entry_rows)) => {
-                result.regions[start_row] = Some(DalvikExceptionRegion {
+                let region = |target_pages| DalvikExceptionRegion {
                     try_item_file_offset: offset,
                     try_item_bytes_hex: hex(raw),
                     start_unit: start,
@@ -274,30 +366,81 @@ pub(crate) fn analyze(
                     handler_file_offset: handler.file_offset,
                     handler_bytes_hex: handler.bytes_hex.clone(),
                     targets: targets.clone(),
-                });
-                for &entry in entry_rows {
-                    result.handler_entries[entry] = true;
+                    target_pages,
+                };
+                if indexed.is_some() {
+                    let handler = shared.entry(handler_offset).or_insert_with(|| {
+                        result.handler_units.extend(entry_rows.iter().copied());
+                        let range = handler.spill.map(|spill| {
+                            let range = spill.range(page_count);
+                            page_count += range.page_count;
+                            result.spills.push(spill);
+                            range
+                        });
+                        Rc::new(region(range))
+                    });
+                    result.sparse_regions.insert(
+                        start_row,
+                        pages::Start {
+                            template: Rc::clone(handler),
+                            offset,
+                            raw: *raw,
+                        },
+                    );
+                } else {
+                    result.regions[start_row] = Some(region(None));
+                    for &entry in entry_rows {
+                        result.handler_entries[entry] = true;
+                    }
                 }
             }
             Err(issue) => result.report(offset, issue),
         }
     }
-    if tries_size > MAX_REGIONS {
+    if !paged && tries_size > MAX_REGIONS {
         result.report(
             tries_offset + MAX_REGIONS * 8,
             Issue::Partial("try regions exceed the analysis budget"),
         );
     }
-    validate_entries(&boundaries, flow, &mut result);
-    result.handler_reachable = reachable(&boundaries, flow, &result.handler_entries);
+    if let Some(index) = indexed {
+        if !paged {
+            result.validate_entries(index, item);
+        }
+    } else {
+        validate_entries(&boundaries, flow, &mut result);
+        result.handler_reachable = reachable(&boundaries, flow, &result.handler_entries);
+    }
     result
+}
+
+impl ExceptionAnalysis {
+    fn validate_entries(&mut self, index: &Index<'_>, item: &DexCodeItem) {
+        let entries = std::mem::take(&mut self.handler_units);
+        for &unit in &entries {
+            match index.decode(unit) {
+                Ok(row) if row.opcode_unit as u8 == 0x0d && index.has(unit, Mark::Incoming) => {
+                    self.report(
+                        row.file_offset,
+                        Issue::Failed("normal control flow enters move-exception"),
+                    );
+                }
+                Err((_, issue)) => self.report(
+                    issue.offset.unwrap_or(item.offset),
+                    Issue::Failed(issue.message),
+                ),
+                _ => {}
+            }
+        }
+        self.handler_units = entries;
+    }
 }
 
 fn next_unit(row: &DexInstruction) -> usize {
     row.unit_offset.saturating_add(row.code_units)
 }
 
-fn visit_successors(
+pub(crate) fn visit_successors(
     row: &DexInstruction,
     flow: Option<&ControlFlow>,
     mut visit: impl FnMut(usize),
@@ -312,6 +455,10 @@ fn visit_successors(
             if let Some(unit) = fallthrough {
                 visit(*unit);
             }
+        }
+        Some(ControlFlow::SwitchTable { targets, default }) => {
+            visit(*default);
+            targets.iter().copied().for_each(visit);
         }
         Some(ControlFlow::Switch { cases, default }) => {
             visit(*default);
@@ -385,47 +532,55 @@ fn hex(bytes: &[u8]) -> String {
     value
 }
 
+fn checked_target(
+    EncodedTarget { target_unit, typed }: EncodedTarget,
+    bounds: &Boundaries<'_>,
+    refs: &DalvikReferences<'_>,
+) -> Result<(DalvikExceptionTarget, usize), Issue> {
+    let entry = bounds.handler(target_unit)?;
+    let target = match typed {
+        Some((type_index, offset)) => {
+            let descriptor = refs.type_descriptor(type_index, offset).map_err(|reason| {
+                if reason == REFERENCE_BUDGET {
+                    Issue::Partial(reason)
+                } else {
+                    Issue::Failed(reason)
+                }
+            })?;
+            if !descriptor.value.starts_with('L') {
+                return Err(Issue::Failed("catch type is not a class descriptor"));
+            }
+            let mut chars = descriptor.value.chars();
+            let descriptor_preview = chars.by_ref().take(MAX_DESCRIPTOR_CHARS).collect();
+            DalvikExceptionTarget::Typed {
+                type_index,
+                descriptor_preview,
+                descriptor_preview_truncated: descriptor.truncated || chars.next().is_some(),
+                target_unit,
+            }
+        }
+        None => DalvikExceptionTarget::CatchAll { target_unit },
+    };
+    Ok((target, entry))
+}
+
 fn parse_handler(
-    bytes: &[u8],
+    bytes: DexBytes<'_>,
     cursor: &mut usize,
     bounds: &Boundaries<'_>,
     refs: &DalvikReferences<'_>,
+    paged: bool,
 ) -> Result<CatchHandler, Issue> {
+    if paged && let Some(large) = pages::prepare(bytes, cursor, bounds, refs)? {
+        return Ok(large);
+    }
     let file_offset = *cursor;
     let encoded = encoded_targets(bytes, cursor)?;
     let mut targets = Vec::with_capacity(encoded.len());
     let mut entries = Vec::with_capacity(encoded.len());
     let mut issue = None;
-    for EncodedTarget { target_unit, typed } in encoded {
-        let checked = (|| {
-            let entry = bounds.handler(target_unit)?;
-            let target = match typed {
-                Some((type_index, offset)) => {
-                    let descriptor =
-                        refs.type_descriptor(type_index, offset).map_err(|reason| {
-                            if reason == REFERENCE_BUDGET {
-                                Issue::Partial(reason)
-                            } else {
-                                Issue::Failed(reason)
-                            }
-                        })?;
-                    if !descriptor.value.starts_with('L') {
-                        return Err(Issue::Failed("catch type is not a class descriptor"));
-                    }
-                    let mut chars = descriptor.value.chars();
-                    let descriptor_preview = chars.by_ref().take(MAX_DESCRIPTOR_CHARS).collect();
-                    DalvikExceptionTarget::Typed {
-                        type_index,
-                        descriptor_preview,
-                        descriptor_preview_truncated: descriptor.truncated
-                            || chars.next().is_some(),
-                        target_unit,
-                    }
-                }
-                None => DalvikExceptionTarget::CatchAll { target_unit },
-            };
-            Ok((target, entry))
-        })();
+    for raw in encoded {
+        let checked = checked_target(raw, bounds, refs);
         match checked {
             Ok((target, entry)) => {
                 targets.push(target);
@@ -439,8 +594,11 @@ fn parse_handler(
     }
     Ok(CatchHandler {
         file_offset,
-        bytes_hex: hex(&bytes[file_offset..*cursor]),
+        bytes_hex: hex(&bytes
+            .window(file_offset..*cursor)
+            .map_err(|(_, issue)| Issue::Failed(issue.message))?),
         targets: issue.map_or_else(|| Ok((targets, entries)), Err),
+        spill: None,
     })
 }
 
@@ -449,7 +607,32 @@ struct EncodedTarget {
     typed: Option<(u32, usize)>,
 }
 
-fn encoded_targets(bytes: &[u8], cursor: &mut usize) -> Result<Vec<EncodedTarget>, Issue> {
+impl EncodedTarget {
+    fn matches(&self, observed: &DalvikExceptionTarget) -> bool {
+        match (self.typed, observed) {
+            (
+                Some((index, _)),
+                DalvikExceptionTarget::Typed {
+                    type_index,
+                    descriptor_preview,
+                    target_unit,
+                    ..
+                },
+            ) => {
+                index == *type_index
+                    && self.target_unit == *target_unit
+                    && descriptor_preview.starts_with('L')
+                    && descriptor_preview.chars().count() <= MAX_DESCRIPTOR_CHARS
+            }
+            (None, DalvikExceptionTarget::CatchAll { target_unit }) => {
+                self.target_unit == *target_unit
+            }
+            _ => false,
+        }
+    }
+}
+
+fn encoded_targets(bytes: DexBytes<'_>, cursor: &mut usize) -> Result<Vec<EncodedTarget>, Issue> {
     let count = leb128(bytes, cursor, true)? as i32;
     let typed_count = count.unsigned_abs() as usize;
     let has_catch_all = count <= 0;
@@ -483,10 +666,10 @@ fn encoded_targets(bytes: &[u8], cursor: &mut usize) -> Result<Vec<EncodedTarget
     Ok(targets)
 }
 
-fn leb128(bytes: &[u8], cursor: &mut usize, signed: bool) -> Result<u32, Issue> {
+fn leb128(bytes: DexBytes<'_>, cursor: &mut usize, signed: bool) -> Result<u32, Issue> {
     let mut value = 0i64;
     for index in 0..5 {
-        let Some(&byte) = bytes.get(*cursor) else {
+        let Ok([byte]) = bytes.array(*cursor) else {
             return Err(Issue::Failed("truncated exception LEB128 value"));
         };
         *cursor += 1;
@@ -518,7 +701,7 @@ impl DalvikExceptionRegion {
             let tries_offset = item
                 .instruction_bytes_offset
                 .checked_add(units.checked_mul(2)?)?
-                .checked_add((units % 2) * 2)?;
+                .checked_next_multiple_of(4)?;
             let tries_bytes = usize::from(item.tries_size) * 8;
             let try_delta = self.try_item_file_offset.checked_sub(tries_offset)?;
             let list_offset = tries_offset.checked_add(tries_bytes)?;
@@ -544,36 +727,24 @@ impl DalvikExceptionRegion {
                 return None;
             }
             let mut cursor = 0;
-            let list_size = leb128(&list_header, &mut cursor, false).ok()?;
+            let list_size = leb128((&list_header).into(), &mut cursor, false).ok()?;
             if list_size == 0 || cursor != list_header.len() {
                 return None;
             }
             cursor = 0;
-            let encoded = encoded_targets(&handler, &mut cursor).ok()?;
+            if let Some(range) = &self.target_pages {
+                let signed = leb128((&handler).into(), &mut cursor, true).ok()? as i32;
+                return (cursor == handler.len()
+                    && self.targets.is_empty()
+                    && range.matches(signed))
+                .then_some(());
+            }
+            let encoded = encoded_targets((&handler).into(), &mut cursor).ok()?;
             if cursor != handler.len() || encoded.len() != self.targets.len() {
                 return None;
             }
             for (encoded, observed) in encoded.iter().zip(&self.targets) {
-                let matches = match (encoded.typed, observed) {
-                    (
-                        Some((index, _)),
-                        DalvikExceptionTarget::Typed {
-                            type_index,
-                            descriptor_preview,
-                            target_unit,
-                            ..
-                        },
-                    ) => {
-                        index == *type_index
-                            && encoded.target_unit == *target_unit
-                            && descriptor_preview.starts_with('L')
-                            && descriptor_preview.chars().count() <= MAX_DESCRIPTOR_CHARS
-                    }
-                    (None, DalvikExceptionTarget::CatchAll { target_unit }) => {
-                        encoded.target_unit == *target_unit
-                    }
-                    _ => false,
-                };
+                let matches = encoded.matches(observed);
                 if !matches || encoded.target_unit >= units {
                     return None;
                 }

@@ -162,6 +162,13 @@ pub enum Node {
     Exit {
         block: BlockId,
     },
+    /// A scalar return whose final select is decided by this switch
+    /// partition. The operand is a real SSA value of that select. A
+    /// narrower value is zero-extended to the integer return width.
+    CaseReturn {
+        block: BlockId,
+        value: ValueId,
+    },
     /// `switch (sel) { case ...: body ... }`: the jump table dispatch that
     /// ends `block`. The cases are laid out in order and control falls from
     /// one into the next unless it leaves; a `break` inside leaves the
@@ -234,7 +241,7 @@ pub struct TreeStats {
     /// Short blocks that pass control on, printed again where a `goto` to
     /// them would be.
     pub duplicated_blocks: u32,
-    /// Jump table dispatches laid out as `switch` statements.
+    /// Jump table and comparison dispatches laid out as switches.
     pub switches: u32,
     /// Copies of a tail printed once and jumped to instead
     /// (`structure_merge`): each is one of the `gotos`.
@@ -300,6 +307,14 @@ pub struct Tree {
     /// Jump table bytes the switches of the tree take as the image's
     /// read-only memory, by address.
     pub image: Vec<(u64, u8)>,
+    /// For loads in an unrotated loop test, the memory version on entry,
+    /// ordered by the latch's load ID. No other read may use this version.
+    pub rotated_reads: Vec<(ValueId, ValueId)>,
+    /// Direct transfers that read a single fixed slot of a jump table.
+    pub fixed_table_jumps: Vec<super::switch::FixedTableJump>,
+    /// Dispatches whose case labels were translated back to the
+    /// selector before the compiler's constant offset.
+    pub switch_offsets: std::collections::BTreeMap<BlockId, super::switch::SwitchOffset>,
     /// The source-returns layer laid the function out as an unoptimized
     /// frame (`source_returns`): the text prints the statements a test runs
     /// first in its condition.
@@ -565,6 +580,17 @@ fn returned_under(
     values: &[(RetLoc, ValueId)],
     explicit: bool,
 ) -> Option<(RetLoc, ValueId)> {
+    if function.packed_v0_return || function.packed_xmm0_return {
+        let register = if function.packed_xmm0_return {
+            "xmm0"
+        } else {
+            "v0"
+        };
+        return values
+            .iter()
+            .copied()
+            .find(|&(loc, _)| matches!(loc,RetLoc::Vector(var) if function.var_is(var,register)));
+    }
     // A function that returns a floating-point value on every path
     // (`Function::float_tail`) returns the one it set behind its last call.
     if function.float_tail.is_some() {
@@ -595,7 +621,7 @@ fn returned_under(
         {
             // The lane itself where the register holds it zero-extended;
             // nothing where it holds a vector.
-            vector_lane(function, var, value).map(|(shown, _)| (loc, shown))
+            return_lane(function, values, var, value).map(|(shown, _)| (loc, shown))
         }
         _ => None,
     });
@@ -785,6 +811,17 @@ pub fn returned_entry_register(
     function: &Function,
     values: &[(RetLoc, ValueId)],
 ) -> Option<(VarId, bool)> {
+    returned_entry_at_copy(function, values, None)
+}
+
+/// When a joined return is printed separately at the end of each arm,
+/// its substituted operand determines whether this particular line carries
+/// an entry value. A shared return still describes the whole join.
+pub(super) fn returned_entry_at_copy(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+    here: Option<ValueId>,
+) -> Option<(VarId, bool)> {
     if !function.explicit_returns {
         return None;
     }
@@ -796,6 +833,7 @@ pub fn returned_entry_register(
     if returned_under(function, values, false).is_some() {
         return None;
     }
+    let value = here.unwrap_or(value);
     let entry = |op: &Op| matches!(*op, Op::LiveIn(same) if same == var);
     if entry(&function.value(value).op) {
         return Some((var, false));
@@ -864,6 +902,9 @@ pub fn unproven_second(
 /// The type a function is declared with where some return prints a pair
 /// ([`shown_pair`]): two halves of 64 bits, or of 32 in 32-bit code.
 pub fn returned_pair_type(function: &Function) -> Option<&'static str> {
+    if function.observed_rdx.is_some() {
+        return None;
+    }
     function.blocks.iter().find_map(|block| {
         let Terminator::Return { values, .. } = &block.term else {
             return None;
@@ -969,12 +1010,15 @@ pub fn float_returned_lane(
         return function.float_tail;
     }
     float_returned(function, values)?;
+    if function.packed_v0_return || function.packed_xmm0_return {
+        return Some(super::calls::FloatLane::Register);
+    }
     values.iter().find_map(|&(loc, value)| match loc {
         // The register as the function received it, put back behind a call,
         // and one that shows no width have that of the other results. A
         // constant does not tell the width it was written in.
         RetLoc::Vector(var) => {
-            let lane = vector_lane(function, var, value).map(|(_, lane)| lane);
+            let lane = return_lane(function, values, var, value).map(|(_, lane)| lane);
             let shows = lane.filter(|&lane| lane != super::calls::FloatLane::Register);
             let written = function
                 .float_width
@@ -982,6 +1026,21 @@ pub fn float_returned_lane(
             shows.or(written).or(function.float_tail).or(lane)
         }
         _ => None,
+    })
+}
+
+fn return_lane(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+    var: VarId,
+    value: ValueId,
+) -> Option<(ValueId, super::calls::FloatLane)> {
+    vector_lane(function, var, value).or_else(|| {
+        if !function.var_is(var, "xmm0") {
+            return None;
+        }
+        super::float_returns::spilled_pair_head(function, values, value)
+            .map(|head| (head, super::calls::FloatLane::Double))
     })
 }
 
@@ -1918,10 +1977,11 @@ fn plan(
             }
         }
         match switches.get(&(number as u32)) {
-            // A switch shows its selector, not the computed address.
+            // An open-ended switch still needs its computed address on a miss.
             Some(switch) => {
                 operands.clear();
                 operands.push(switch.sel);
+                operands.extend(switch.residual);
             }
             None => terminator_operands(function, calls, number as u32, &mut operands),
         }
@@ -4741,6 +4801,24 @@ impl Builder<'_> {
             return Err(EmitError::Internal("a switch without its dispatch"));
         };
         let sel = switch.sel;
+        if let Some(site) = switch.fixed {
+            let [(_, target)] = switch.cases.as_slice() else {
+                return Err(EmitError::Internal(
+                    "a fixed jump without a unique destination",
+                ));
+            };
+            let target = *target;
+            if guard.is_some() || self.function.blocks[target as usize].start != site.target {
+                return Err(EmitError::Internal(
+                    "a fixed jump with inconsistent evidence",
+                ));
+            }
+            // The constant slot address is the only operand. Copy joins
+            // on the selected edge, exactly as for a direct jump.
+            self.consume(sel, &mut Reads::default(), out)?;
+            return self.jump(block, target, follow, out);
+        }
+        let residual = switch.residual;
         // With the guard taken over, values that go where the guard sends
         // the others are the default's too.
         let fallback = guard.map(|(_, default)| default);
@@ -4775,6 +4853,9 @@ impl Builder<'_> {
         }
         let mut reads = Reads::default();
         self.consume(sel, &mut reads, out)?;
+        if let Some(target) = residual {
+            self.consume(target, &mut reads, out)?;
+        }
         let mut copies = Vec::with_capacity(groups.len());
         for &(target, _) in &groups {
             copies.push(self.edge_copies(block, target)?);
@@ -4831,6 +4912,17 @@ impl Builder<'_> {
                 });
             let end = next.or(exit);
             let mut body = arm;
+            if residual.is_some() {
+                // An unlisted index could still land at this destination.
+                // Its landing must precede all copies on the edge.
+                body.insert(
+                    0,
+                    Node::Landing {
+                        block,
+                        target: *target,
+                    },
+                );
+            }
             let inline = self.dominated_child(block, *target);
             result = match self.transfer(block, *target, end, inline, &mut body) {
                 Ok(Flow::Inline(start)) => self.nested(start, end, &mut body),
@@ -4870,6 +4962,7 @@ impl Builder<'_> {
                 }
                 Some(body)
             }
+            _ if residual.is_some() => Some(vec![Node::Exit { block }]),
             _ => None,
         };
         self.loops.pop();
@@ -5513,14 +5606,18 @@ fn passes_through(nodes: &[Node]) -> bool {
 /// leaves by a jump or an exit, or is an `if` neither of whose arms falls
 /// through, or is a `while (true)` loop without a `break` of its own. A
 /// trailing label may still be jumped to, so it falls through.
-fn never_falls_through(nodes: &[Node]) -> bool {
+pub(super) fn never_falls_through(nodes: &[Node]) -> bool {
     let last = nodes
         .iter()
         .rev()
         .find(|node| !matches!(node, Node::Stmt(Stmt::MemJoin { .. })));
     match last {
         Some(
-            Node::Exit { .. } | Node::Break { .. } | Node::Continue { .. } | Node::Goto { .. },
+            Node::Exit { .. }
+            | Node::CaseReturn { .. }
+            | Node::Break { .. }
+            | Node::Continue { .. }
+            | Node::Goto { .. },
         ) => true,
         Some(Node::If { then_, else_, .. }) => {
             never_falls_through(then_) && never_falls_through(else_)
@@ -5532,7 +5629,7 @@ fn never_falls_through(nodes: &[Node]) -> bool {
 
 /// Whether a `while (true)` body holds a `break` of its own loop: one not
 /// inside a loop nested in it.
-fn breaks_out(nodes: &[Node]) -> bool {
+pub(super) fn breaks_out(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Break { .. } => true,
         Node::If { then_, else_, .. } => breaks_out(then_) || breaks_out(else_),
@@ -6168,9 +6265,11 @@ fn build_inner(
         super::structure_merge::hoist_tails(&mut nodes, &label_used);
     }
     // Rotated loops as the `while` a source wrote.
-    if source {
-        super::structure_loops::unrotate(function, &builder.plan.var_of, &mut nodes, &label_used);
-    }
+    let rotated_reads = if source {
+        super::structure_loops::unrotate(function, &builder.plan.var_of, &mut nodes, &label_used)
+    } else {
+        Vec::new()
+    };
     stats.variables = builder.plan.vars.len() as u32;
     stats.join_variables = builder.plan.vars.iter().filter(|var| var.web).count() as u32;
     let mut image: Vec<(u64, u8)> = switches
@@ -6179,8 +6278,13 @@ fn build_inner(
         .collect();
     image.sort_unstable();
     image.dedup();
+    let mut fixed_table_jumps: Vec<_> = switches.values().filter_map(|s| s.fixed).collect();
+    fixed_table_jumps.sort_unstable_by_key(|s| s.instruction);
     Ok(Tree {
         image,
+        fixed_table_jumps,
+        rotated_reads,
+        switch_offsets: Default::default(),
         nodes,
         goto_causes,
         var_of: builder.plan.var_of,
@@ -6198,7 +6302,7 @@ fn build_inner(
 
 /// How many nodes `nodes` holds, nested ones included, counting no
 /// further than `limit`.
-fn count_nodes_up_to(nodes: &[Node], limit: u32) -> u32 {
+pub(super) fn count_nodes_up_to(nodes: &[Node], limit: u32) -> u32 {
     fn walk(nodes: &[Node], limit: u32, count: &mut u32) {
         for node in nodes {
             if *count >= limit {

@@ -44,6 +44,10 @@ pub(crate) enum Kind {
     },
     /// `DSB`, `DMB` or `ISB` with its option.
     Barrier(&'static str),
+    InterruptMask {
+        disable: bool,
+        flags: u32,
+    },
     /// The `NOP` hint with the condition always (`arm32::A32_NOP`), under
     /// `DecodeProfile::Frames` only.
     Nop,
@@ -360,6 +364,10 @@ impl Kind {
             },
             Self::ConditionalReturn => String::new(),
             Self::Nop => "nop".to_owned(),
+            Self::InterruptMask { disable, flags } => {
+                let letters = ["", "f", "i", "if", "a", "af", "ai", "aif"][flags as usize];
+                format!("{} {letters}", if disable { "cpsid" } else { "cpsie" })
+            }
             Self::Undefined => format!("udf #{}", ((word >> 8) & 0xfff) << 4 | (word & 15)),
             Self::Media(name) => match name {
                 "rev" | "rev16" | "revsh" | "rbit" | "sxtb" | "sxth" | "uxtb" | "uxth"
@@ -404,6 +412,29 @@ mod tests {
 
     fn decoded(word: u32, profile: DecodeProfile) -> super::super::Decoded {
         decode_with_profile(ArmMode::Arm, &word.to_le_bytes(), 0x6080_0300, profile)
+    }
+
+    #[test]
+    fn raw_a32_cps_changes_masks_only() {
+        for (imod, mnemonic) in [(2, "cpsie"), (3, "cpsid")] {
+            for (i, mask) in ["f", "i", "if", "a", "af", "ai", "aif"].iter().enumerate() {
+                let word = 0xf100_0000 | imod << 18 | ((i as u32 + 1) << 6);
+                let insn = decoded(word, DecodeProfile::Raw);
+                assert_eq!(insn.flow(), Some(FlowControl::Next));
+                assert_eq!(insn.text(), format!("{mnemonic} {mask}"));
+                assert!(decoded(word, DecodeProfile::Parallel).unknown_flow());
+            }
+        }
+        for other in [
+            0xf10c_0000,
+            0xf100_0080,
+            0xf104_0080,
+            0xf10e_00d3,
+            0xf108_00c1,
+            0xe10c_00c0,
+        ] {
+            assert!(super::super::a32_interrupt_mask(other).is_none());
+        }
     }
 
     #[test]

@@ -504,7 +504,9 @@ fn value_reads(value: &Value, stored: bool, on: &mut OnRead<'_>) {
                 slice_read(key, false, on);
             }
         }
-        Value::Aarch64Intrinsic { operands, .. } => {
+        Value::R5900Packed { operands, .. }
+        | Value::R5900Vector { operands, .. }
+        | Value::Aarch64Intrinsic { operands, .. } => {
             for operand in operands {
                 value_reads(operand, false, on);
             }
@@ -571,6 +573,7 @@ fn accesses(
             value,
             ..
         } => match to {
+            Location::ComputedByte { .. } => value_reads(value, true, on),
             Location::Register { slice } => {
                 value_reads(value, false, on);
                 destination(slice);
@@ -641,7 +644,9 @@ fn accesses(
             value_reads(source, false, &mut |root, low, bits, stored| {
                 on(root, low, if packed { 128 } else { bits }, stored);
             });
-            if matches!(
+            if packed && op.reads_xmm() {
+                on(&register.root, 0, 128, false);
+            } else if matches!(
                 op,
                 Add | Subtract
                     | Multiply
@@ -886,6 +891,7 @@ fn written_low(effects: &[Effect], schema: u32, root: &str, vfp: bool) -> Low {
                             ..
                         } => match value.as_ref() {
                             Value::Read { location } => scalar(match location.as_ref() {
+                                Location::ComputedByte { .. } => 8,
                                 Location::Register { slice } => slice.bits.into(),
                                 Location::Memory { bits, .. } => *bits,
                             }),
@@ -1049,6 +1055,7 @@ pub(super) fn handles_singles_alone(ir: &FunctionIr) -> bool {
             return false;
         };
         match location.as_ref() {
+            Location::ComputedByte { .. } => false,
             Location::Memory { bits, .. } => *bits == 32,
             Location::Register { slice } => slice.bits == 32 && vector(slice),
         }
